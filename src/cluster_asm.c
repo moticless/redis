@@ -2247,10 +2247,6 @@ void clusterSyncSlotsCommand(client *c) {
 }
 
 /* Save a key-value pair to stream I/O using either RESTORE or AOF format. */
-/* One key of the slot snapshot stream: RESTORE ... ABSTTL from a DUMP payload,
- * or the AOF command form for large non-string values. Also the hybrid
- * snapshot's record writer for a slot snapshot (hybrid_snapshot.c): it runs on the
- * scan thread and the main thread there, besides the child. */
 int slotSnapshotSaveKeyValuePair(rio *rdb, kvobj *o, int dbid) {
     /* Get the expire time */
     long long expiretime = kvobjGetExpire(o);
@@ -2397,7 +2393,7 @@ slotRangeArray *asmMigratingSlotRanges(void) {
 /* The start of the slot snapshot stream, in the process that writes it (the
  * fork child, stock or hybrid): the debug fail point, compression off for
  * this process, the module commands, FUNCTION RESTORE. */
-int slotSnapshotWritePrelude(rio *rdb) {
+int slotSnapshotWriteHeader(rio *rdb) {
     if (unlikely(asmDebugIsFailPointActive(ASM_MIGRATE_RDB_CHANNEL, ASM_SEND_BULK_AND_STREAM)))
         rioAbort(rdb); /* Simulate a failure */
 
@@ -2459,7 +2455,7 @@ int slotSnapshotSaveRio(int req, rio *rdb, int *error) {
 
     asmTask *task = asmMigrateTask();
     serverAssert(task != NULL);
-    if (slotSnapshotWritePrelude(rdb) == C_ERR) goto werr;
+    if (slotSnapshotWriteHeader(rdb) == C_ERR) goto werr;
 
     for (int i = 0; i < server.dbnum; i++) {
         char selectcmd[] = "*2\r\n$6\r\nSELECT\r\n";

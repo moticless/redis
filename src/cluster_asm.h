@@ -43,12 +43,6 @@ int clusterAsmCancelBySlotRangeArray(struct slotRangeArray *slots, const char *r
 int clusterAsmCancelInvalidTasks(void);
 int isSlotInAsmTask(int slot);
 int isSlotInTrimJob(int slot);
-/* The slot snapshot stream, shared with the hybrid snapshot's producers (hybrid_snapshot.c). */
-struct slotRangeArray *asmMigratingSlotRanges(void);   /* the migrate task's slots (borrowed), NULL if none */
-int slotSnapshotWritePrelude(rio *rdb);                /* in the writing process: fail point, compression off, module commands, FUNCTION RESTORE */
-int slotSnapshotWriteSlotInfo(rio *rdb, int slot, unsigned long keys, unsigned long expires);
-int slotSnapshotSaveKeyValuePair(rio *rdb, kvobj *o, int dbid);
-int slotSnapshotWriteEOF(rio *rdb);
 sds asmCatInfoString(sds info);
 void clusterMigrationCommand(client *c);
 void clusterSyncSlotsCommand(client *c);
@@ -64,4 +58,17 @@ int asmIsKeyInTrimJob(sds keyname);
 int asmModulePropagateForSlotMigration(struct redisCommand *cmd, robj **argv, int argc);
 int asmTrimSlots(struct slotRangeArray *slots, uint64_t client_id, int migration_cleanup);
 int asmIsBgTrimRunning(void);
+
+/* The running migrate task's slots (borrowed), NULL if none. */
+struct slotRangeArray *asmMigratingSlotRanges(void);
+
+/* Slot snapshot stream, written by the classic child (slotSnapshotSaveRio) or
+ * the hybrid save (hybrid_snapshot.c): header (module commands, FUNCTION
+ * RESTORE; also arms the fail point, turns compression off), SLOT-INFO before
+ * each slot's first key, one RESTORE or AOF command set per key, then EOF. */
+int slotSnapshotWriteHeader(rio *rdb);
+int slotSnapshotWriteSlotInfo(rio *rdb, int slot, unsigned long keys, unsigned long expires);
+int slotSnapshotSaveKeyValuePair(rio *rdb, kvobj *o, int dbid);
+int slotSnapshotWriteEOF(rio *rdb);
+
 #endif

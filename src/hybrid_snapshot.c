@@ -3155,7 +3155,7 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
     }
     if (sv->slots_form) {
         /* A RESP stream, as slotSnapshotSaveRio() starts: module commands and FUNCTION RESTORE. */
-        if (slotSnapshotWritePrelude(rdb) == C_ERR) { err_op = "slotSnapshotWritePrelude"; goto werr; }
+        if (slotSnapshotWriteHeader(rdb) == C_ERR) { err_op = "slotSnapshotWriteHeader"; goto werr; }
     } else if (sv->aof_cmd_form) {
         /* Timestamp annotation and the functions, as rewriteAppendOnlyFileRio starts. */
         if (rewriteAppendOnlyFileHeader(rdb) == C_ERR) { err_op = "rewriteAppendOnlyFileHeader"; goto werr; }
