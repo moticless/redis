@@ -63,7 +63,7 @@ memory.
 | 1 | Capture per-db (and per-slot) key and expire counts for `RESIZEDB` / `SLOT_INFO`. | | |
 | 2 | **Freeze**: for every non-empty keyspace dict take one reference, stamp it `(generation, PENDING)` and record it in the save's table; install the store's snapshot guard. Nothing is paused, nothing allocated per dict. | | |
 | 3 | `redisFork()`. The arena stays `MADV_DONTFORK`. | | Inherits the HYBSNAP_FORK values (copy-on-write), the forkable half of the server, no headers, no tables, no small values. Reserves the arena's address range `PROT_NONE` so its own mappings cannot land there. |
-| 4 | Start the scan thread; register the completion notifier with the event loop. Serve commands: every keyspace write goes through the funnel (section 3). | Walk the save's table of dicts in scan order (section 3, the credit window). For each dict: claim it, announce its layout position and read its table sizes, then announce batches of 128 buckets (plus the prefetch lookahead) and read their chains with atomic loads, staying below `hi` and skipping keys whose save epoch is the save's (emitted ahead, or created after the fork instant); publish `lo` behind each bucket. HYBSNAP_NOFORK keys are serialized into a 64 KB staging buffer; HYBSNAP_FORK keys become KVOBJ messages. Every `W` buckets (default 1024) and at the end of each dict forward what the main thread queued. | Write the RDB header (or the AOF prologue). Then loop: take the small channel while the parent reports at least 1 MB of small backlog, waiting up to 20 ms for it to reach the pipe; otherwise take one big value. A BUFFER whose dependency (`robj_off`: big values that must precede it) is unmet is held until they are written. Track `SELECTDB` / `RESIZEDB` / `SLOT_INFO` (or `SELECT`) per message. |
+| 4 | Start the scan thread; register the completion notifier with the event loop. Serve commands: every keyspace write goes through the funnel (section 3). | Walk the save's table of dicts in scan order (section 3, the credit window). For each dict: claim it, announce its layout position and read its table sizes, then announce batches of 128 buckets (plus the prefetch lookahead) and read their chains with atomic loads, staying below `hi` and skipping keys whose save epoch is the save's (emitted ahead, or created after the fork instant); publish `lo` behind each bucket. HYBSNAP_NOFORK keys are serialized into a 64 KB staging buffer; HYBSNAP_FORK keys become KVOBJ messages. Every `W` buckets (default 1024) and at the end of each dict forward what the main thread queued. | Write the RDB header (or the AOF prologue). Then loop: take the small channel while the parent reports at least 1 MB of small backlog, waiting up to 20 ms for it to reach the pipe; otherwise take one big value. Track `SELECTDB` / `RESIZEDB` / `SLOT_INFO` (or `SELECT`) per message. |
 | 5 | Write back overlayed buckets at the end of every write section and once per cron tick: a bucket the thread has passed (its scan position below `lo`) gets its duplicate chain installed in the dict and its originals released. Complete slots the thread published as SCANNED: apply what is left, resume layout changes, mark DONE, drop the reference. Abort at the hard mark. | When a dict is fully read publish SCANNED. When all are read, set `lo` and `cur` past every position, wait once for an open write section to close (it may still be emitting), drain the queue a last time, send END with both channels' message counts. | Finish when both counts are consumed: footer, fsync, rename (or the EOF mark on the sockets). Exit. |
 | 6 | `checkChildrenDone` -> the classic done handler -> `hybsnapOnChildEnd`: abort the scan if the child failed or the scan is unfinished, join the thread, release every remaining state, publish the last-save peaks. | Joined. | Reaped. |
 
@@ -458,7 +458,6 @@ the single-child rule applies as for any fork.
 | `save-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values; affects values placed from then on |
 | `hybrid-snapshot-max-retained-bytes` | 256mb | the hard mark over retained originals plus main-thread queued bytes; 0 unlimited |
 | `hybrid-snapshot-max-queued-bytes` | 100mb | the bound over the scan thread's two queues; 0 unbounded |
-| `hybrid-snapshot-tag-all` | no | debug: every BUFFER depends on all big values sent before it |
 
 **INFO memory**
 
@@ -550,7 +549,6 @@ MADV_DONTFORK`.
 - **small channel** / **big channel**: the two pipes to the child; BUFFER messages on the first,
   KVOBJ, END and ABORT on the second. "Small" names the channel, not the class: a BUFFER may carry
   HYBSNAP_FORK headers the main thread emitted inline.
-- **dependency**: the count of big values that must precede a BUFFER in the output (`robj_off`).
 
 ## 10. Invariants
 

@@ -1572,42 +1572,6 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert_equal $digest [debug_digest]
         }
 
-        test {Hybrid snapshot harness: a buffer that depends on big values waits for them (debug tag-all), the save completes and reloads equal} {
-            r flushall
-            r config set rdbcompression no
-            r config set hybrid-snapshot-tag-all yes
-            populate 60000 tg: 60
-            for {set h 0} {$h < 4} {incr h} {
-                set args {}
-                for {set j 0} {$j < 2000} {incr j} { lappend args f$j [string repeat v 40] }
-                r hset tgh:$h {*}$args
-            }
-            assert_equal hashtable [r object encoding tgh:0]
-            set digest [debug_digest]
-            r config set hybrid-snapshot-max-queued-bytes 1mb
-            r config set rdb-key-save-delay 20
-            r bgsave
-            snap_wait_save_started
-            set child [get_child_pid 0]
-            # a stopped child lets the small backlog build past the bound, so
-            # that once continued it drains small first and meets buffers whose
-            # dependency on the big values is not met yet
-            exec kill -STOP $child
-            # writes to the big hashes hand them to the child at once (emitted
-            # ahead): every later buffer depends on them
-            for {set i 0} {$i < 100} {incr i} { r hset tgh:[expr {$i % 4}] new$i v }
-            wait_for_condition 300 50 {[s snap_save_queued_bytes] >= 1000000} else { exec kill -CONT $child; fail "queue did not fill" }   ;# 15 s: rdb-key-save-delay sleeps stretch under a loaded suite
-            exec kill -CONT $child
-            r config set rdb-key-save-delay 0
-            snap_wait_bgsave_done
-            assert_equal ok [s rdb_last_bgsave_status]
-            r config set hybrid-snapshot-tag-all no
-            r config set hybrid-snapshot-max-queued-bytes 100mb
-            r config set rdbcompression yes
-            r debug reload nosave
-            assert_equal $digest [debug_digest]
-        }
-
         foreach prealloc {yes no} {
             test "Hybrid snapshot: emit-ahead serializes only the written key, the scan skips it by its epoch (epoch-prealloc $prealloc)" {
                 r config set hybrid-snapshot-epoch-prealloc $prealloc

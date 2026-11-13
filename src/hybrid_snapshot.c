@@ -223,9 +223,7 @@ typedef struct hybsnapMsgHdr {
     int32_t slot;
     uint32_t len;        /* payload bytes */
     uint32_t robj_off;   /* KVOBJ: offset of the robj inside the copied allocation.
-                          * BUFFER: dependency, the number of big values (KVOBJ messages) that
-                          * must precede this buffer in the output (0 = none; reserved for inline
-                          * replication, whose buffers carry commands on big keys) */
+                          * END: the number of KVOBJ messages sent. BUFFER: 0 */
     uint64_t src_addr;   /* KVOBJ: parent address of the copied allocation, to relocate
                           * pointers into it (an EMBSTR value points inside its kvobj) */
 } hybsnapMsgHdr;
@@ -266,7 +264,6 @@ struct hybsnapSave {
     int pipe_rd, pipe_wr;             /* small channel */
     int big_rd, big_wr;               /* big channel */
     hybsnapShared *shared;
-    int tag_all;                      /* debug (hybrid-snapshot-tag-all): every BUFFER depends on all big values sent before it */
     hybsnapDbSizes *sizes;
     int req, rdbflags;
     hybsnapSaveKind kind;
@@ -2109,8 +2106,7 @@ static void hybsnapScanProgress(hybsnapScanCtx *ctx, long *slots_total, long *sl
  * and at the end of each dict, in order). The big channel carries one KVOBJ message per
  * HYBSNAP_FORK key (a copy of the kvobj header; the child follows the value
  * pointer into its own snapshot), then END with both channels' message
- * counts. A BUFFER may depend on big values that must precede it in the
- * output (robj_off); the child holds it until they are written.
+ * counts.
  *
  * The child owns the output: RDB header, SELECTDB/RESIZEDB/SLOT_INFO (or
  * SELECT in AOF command form) tracked per message, records, footer, fsync,
@@ -2916,16 +2912,6 @@ static void hybsnapOutClear(hybsnapSave *sv) {
 static int hybsnapOutEnqueue(hybsnapSave *sv, sds m, uint32_t type) {
     size_t n = sdslen(m);
     int big = (type == HYBSNAP_MSG_KVOBJ || type == HYBSNAP_MSG_END || type == HYBSNAP_MSG_ABORT);
-    if (type == HYBSNAP_MSG_BUFFER) {
-        if (sv->tag_all) {
-            /* Debug: depend on every big value sent so far (inline replication
-             * would set the exact dependency per command). */
-            hybsnapMsgHdr h;
-            memcpy(&h, m, sizeof(h));
-            h.robj_off = sv->kv_seq;
-            memcpy(m, &h, sizeof(h));
-        }
-    }
     if (big) {
         listAddNodeTail(sv->bq, m);
         if (type == HYBSNAP_MSG_KVOBJ) sv->kv_seq++;
@@ -3132,7 +3118,7 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
     int error = 0;
     char *payload = NULL;
     size_t payload_cap = 0;
-    char *bigbuf = NULL;               /* KVOBJ copies: apart from 'payload', which may hold a held buffer */
+    char *bigbuf = NULL;               /* KVOBJ copies ('payload' takes the BUFFERs) */
     size_t bigbuf_cap = 0;
     long key_counter = 0, msgs = 0;
     int64_t info_updated_time = 0;
@@ -3185,14 +3171,11 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
      * big value otherwise. The bounded queue then never parks the scan thread
      * while we are inside a big value, and the big values come up as soon as
      * the small side is caught up (a single FIFO took the big values handed
-     * ahead by the main thread back to back and lost the overlap). A
-     * BUFFER whose dependency (header robj_off: big values that must precede
-     * it) is not met waits for the big channel. END carries both channels'
-     * message counts: we are done when both are consumed. */
+     * ahead by the main thread back to back and lost the overlap). END
+     * carries both channels' message counts: we are done when both are
+     * consumed. */
     uint64_t small_total = 0, small_seen = 0, kv_total = 0, kv_written = 0;
     int ended = 0;
-    hybsnapMsgHdr held;
-    int have_held = 0;                 /* a BUFFER (in 'payload') waiting for big values */
     /* rdb channel: replicas seen hanging up. Like the classic connset writer the
      * transfer goes on for the others and fails only when none is left; the
      * rio skips a dead connection by itself at its next write. */
@@ -3201,15 +3184,7 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
     for (;;) {
         hybsnapMsgHdr h;
         int src;   /* 0 = small channel, 1 = big channel */
-        if (have_held) {
-            if (held.robj_off <= kv_written) {
-                h = held;
-                have_held = 0;
-                goto write_small;
-            }
-            if (ended) { errno = EPROTO; err_op = "buffer depends on a big value that never comes"; goto werr; }
-            src = 1;
-        } else if (ended && small_seen == small_total) {
+        if (ended && small_seen == small_total) {
             break;
         } else {
             int small_open = !(ended && small_seen == small_total);
@@ -3318,12 +3293,6 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
             payload_cap = h.len;
         }
         if (h.len && hybsnapReadAll(sv->pipe_rd, payload, h.len) != 0) { err_op = "channel read (payload)"; goto werr; }
-        if (h.robj_off > kv_written) {
-            held = h;
-            have_held = 1;
-            continue;
-        }
-    write_small:
         if (hybsnapChildSelect(rdb, sv, h.dbid, h.slot, &cur_db, &cur_slot) != 0) { err_op = "selectdb"; goto werr; }
         if (rioWrite(rdb, payload, h.len) == 0) { err_op = "write buffer"; goto werr; }
     progress:
@@ -3595,7 +3564,6 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
     sv->bq = listCreate();
     sv->oq_pool = listCreate();
     sv->oq_limit = server.hybrid_snapshot_max_queued_bytes;
-    sv->tag_all = server.hybrid_snapshot_tag_all;
     hybsnapStageReset(sv);
     sv->stage_dbid = sv->stage_slot = -1;
     pthread_mutex_init(&sv->mq_lock, NULL);
