@@ -2675,20 +2675,21 @@ kvobj *hybsnapPrepareMutation(redisDb *db, robj *key, kvobj *kv) {
     return lookupKeyWriteWithFlags(db, key, LOOKUP_NOTOUCH|LOOKUP_NONOTIFY|LOOKUP_NOSTATS|LOOKUP_NOEXPIRE);
 }
 
-/* Debug-build check at the write funnels: is 'kv' pending save with a value
- * that may move on write? A HYBSNAP_FORK value whose top-level pointer never
- * moves (stream, hashtable, skiplist, quicklist, module type) may be written in
- * place while pending save: the child serializes its own fork-instant image,
- * and a later header copy still points at the same object (its LRU may be a
- * little stale). XACK/XACKDEL rely on this: they reach streams through a read
+/* Debug-build check at the write funnels: may 'kv' be changed in place, or
+ * deleted, now? Yes unless it is pending save with a value that may move on
+ * write. A HYBSNAP_FORK value whose top-level pointer never moves (stream,
+ * hashtable, skiplist, quicklist, module type) may be written in place while
+ * pending save: the child serializes its own fork-instant image, and a later
+ * header copy still points at the same object (its LRU may be a little
+ * stale). XACK/XACKDEL rely on this: they reach streams through a read
  * lookup. Single-allocation values (raw strings, listpacks, intsets) may move
  * and stay checked. */
-int hybsnapKvobjIsPendingSaveMovable(redisDb *db, kvobj *kv) {
+int hybsnapKvobjIsWritable(redisDb *db, kvobj *kv) {
     if (kv->type == OBJ_STREAM || kv->type == OBJ_MODULE ||
         kv->encoding == OBJ_ENCODING_HT || kv->encoding == OBJ_ENCODING_SKIPLIST ||
         kv->encoding == OBJ_ENCODING_QUICKLIST)
-        return 0;
-    return hybsnapKvobjIsPendingSave(db, kv);
+        return 1;
+    return !hybsnapKvobjIsPendingSave(db, kv);
 }
 
 /* CONFIG SET rdb-key-save-delay apply hook: reaches the running scan thread. */

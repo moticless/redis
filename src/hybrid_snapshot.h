@@ -247,10 +247,11 @@ int hybsnapKvobjIsPendingSave(redisDb *db, kvobj *kv);
 
 /* A read path about to write 'kv' in place: the object to write (the clone when the key was pending save). */
 kvobj *hybsnapPrepareMutation(redisDb *db, robj *key, kvobj *kv);
-/* Debug-build predicate and assertion at the write funnels: pending save, and the value may move on write. */
-int hybsnapKvobjIsPendingSaveMovable(redisDb *db, kvobj *kv);
-#define hybsnapDebugAssertNotPendingSaveMovable(db, kv) \
-    debugServerAssert((kv) == NULL || !((robj *)(kv))->iskvobj || !hybsnapKvobjIsPendingSaveMovable((db), (kvobj *)(kv)))
+
+/* Debug-build check at the write funnels (debugServerAssert): 'kv' is safe to
+ * change in place, or to delete, during a hybrid save (not pending save, or
+ * its value never moves). */
+int hybsnapKvobjIsWritable(redisDb *db, kvobj *kv);
 
 /* ---- Observability -------------------------------------------------------- */
 

@@ -609,7 +609,7 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
     }
     kvobj *old = dictGetKV(*link);
     kvobj *kvNew;
-    hybsnapDebugAssertNotPendingSaveMovable(db, old);
+    debugServerAssert(hybsnapKvobjIsWritable(db, old));
 
     int64_t oldlen = (int64_t) getObjectLength(old);
     int oldtype = old->type;
@@ -888,7 +888,7 @@ int dbGenericDelete(redisDb *db, robj *key, int async, int flags) {
 
     if (link) {
         kvobj *kv = dictGetKV(*link);
-        hybsnapDebugAssertNotPendingSaveMovable(db, kv);
+        debugServerAssert(hybsnapKvobjIsWritable(db, kv));
 
         int64_t oldlen = (int64_t) getObjectLength(kv);
         int type = kv->type;
@@ -1002,7 +1002,7 @@ kvobj *dbUnshareStringValue(redisDb *db, robj *key, kvobj *kv) {
 /* Like dbUnshareStringValue(), but accepts a optional link,
  * which can be used if we already have one, thus saving the dbFind call. */
 kvobj *dbUnshareStringValueByLink(redisDb *db, robj *key, kvobj *o, dictEntryLink link) {
-    hybsnapDebugAssertNotPendingSaveMovable(db, o);
+    debugServerAssert(hybsnapKvobjIsWritable(db, o));
     serverAssert(o->type == OBJ_STRING);
     if (o->refcount != 1 || o->encoding != OBJ_ENCODING_RAW) {
         robj *decoded = getDecodedObject(o);
@@ -1236,8 +1236,11 @@ long long dbTotalServerKeyCount(void) {
  * - signal: if true, trigger WATCH and client-side tracking invalidation
  */
 void keyModified(client *c, redisDb *db, robj *key, robj *val, int signal) {
-    hybsnapDebugAssertNotPendingSaveMovable(db, val);
-    if (val) updateLRM(val);
+    if (val) {
+        debugServerAssert(val->iskvobj);   /* a key's value */
+        debugServerAssert(hybsnapKvobjIsWritable(db, (kvobj *)val));
+        updateLRM(val);
+    }
     if (signal) {
         touchWatchedKey(db,key);
         trackingInvalidateKey(c,key,1);
@@ -2789,7 +2792,7 @@ int removeExpire(redisDb *db, robj *key) {
     dictEntry *de = *link;
     kvobj *kv = dictGetKV(de);
     kvobj *newkv = kvobjSetExpire(kv, -1);
-    hybsnapDebugAssertNotPendingSaveMovable(db, kv);
+    debugServerAssert(hybsnapKvobjIsWritable(db, kv));
     serverAssert(newkv == kv);
     kvstoreDictTwoPhaseUnlinkFree(db->expires, slot, link, table);
     return 1;
@@ -2817,7 +2820,7 @@ kvobj *setExpireByLink(client *c, redisDb *db, sds key, long long when, dictEntr
     }
     kvobj *kv = dictGetKV(*keyLink);
     long long old_when = kvobjGetExpire(kv);
-    hybsnapDebugAssertNotPendingSaveMovable(db, kv);
+    debugServerAssert(hybsnapKvobjIsWritable(db, kv));
 
     if (old_when != -1) { /* old expire */
         kvobj *kvnew = kvobjSetExpire(kv, when); /* release kv if reallocated */
@@ -3150,7 +3153,7 @@ static kvobj *dbFindGeneric(kvstore *kvs, sds key) {
  * lets a running hybrid snapshot prepare the key for the write first. One
  * exception: a value whose top-level pointer never moves (e.g. streams, as
  * XACK writes them) may be written after a read lookup, see
- * hybsnapKvobjIsPendingSaveMovable(). */
+ * hybsnapKvobjIsWritable(). */
 kvobj *dbFind(redisDb *db, sds key) {
     return dbFindGeneric(db->keys, key);
 }
