@@ -2293,6 +2293,14 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
         test {Hybrid snapshot harness (cluster mode): slots trimmed by atomic slot migration during a save stay in the dump, the save frees them when it passes them} {
             set nkeys 3000
             for {set i 0} {$i < $nkeys} {incr i} { R 0 set "key:$i" v }
+            # one migrated slot late in the range, above the lazyfree threshold:
+            # the save is the last to hold its dict and frees it on BIO
+            for {set i 0} {1} {incr i} {
+                set slot [R 0 cluster keyslot "{big$i}"]
+                if {$slot >= 7000 && $slot <= 8191} { set tag "{big$i}"; break }
+            }
+            for {set i 0} {$i < 200} {incr i} { R 0 set "$tag:$i" v }
+            incr nkeys 200
             assert_equal $nkeys [R 0 dbsize]
             # Hold the source in the streaming phase (after its snapshot child exited) ...
             R 0 debug asm-failpoint migrate-main-channel handoff-prep

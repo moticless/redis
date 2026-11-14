@@ -315,7 +315,8 @@ dict DONE and drops the save's reference. From then on writes to it are classic 
 **References.** A dict is owned by its store (one reference) and held by a running save (one
 more, taken at freeze). A store that frees, empties or moves a dict another holder references
 detaches it instead: the dict leaves the slot table and the store's bookkeeping, keeps its save
-state, and is freed by the last holder. Every dict holds a reference on its store, so a store
+state, and is freed by the last holder; when that is the save, a large one is freed on the
+lazyfree thread, as its store would have done. Every dict holds a reference on its store, so a store
 released on the lazyfree thread outlives its detached dicts. This is what lets FLUSHDB, an atomic
 slot migration's trim and a kvstore release run while the save still reads the dict. A generation
 stamp on every dict the save touched identifies its own state; because the save releases every

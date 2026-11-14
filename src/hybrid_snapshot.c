@@ -214,6 +214,7 @@ struct hybsnapScanCtx {
     void (*thread_init)(void *privdata);   /* first thing on the scan thread */
     void (*window_done)(void *privdata);   /* after every window, and before thread_done */
     void (*store_done)(void *privdata, int s);   /* main thread, when a store's last slot completed */
+    void (*free_retained)(dict *d);   /* main thread: frees a dict the save is the last to hold (the server's: on BIO); NULL frees it inline */
 };
 
 
@@ -1944,7 +1945,7 @@ static void hybsnapScanCompleteSlot(hybsnapScanCtx *ctx, int s, int didx, int ab
      * overlayed (normally none: they are written back as the window moves) go back to
      * the dict, the dict is unfrozen, and the save's reference goes: a dict
      * its store let go of meanwhile (freed, emptied, moved and released) is
-     * freed here. */
+     * freed here, a large one on the lazyfree thread. */
     dict *d = hybsnapTableDict(ctx, s, didx);
     serverAssert(d != NULL);
     /* DONE first: the release below writes the overlay back and then asks the
@@ -1957,9 +1958,11 @@ static void hybsnapScanCompleteSlot(hybsnapScanCtx *ctx, int s, int didx, int ab
     hybsnapWordStore(d, HYBSNAP_WORD(ctx->gen, HYBSNAP_SLOT_DONE));
     hybsnapScanStateRelease(d);
     if (ctx->slot_done) ctx->slot_done(ctx->privdata, s, didx, aborted);
-    if (kvstoreDictRefcount(d) == 1) { ctx->retained_dicts++; hybsnap_stat_retained_dicts++; }   /* the save outlived the store's hold on it */
+    int last = kvstoreDictRefcount(d) == 1;   /* the save outlived the store's hold on it */
+    if (last) { ctx->retained_dicts++; hybsnap_stat_retained_dicts++; }
     __atomic_store_n(&ctx->store[s].dicts[didx], NULL, __ATOMIC_RELAXED);
-    kvstoreDictUnref(d);
+    if (last && ctx->free_retained) ctx->free_retained(d);
+    else kvstoreDictUnref(d);
     ctx->store[s].nrefs--;
     ctx->slots_done++;
     if (ctx->store[s].nrefs == 0) hybsnapScanStoreDone(ctx, s);
@@ -3584,6 +3587,7 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
     sv->scan->thread_done = hybsnapSaveThreadDone;
     sv->scan->thread_init = hybsnapSaveThreadInit;
     sv->scan->window_done = hybsnapSaveWindowDone;
+    sv->scan->free_retained = freeDetachedDictAsync;
     return sv;
 }
 
