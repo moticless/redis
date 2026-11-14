@@ -364,7 +364,7 @@ static hybsnapScanCtx *hybsnapScanCreate(kvstore **stores, int num_stores, hybsn
                             hybsnapScanSlotDoneFn *slot_done, void *privdata);
 /* Before start: the keyspace overlay callbacks (clone, free_orig, enter, prepare). */
 static void hybsnapScanSetOverlay(hybsnapScanCtx *ctx, const kvstoreSnapHooks *hooks, void **store_privdata);
-/* Before start, cluster mode: freeze and scan only the slots whose bit is set (CLUSTER_SLOTS bits, must outlive the scan). */
+/* Before start, cluster mode: freeze and scan only these slot ranges (borrowed, read by the freeze only). */
 static void hybsnapScanSetSlotRanges(hybsnapScanCtx *ctx, const slotRangeArray *ranges);
 /* Main thread: freeze every store (the fork instant), then, after the fork, spawn the thread; C_OK / C_ERR. */
 static void hybsnapScanFreeze(hybsnapScanCtx *ctx);
@@ -3814,7 +3814,8 @@ void hybsnapSaveAbort(void) {
     hybsnapSave *sv = hybsnap_save;
     sv->aborted = 1;
     /* Stops the thread within one cursor step, joins it, completes every slot.
-     * A thread blocked on write() returns once the child reads or dies. */
+     * The pipes are non-blocking: a thread waiting for the child to read sees
+     * the abort within one 100 ms poll (hybsnapOutDrain). */
     hybsnapScanAbort(sv->scan);
     /* Every slot is complete and every overlay released: the stores are not
      * ours to look at any more (the aborting FLUSHALL ASYNC or full-sync load
