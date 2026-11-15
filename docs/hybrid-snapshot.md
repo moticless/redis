@@ -317,8 +317,10 @@ more, taken at freeze). A store that frees, empties or moves a dict another hold
 detaches it instead: the dict leaves the slot table and the store's bookkeeping, keeps its save
 state, and is freed by the last holder; when that is the save, a large one is freed on the
 lazyfree thread, as its store would have done. Every dict holds a reference on its store, so a store
-released on the lazyfree thread outlives its detached dicts. This is what lets FLUSHDB, an atomic
-slot migration's trim and a kvstore release run while the save still reads the dict. A generation
+released on the lazyfree thread outlives its detached dicts. This is what lets FLUSHDB, SFLUSH and a
+kvstore release run while the save still reads the dict. An atomic slot migration's background
+trim of slots the node no longer serves does not detach them: it waits until the save has
+completed every one of its slots (section 5). A generation
 stamp on every dict the save touched identifies its own state; because the save releases every
 state it attached before its guard comes off, no state can outlive its save and no leftover
 handling exists.
@@ -390,7 +392,7 @@ What happens when something else touches the keyspace or the child during a hybr
 | a replica's full-sync load | the replica's own running save is ended by its `killRDBChild` before the load | yes |
 | hybrid AOF rewrite and FLUSHALL | the rewrite finishes on the detached dbs; the FLUSHALL lands in the INCR file | yes, the classic save keeps its AOF child |
 | atomic slot migration's slot snapshot | start, success, failure and cancel run through replication's hooks into the migration's state machine (`asmSlotSnapshotAndStreamStart`, `asmSlotSnapshotSucceed`, `asmSlotSnapshotFailed`, `killRDBChild` on cancel), the same path a hybrid full sync takes; the slot set is fixed at the fork instant from the migrate task, like the trim set below | yes |
-| atomic slot migration's trim | keys of slots under a trim job at the fork instant are skipped and counted in the "keys skipped" log line, as the classic child skips them; a trim that starts during the save is not in that set, its moved slot dicts stay with the save (references), are serialized to the end and freed when their slots complete | yes |
+| atomic slot migration's trim | keys of slots under a trim job at the fork instant are skipped and counted in the "keys skipped" log line, as the classic child skips them; the freeze leaves those slots' dicts out, so the save never holds one and the trim deletes from them as from any dict; a trim that starts during the save is not in that set: a background trim of slots the node no longer serves (migration cleanup, a failed import, TRIMSLOTS on a replica) is started (propagated, its slots refused and skipped like any trimmed slot) but moves nothing until the save has completed all of its slots, then runs as without a save, its histogram pass on BIO (INFO `cluster_slot_migration_bg_trim_deferred`); SFLUSH (experimental) trims slots still served and cannot wait: its moved slot dicts stay with the save (references), are serialized to the end, their keys accounted on the main thread, and freed when their slots complete | yes |
 | rehash and resize | dicts are paused before `hi` may pass their layout, and while the thread is on them; dicts beyond `hi` grow and shrink freely (the keys carry their epochs) | the classic save avoids resizing while a child exists |
 | active defrag | off while a child exists (classic rule); the arena's tcache is flushed once a second by cron | yes |
 | key expiry and eviction | active expiry and eviction continue; deletes go through the funnel; LRU/LFU updates on lookups are skipped while a child exists | yes |
