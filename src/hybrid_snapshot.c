@@ -173,6 +173,9 @@ struct hybsnapScanCtx {
                                        start; the server keyspace; the unit tests' plain string keys have no epoch) */
     const slotRangeArray *slot_ranges;   /* cluster mode, optional: freeze and scan only these slots (a slot snapshot);
                                             borrowed, read by the freeze only, cleared after it */
+    const uint8_t *skip_dicts;      /* optional, one bit per dict index: the freeze leaves these out (cluster mode:
+                                       slots under a trim job); borrowed, read by the freeze only, cleared after it */
+    long long skipped_keys;         /* keys of the non-empty dicts skip_dicts left out, summed by the freeze */
 
     hybsnapScanDispatchFn *dispatch;
     hybsnapScanSlotDoneFn *slot_done;
@@ -288,12 +291,15 @@ struct hybsnapSave {
     int stage_dbid, stage_slot;
     redisAtomic int64_t keys_nofork, keys_fork, bytes_sent;
     /* Cluster mode: the slots an atomic slot migration was trimming at the
-     * fork instant, one bit each (NULL when none). Their keys are leaving the
-     * node: the classic child skips them, reading the fork-instant copy of the
-     * trim jobs, and so do the two producers here. A trim that starts during
-     * the save is not in the set, as in the classic save. */
+     * fork instant, one bit each (NULL when none), until the freeze. Their keys
+     * are leaving the node: the classic child skips them, reading the
+     * fork-instant copy of the trim jobs, and the freeze leaves their dicts
+     * out (skip_dicts): the save never holds one, so their trim, under way at
+     * the fork instant, runs past the save as if there were none. A trim that
+     * starts during the save is not in the set, as in the classic save.
+     * keys_skipped: their keys at the fork instant, for the end-of-save line. */
     uint8_t *trim_slots;
-    redisAtomic int64_t keys_skipped;
+    int64_t keys_skipped;
     /* Main-thread emission (emit-ahead): records the main thread serialized
      * before writing a bucket the thread had not reached. mq_lock guards
      * mq (ready messages) and mstage (the partial BUFFER of one (db, slot));
@@ -1693,8 +1699,8 @@ static void hybsnapScanFreezeStore(hybsnapScanCtx *ctx, int s) {
     if (kvstoreSize(kvs) == 0) return;
     int n = st->num_dicts;
     st->dicts = zcalloc(sizeof(dict *) * n);
-    /* Every dict, or only those of the slot ranges: a dict outside them is
-     * not ours, a plain dict throughout. */
+    /* Every dict, or only those of the slot ranges, less the skipped ones: a
+     * dict left out is not ours, a plain dict throughout. */
     const slotRangeArray *sr = ctx->slot_ranges;
     int nr = sr ? sr->num_ranges : 1;
     for (int r = 0; r < nr; r++) {
@@ -1704,6 +1710,10 @@ static void hybsnapScanFreezeStore(hybsnapScanCtx *ctx, int s) {
         for (int didx = first; didx <= last; didx++) {
             dict *d = kvstoreGetDict(kvs, didx);
             if (!d || dictSize(d) == 0) continue;
+            if (ctx->skip_dicts && (ctx->skip_dicts[didx >> 3] & (1u << (didx & 7)))) {
+                ctx->skipped_keys += dictSize(d);   /* nothing overlayed before the freeze */
+                continue;
+            }
             kvstoreDictRetain(kvs, didx);
             hybsnapWordStore(d, HYBSNAP_WORD(ctx->gen, HYBSNAP_SLOT_PENDING));
             st->dicts[didx] = d;
@@ -1896,6 +1906,7 @@ static void hybsnapScanFreeze(hybsnapScanCtx *ctx) {
     hybsnapEpochBegin(ctx);
     for (int s = 0; s < ctx->num_stores; s++) hybsnapScanFreezeStore(ctx, s);
     ctx->slot_ranges = NULL;   /* borrowed: never read past the freeze */
+    ctx->skip_dicts = NULL;
     ctx->ring = zmalloc(sizeof(uint64_t) * (ctx->slots_total ? ctx->slots_total : 1));
     ctx->frozen_all = 1;
 }
@@ -2158,7 +2169,6 @@ size_t hybsnapSaveOverheadBytes(void) {
     bytes += (size_t)sv->dbnum * sizeof(hybsnapDbSizes);
     for (int j = 0; j < sv->dbnum; j++)
         bytes += (size_t)sv->sizes[j].nslots * 2 * sizeof(uint64_t);
-    if (sv->trim_slots) bytes += CLUSTER_SLOTS / 8;
     return bytes;
 }
 
@@ -2352,12 +2362,6 @@ static void hybsnapSaveMainStageFlushLocked(hybsnapSave *sv) {
     sv->mstage = hybsnapMsgNew(0);
 }
 
-/* Cluster mode: is slot didx one an atomic slot migration was trimming at the
- * fork instant? Its keys are skipped by every producer (classic parity). */
-static inline int hybsnapSaveSlotTrimmed(hybsnapSave *sv, int didx) {
-    return sv->trim_slots && (sv->trim_slots[didx >> 3] & (1u << (didx & 7)));
-}
-
 /* One record of 'kv' in the save's format, from any producer (main thread,
  * scan thread, child): the RDB key-value pair, or for an AOF rewrite without
  * the preamble the command form rewriteAppendOnlyFileRio writes per key
@@ -2374,10 +2378,6 @@ static int hybsnapSaveWriteRecord(hybsnapSave *sv, rio *r, kvobj *kv, int dbid) 
  * now, i.e. still at its fork-instant state (a key pending save is never
  * written in place before this). */
 static void hybsnapSaveEmitKey(hybsnapSave *sv, int s, int didx, kvobj *kv) {
-    if (hybsnapSaveSlotTrimmed(sv, didx)) {
-        atomicIncr(sv->keys_skipped, 1);
-        return;
-    }
     hybsnap_main_emitting = 1;
     hybsnapValueClass cls = hybsnapKeyClass(kv);
     if (cls == HYBSNAP_NOFORK && getModuleMetaBits(kv->metabits)) cls = HYBSNAP_FORK;
@@ -2973,10 +2973,6 @@ static void hybsnapStageFlush(hybsnapSave *sv) {
 /* Scan thread: one fork-instant key. Read-only on the keyspace. */
 static void hybsnapSaveDispatch(void *priv, int s, int didx, kvobj *kv) {
     hybsnapSave *sv = priv;
-    if (hybsnapSaveSlotTrimmed(sv, didx)) {
-        atomicIncr(sv->keys_skipped, 1);
-        return;
-    }
     if (sv->stage_dbid != s || sv->stage_slot != didx) {
         hybsnapStageFlush(sv);
         sv->stage_dbid = s;
@@ -3582,6 +3578,7 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
     sv->scan = hybsnapScanCreate(sv->stores, sv->dbnum, hybsnapSaveDispatch, NULL, sv);
     sv->scan->skip_stamped = 1;
     if (sv->slots_form) hybsnapScanSetSlotRanges(sv->scan, asmMigratingSlotRanges());
+    sv->scan->skip_dicts = sv->trim_slots;
     hybsnapScanSetOverlay(sv->scan, &hybsnap_server_hooks, NULL);
     sv->scan->store_done = hybsnapSaveStoreDone;
     sv->scan->thread_done = hybsnapSaveThreadDone;
@@ -3605,6 +3602,9 @@ static int hybsnapSaveLaunch(hybsnapSave *sv) {
     mstime_t freeze_lat;
     latencyStartMonitor(freeze_lat);
     hybsnapScanFreeze(sv->scan);
+    sv->keys_skipped = sv->scan->skipped_keys;
+    zfree(sv->trim_slots);   /* read by the freeze only */
+    sv->trim_slots = NULL;
     latencyEndMonitor(freeze_lat);
     latencyAddSampleIfNeeded("hybrid-freeze", freeze_lat);
     pid_t childpid = redisFork(hybsnapIsAof(sv) ? CHILD_TYPE_AOF : CHILD_TYPE_RDB, REDIS_FORK_NO_KEYSPACE);
@@ -3863,7 +3863,7 @@ void hybsnapOnChildEnd(int exitcode, int bysignal) {
         int64_t nofork, fork, skipped, main;
         atomicGet(sv->keys_nofork, nofork);
         atomicGet(sv->keys_fork, fork);
-        atomicGet(sv->keys_skipped, skipped);
+        skipped = sv->keys_skipped;
         atomicGet(sv->main_keys, main);
         serverLog(LL_NOTICE, "%s done, %" PRId64 " keys saved, %" PRId64 " keys skipped.",
                   hybsnapIsAof(sv) ? "AOF rewrite" : sv->slots_form ? "Slot snapshot" : "BGSAVE",
