@@ -77,7 +77,12 @@ time:
 - **Modules.** `rdb_save` used to run in a child with a consistent copy of everything. Forkless
   runs it on a background thread while the module's own commands keep mutating its values, so
   every module must certify thread safety and teach its write paths that a key open can now fail
-  because the saver holds the key.
+  because the saver holds the key. Data outside the keyspace gets no snapshot at all. `aux_save`
+  runs on the main thread, with every client waiting, so the contract limits a forkless module to
+  a small aux section written before the keyspace. The section after the keyspace is still called,
+  and nothing refuses a module that registers one: in a forkless BGSAVE it runs when the save ends,
+  so the file pairs keys and a replication offset from the start of the save with module state
+  from its end.
 
 These costs follow from the decision to snapshot inside the live address space, and they are the
 reason we did not take that road.
