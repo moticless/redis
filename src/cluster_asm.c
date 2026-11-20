@@ -107,7 +107,7 @@ typedef struct asmTrimJob {
     uint64_t client_id;    /* Client ID waiting for trim completion (0 if none) */
     int migration_cleanup; /* Whether this is a migration cleanup of slots no longer owned */
     asmBgTrimState *bg;    /* Allocated only for background trim */
-    int held_range;        /* save_held_trim_jobs: first slot a hybrid save may still hold, */
+    int held_range;        /* save_wait_trim_jobs: first slot a hybrid save may still hold, */
     int held_slot;         /* as (range index, slot); -1: the range's start (asmTrimJobHeldBySave) */
 } asmTrimJob;
 
@@ -118,7 +118,7 @@ struct asmManager {
     list *archived_tasks;               /* List of archived asmTask */
     list *pending_trim_jobs;            /* List of pending trim jobs (due to write pause) */
     list *active_trim_jobs;             /* List of active trim jobs */
-    list *save_held_trim_jobs;          /* Background trims of slots no longer served, started but
+    list *save_wait_trim_jobs;          /* Background trims of slots no longer served, started but
                                            waiting for a hybrid save to let go of their slot dicts */
     slotRangeArrayIter *active_trim_it; /* Iterator of the current active trim job */
     size_t sync_buffer_peak;            /* Peak size of sync buffer */
@@ -203,7 +203,7 @@ static void asmSyncBufferReadFromConn(connection *conn);
 static void propagateTrimSlots(slotRangeArray *slots);
 void asmTrimJobSchedule(slotRangeArray *slots);
 void asmTrimJobProcessPending(void);
-static void asmTrimJobProcessSaveHeld(void);
+static void asmTrimJobProcessSaveWait(void);
 void asmCancelPendingTrimJobs(void);
 void asmTriggerActiveTrim(asmTrimJob *job);
 void asmActiveTrimEnd(void);
@@ -224,7 +224,7 @@ void asmInit(void) {
     asmManager->debug_trim_method = ASM_DEBUG_TRIM_DEFAULT;
     asmManager->debug_active_trim_delay = 0;
     asmManager->active_trim_jobs = listCreate();
-    asmManager->save_held_trim_jobs = listCreate();
+    asmManager->save_wait_trim_jobs = listCreate();
     asmManager->active_trim_started = 0;
     asmManager->active_trim_completed = 0;
     asmManager->active_trim_cancelled = 0;
@@ -371,7 +371,7 @@ sds asmCatInfoString(sds info) {
                         "cluster_slot_migration_stats_active_trim_started:%llu\r\n"
                         "cluster_slot_migration_stats_active_trim_completed:%llu\r\n"
                         "cluster_slot_migration_stats_active_trim_cancelled:%llu\r\n"
-                        "cluster_slot_migration_bg_trim_deferred:%lu\r\n",
+                        "cluster_slot_migration_bg_trim_save_wait:%lu\r\n",
                         active_tasks,
                         listLength(asmManager->active_trim_jobs),
                         asmManager->active_trim_current_job_keys,
@@ -379,7 +379,7 @@ sds asmCatInfoString(sds info) {
                         asmManager->active_trim_started,
                         asmManager->active_trim_completed,
                         asmManager->active_trim_cancelled,
-                        listLength(asmManager->save_held_trim_jobs));
+                        listLength(asmManager->save_wait_trim_jobs));
 }
 
 void asmTaskReset(asmTask *task) {
@@ -2707,8 +2707,11 @@ void asmSendStreamEofIfDrained(asmTask *task) {
 }
 
 void asmBeforeSleep(void) {
-    asmTrimJobProcessSaveHeld();
+    /* Process any pending trim jobs. */
     asmTrimJobProcessPending();
+    
+    /* start bg trims waiting for a hybrid save that has let go of their slots. */
+    asmTrimJobProcessSaveWait();
 
     if (listLength(asmManager->tasks) == 0) return;
     asmTask *task = listNodeValue(listFirst(asmManager->tasks));
@@ -2952,7 +2955,7 @@ int isSlotInTrimJob(int slot) {
     }
 
     /* Check if the slot is in a background trim waiting for a hybrid save. */
-    listRewind(asmManager->save_held_trim_jobs, &li);
+    listRewind(asmManager->save_wait_trim_jobs, &li);
     while ((ln = listNext(&li)) != NULL) {
         asmTrimJob *job = listNodeValue(ln);
         if (slotRangeArrayOverlaps(job->slots, &req))
@@ -3141,25 +3144,6 @@ static void asmTrimJobAccountKv(asmTrimJob *trim_job, kvobj *kv) {
     }
 }
 
-/* Main thread, before a slot dict is moved out: a dict a running hybrid save
- * still reads goes to the BIO thread's kvstore with the save's
- * reference on it, the save's thread keeps reading it and the main thread
- * completes it there, so the BIO pass below leaves it alone. Its keys are
- * accounted here instead, through the live (overlay-aware) view. Only SFLUSH
- * gets here with such a dict: its slots are still served, the flush cannot
- * wait; a trim of slots no longer served waits for the save to let go of them
- * (asmTrimJobDeferForSave). */
-static void asmTrimJobAccountHeldSlot(asmTrimJob *trim_job, int slot) {
-    dict *d = kvstoreGetDict(server.db[0].keys, slot);
-    if (!d || kvstoreDictRefcount(d) == 1) return;
-    debugServerAssert(!trim_job->migration_cleanup);
-    kvstoreDictIterator it;
-    kvstoreInitDictSafeIterator(&it, server.db[0].keys, slot);
-    dictEntry *de;
-    while ((de = kvstoreDictIteratorNext(&it)) != NULL) asmTrimJobAccountKv(trim_job, dictGetKV(de));
-    kvstoreResetDictIterator(&it);
-}
-
 /* Populate the histogram deltas while the detached slot dictionaries are
  * owned by the BIO thread. The completion callback applies these deltas in
  * the main thread before freeing the trim job. */
@@ -3169,13 +3153,15 @@ static void asmTrimJobPopulateDeltaHistograms(kvstore *kvs, void *userdata) {
 
     for (int didx = 0; didx < kvstoreNumDicts(kvs); didx++) {
         dict *d = kvstoreGetDict(kvs, didx);
-        /* A dict a hybrid save still holds was accounted on the main thread
-         * before the move; the save's thread reads it right now. */
-        if (!d || kvstoreDictDetached(d)) continue;
+        if (!d) continue;
+        /* No dict a hybrid save still holds is moved here (asmTrimJobStart):
+         * the save's thread would be reading it right now. */
+        serverAssert(!kvstoreDictDetached(d));
         kvstoreDictIterator it;
         kvstoreInitDictSafeIterator(&it, kvs, didx);
         dictEntry *de;
-        while ((de = kvstoreDictIteratorNext(&it)) != NULL) asmTrimJobAccountKv(trim_job, dictGetKV(de));
+        while ((de = kvstoreDictIteratorNext(&it)) != NULL) 
+            asmTrimJobAccountKv(trim_job, dictGetKV(de));
         kvstoreResetDictIterator(&it);
     }
 }
@@ -3259,7 +3245,6 @@ static void asmTriggerBackgroundTrim(asmTrimJob *job) {
     for (int i = 0; i < slots->num_ranges; i++) {
         for (int slot = slots->ranges[i].start; slot <= slots->ranges[i].end; slot++) {
             total_keys += kvstoreDictSize(server.db[0].keys, slot);
-            asmTrimJobAccountHeldSlot(job, slot);
             kvstoreMoveDict(server.db[0].keys, keys, slot);
             kvstoreMoveDict(server.db[0].expires, expires, slot);
             estoreMoveEbuckets(server.db[0].subexpires, subexpires, slot);
@@ -3292,11 +3277,9 @@ static void asmTriggerBackgroundTrim(asmTrimJob *job) {
     asmUnblockMasterAfterTrim();
 }
 
-/* Does a running hybrid save still hold a slot dict of the job (a reference
- * on it, refcount > 1)? It holds each fork-instant dict until it completes its
- * slot. Resumes from the job's cursor and moves it past the released slots: a
- * slot the save let go of is never held again, since a save leaves the slots
- * under a trim job out of its freeze. */
+/* Does a hybrid save still hold (refcount > 1) any slot dict of the job? Resumes
+ * from the job's cursor and moves it past released slots, which stay released: a
+ * save leaves slots under a trim job out of its freeze. */
 static int asmTrimJobHeldBySave(asmTrimJob *job) {
     slotRangeArray *slots = job->slots;
     while (job->held_range < slots->num_ranges) {
@@ -3312,29 +3295,41 @@ static int asmTrimJobHeldBySave(asmTrimJob *job) {
     return 0;
 }
 
-/* A background trim of slots this node no longer serves, some of whose dicts a
- * running hybrid save still reads: started (propagated, counted as a trim in
- * progress, the slots refused and skipped like any trimmed slot), but nothing is
- * moved until the save has completed every one of those slots. The save would
- * keep each dict alive until then anyway; moved now, its keys could not be
- * accounted off the main thread (the save's overlay is still written back into
- * it). asmTrimJobProcessSaveHeld() starts it. */
-static void asmTrimJobDeferForSave(asmTrimJob *job) {
-    listAddNodeTail(asmManager->save_held_trim_jobs, job);
+/* Park a bg trim of unserved slots a hybrid save still reads: it counts as started
+ * (propagated, slots refused), but moves nothing until the save releases them all,
+ * since a held dict's keys can't be accounted off the main thread. */
+static void asmTrimJobWaitForSave(asmTrimJob *job) {
+    listAddNodeTail(asmManager->save_wait_trim_jobs, job);
     sds str = slotRangeArrayToString(job->slots);
-    serverLog(LL_NOTICE, "Background trim for slots %s deferred: a hybrid save still reads them.", str);
+    serverLog(LL_NOTICE, "Background trim for slots %s waits for a hybrid save that still reads them.", str);
     sdsfree(str);
 }
 
-/* asmBeforeSleep: start the deferred background trims the hybrid save has let
- * go of. */
-static void asmTrimJobProcessSaveHeld(void) {
+/* BeforeSleep: start bg trims waiting for a hybrid save that has let go of their slots.
+ * Not while client writes are paused or a module disables trim (as pending/active trim);
+ * already propagated, so no replica-pause gate and no cancel on a replica. */
+static void asmTrimJobProcessSaveWait(void) {
+    static int blocked = 0;
     listNode *ln, *next;
-    for (ln = listFirst(asmManager->save_held_trim_jobs); ln; ln = next) {
+    for (ln = listFirst(asmManager->save_wait_trim_jobs); ln; ln = next) {
         next = listNextNode(ln);
         asmTrimJob *job = listNodeValue(ln);
         if (asmTrimJobHeldBySave(job)) continue;
-        listDelNode(asmManager->save_held_trim_jobs, ln);
+        int disabled_by_module = server.cluster_module_trim_disablers > 0;
+        if (isPausedActions(PAUSE_ACTION_CLIENT_ALL) ||
+            isPausedActions(PAUSE_ACTION_CLIENT_WRITE) ||
+            disabled_by_module)
+        {
+            if (blocked == 0) {
+                blocked = 1;
+                const char *reason = disabled_by_module ? "trim is disabled by module" :
+                                                           "pause action is in effect";
+                serverLog(LL_NOTICE, "Background trims a hybrid save let go of are blocked since %s.", reason);
+            }
+            return;
+        }
+        blocked = 0;
+        listDelNode(asmManager->save_wait_trim_jobs, ln);
         asmTriggerBackgroundTrim(job);
     }
 }
@@ -3400,15 +3395,21 @@ static int asmTrimJobStart(asmTrimJob *job) {
      *   protocol. For now, we just use active trim to trim the slots.
      * 3. Module subscribers: If any module is subscribed to TRIMMED event, we
      *   assume module needs per key notification and cannot use background trim.
-     */
+     * 4. SFLUSH of slots a hybrid save still reads: still served, so it can't
+     *   wait for the save, and bg trim can't move a held dict. Active trim
+     *   deletes through the save like any write.
+     * A bg trim of unserved slots a save holds waits instead (asmTrimJobWaitForSave),
+     * so bg trim never moves a dict a save holds. */
+    int heldbysave = asmTrimJobHeldBySave(job);
     int activetrim = server.tracking_clients != 0 ||
                      (asmManager->debug_trim_method == ASM_DEBUG_TRIM_ACTIVE) ||
                      (asmManager->debug_trim_method == ASM_DEBUG_TRIM_DEFAULT &&
-                      moduleHasSubscribersForKeyspaceEvent(NOTIFY_KEY_TRIMMED));
+                      moduleHasSubscribersForKeyspaceEvent(NOTIFY_KEY_TRIMMED)) ||
+                     (heldbysave && !job->migration_cleanup);
     if (activetrim) {
         asmTriggerActiveTrim(job);
-    } else if (job->migration_cleanup && asmTrimJobHeldBySave(job)) {
-        asmTrimJobDeferForSave(job);
+    } else if (heldbysave) {
+        asmTrimJobWaitForSave(job);
     } else {
         asmTriggerBackgroundTrim(job);
     }
@@ -3671,10 +3672,10 @@ void asmCancelTrimJobs(void) {
 
     /* Cancel background trims waiting for a hybrid save: the data they would
      * trim is gone (a flush, a full sync) or no longer ours to touch. */
-    while (listLength(asmManager->save_held_trim_jobs)) {
-        listNode *ln = listFirst(asmManager->save_held_trim_jobs);
+    while (listLength(asmManager->save_wait_trim_jobs)) {
+        listNode *ln = listFirst(asmManager->save_wait_trim_jobs);
         asmTrimJob *job = listNodeValue(ln);
-        listDelNode(asmManager->save_held_trim_jobs, ln);
+        listDelNode(asmManager->save_wait_trim_jobs, ln);
         asmTrimJobUnblockClientAndFree(job);
     }
 
@@ -3854,7 +3855,7 @@ int asmIsTrimInProgress(void) {
     if (!server.cluster_enabled) return 0;
     return (listLength(asmManager->active_trim_jobs) != 0 ||
             listLength(asmManager->pending_trim_jobs) != 0 ||
-            listLength(asmManager->save_held_trim_jobs) != 0);
+            listLength(asmManager->save_wait_trim_jobs) != 0);
 }
 
 

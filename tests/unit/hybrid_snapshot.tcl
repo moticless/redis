@@ -2319,19 +2319,27 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             set moved [R 1 dbsize]
             assert {$moved > 0 && $moved < $nkeys}
             # The trim waits: the migrated keys are still here, not served, not counted.
-            wait_for_log_messages 0 {"*Background trim for slots * deferred: a hybrid save still reads them*"} 0 100 50
-            assert_equal 1 [CI 0 cluster_slot_migration_bg_trim_deferred]
+            wait_for_log_messages 0 {"*Background trim for slots * waits for a hybrid save that still reads them*"} 0 100 50
+            assert_equal 1 [CI 0 cluster_slot_migration_bg_trim_save_wait]
             assert {[status [Rn 0] snap_save_slots_done] < [status [Rn 0] snap_save_slots_total]}
             assert_equal $nkeys [snap_raw_keys 0]
             assert_equal [expr {$nkeys - $moved}] [R 0 dbsize]
+            # A write pause holds the trim once the save lets go, as it holds a
+            # pending or an active trim (no key deletions while writes are paused).
+            R 0 client pause 60000 write
             R 0 config set rdb-key-save-delay 0
             wait_for_condition 300 100 {
                 [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] snap_save_in_progress] == 0
             } else { fail "hybrid snapshot did not finish" }
             assert_equal ok [status [Rn 0] rdb_last_bgsave_status]
+            wait_for_log_messages 0 {"*Background trims a hybrid save let go of are blocked since pause action is in effect*"} 0 100 50
+            after 200
+            assert_equal 1 [CI 0 cluster_slot_migration_bg_trim_save_wait]
+            assert_equal $nkeys [snap_raw_keys 0]
+            R 0 client unpause
             # Then the stock background trim: the save held none of the moved dicts.
             wait_for_condition 100 50 {
-                [CI 0 cluster_slot_migration_bg_trim_deferred] == 0 && [snap_raw_keys 0] == $nkeys - $moved
+                [CI 0 cluster_slot_migration_bg_trim_save_wait] == 0 && [snap_raw_keys 0] == $nkeys - $moved
             } else { fail "the deferred trim did not run" }
             assert_equal 0 [status [Rn 0] snap_retained_dicts]
             assert_equal [expr {$nkeys - $moved}] [R 0 dbsize]   ;# the histograms are recounted after it
@@ -2413,10 +2421,10 @@ start_cluster 2 1 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             set moved [R 1 dbsize]
             assert {$moved > 0 && $moved < $nkeys}
             wait_for_condition 100 50 {[snap_raw_keys 0] == $nkeys - $moved} else { fail "the source did not trim" }
-            wait_for_log_messages -2 {"*Background trim for slots 8192-16383 deferred: a hybrid save still reads them*"} 0 100 50
+            wait_for_log_messages -2 {"*Background trim for slots 8192-16383 waits for a hybrid save that still reads them*"} 0 100 50
             # still deferred across the replica's beforeSleep (pending jobs are cancelled there)
             after 300
-            assert_equal 1 [CI 2 cluster_slot_migration_bg_trim_deferred]
+            assert_equal 1 [CI 2 cluster_slot_migration_bg_trim_save_wait]
             assert_equal 1 [status [Rn 2] snap_save_in_progress]
             assert_equal $nkeys [snap_raw_keys 2]
             R 2 config set rdb-key-save-delay 0
@@ -2425,7 +2433,7 @@ start_cluster 2 1 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             } else { fail "hybrid snapshot on the replica did not finish" }
             assert_equal ok [status [Rn 2] rdb_last_bgsave_status]
             wait_for_condition 100 50 {
-                [CI 2 cluster_slot_migration_bg_trim_deferred] == 0 && [snap_raw_keys 2] == $nkeys - $moved
+                [CI 2 cluster_slot_migration_bg_trim_save_wait] == 0 && [snap_raw_keys 2] == $nkeys - $moved
             } else { fail "the replica's deferred trim did not run" }
             assert_equal 0 [status [Rn 2] snap_retained_dicts]
             R 2 debug keysizes-hist-assert 0
@@ -2511,6 +2519,58 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
         }
     }
 } snap_all_slots_to_node0
+
+# SFLUSH (experimental, not built by default) meets a hybrid save: its slots
+# are still served, so it cannot wait for the save; it runs as an active trim,
+# deleting through the save key by key, and a background trim never moves a
+# dict the save holds.
+start_cluster 1 0 {tags {"snapshot cluster external:skip experimental"} overrides {hybrid-snapshot yes save "" repl-diskless-sync no}} {
+    if {[snap_hybrid_supported]} {
+        test {Hybrid snapshot harness (cluster mode): SFLUSH of slots a save holds runs as an active trim; the dump holds them} {
+            set nkeys 3000
+            set kept 0
+            for {set i 0} {$i < $nkeys} {incr i} {
+                R 0 set "key:$i" v
+                if {[R 0 cluster keyslot "key:$i"] < 8192} { incr kept }
+            }
+            R 0 config set rdb-key-save-delay 2000   ;# about 6 s for 3000 keys
+            R 0 bgsave
+            wait_for_condition 100 50 {[status [Rn 0] snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+            R 0 debug keysizes-hist-assert 1
+            # The scan goes up the slots: 8192-16383 is the part it reaches last.
+            set rd [redis_deferring_client]
+            $rd sflush 8192 16383   ;# blocking: replies when the trim completes
+            wait_for_log_messages 0 {"*Active trim scheduled for slots: 8192-16383*"} 0 100 50
+            assert_equal {{8192 16383}} [$rd read]
+            $rd close
+            assert_equal 1 [status [Rn 0] snap_save_in_progress]   ;# the flush ended under the save
+            assert {[status [Rn 0] snap_save_slots_done] < [status [Rn 0] snap_save_slots_total]}
+            assert_equal 0 [count_log_message 0 "Background trim started"]
+            assert_equal $kept [R 0 dbsize]
+            assert_equal $kept [snap_raw_keys 0]
+            R 0 config set rdb-key-save-delay 0
+            wait_for_condition 300 100 {
+                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] snap_save_in_progress] == 0
+            } else { fail "hybrid snapshot did not finish" }
+            assert_equal ok [status [Rn 0] rdb_last_bgsave_status]
+            assert_equal 0 [status [Rn 0] snap_retained_dicts]
+            R 0 debug keysizes-hist-assert 0
+            # The dump is the fork instant: every key, the flushed slots included.
+            set dump [file join [lindex [R 0 config get dir] 1] [lindex [R 0 config get dbfilename] 1]]
+            set out [exec src/redis-check-rdb $dump]
+            assert {[regexp {(\d+) keys read} $out -> read]}
+            assert_equal $nkeys $read
+            # Without a save holding them, SFLUSH is a background trim again
+            # (of some of the slots: all of them is a plain flush, no trim).
+            R 0 set "{high}k" v
+            assert {[R 0 cluster keyslot "{high}k"] >= 8192}
+            assert_equal {{8192 16383}} [R 0 sflush 8192 16383]
+            wait_for_log_messages 0 {"*Background trim started for slots: 8192-16383*"} 0 100 50
+            assert_equal $kept [R 0 dbsize]
+            assert_equal 0 [count_log_message 0 "crashed by signal"]
+        }
+    }
+}
 
 # ---------------------------------------------------------------------------
 # Arena fork visibility (TASK-1.22): classic fork children (AOF rewrite, diskless

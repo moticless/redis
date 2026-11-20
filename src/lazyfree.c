@@ -364,8 +364,8 @@ static void lazyfreeFreeDetachedDict(void *args[]) {
 }
 
 /* Drop the last reference on a kvstore dict its store already let go of
- * (kvstore.c detachDict): a hybrid save held it, e.g. while an ASM trim
- * moved its slot out, and is done with it now. Nothing else can reach it, so
+ * (kvstore.c detachDict): a hybrid save held it, e.g. while a FLUSHDB
+ * emptied its store, and is done with it now. Nothing else can reach it, so
  * a large one goes to the lazyfree thread, where the store would have freed
  * it. Only a detached one: its dict callbacks no longer touch the store. */
 void freeDetachedDictAsync(dict *d) {
