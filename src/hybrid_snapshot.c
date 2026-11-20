@@ -3492,9 +3492,8 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
     sv->stores = sv->tables;
     sv->flushed = (hybsnapFlushedDb *)(sv->stores + sv->dbnum);
     sv->sizes = (hybsnapDbSizes *)(sv->flushed + sv->dbnum);
-    if (req & SLAVE_REQ_SLOTS_SNAPSHOT) {
-        /* Atomic slot migration's slot snapshot: only the migrating slots, as
-         * the classic child reads them from its copy of the migrate task. */
+    /* if ASM's slot snapshot: only the migrating slots */
+    if (req & SLAVE_REQ_SLOTS_SNAPSHOT) { 
         sv->slots_form = 1;
         slotRangeArray *ranges = asmMigratingSlotRanges();
         if (!ranges || ranges->num_ranges == 0) {
