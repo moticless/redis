@@ -1052,12 +1052,13 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             }
         }
 
-        test {Hybrid snapshot harness: MULTI and script writers race a full-speed save; the window moves only between their statements} {
+        test {Hybrid snapshot harness: MULTI and script writers race a full-speed save; the window holds still inside them} {
             # A command keeps writing in place through what its lookups handed
-            # out ahead of the thread, so hi may move only between statements
-            # (hybsnapSectionGrant). Long EXECs and scripts against a save that
-            # is not slowed down make the thread wait at hi inside their
-            # sections, so grants happen there, between the statements.
+            # out ahead of the thread, and a queued argv may hold a kvobj until
+            # the EXEC ends, so hi does not move while the section is open.
+            # Long EXECs and scripts against a save that is not slowed down
+            # make the thread wait at hi inside their sections; every statement
+            # beyond it is emitted ahead.
             r flushall
             set n 500000
             r debug populate $n k 20
@@ -1079,7 +1080,6 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 return 1
             }
             set rd [redis_deferring_client]
-            set grants 0
             set raced 0
             for {set round 0} {$round < 3} {incr round} {
                 set ref [debug_digest]
@@ -1114,14 +1114,12 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 }
                 snap_wait_bgsave_done
                 assert_equal ok [s rdb_last_bgsave_status]
-                incr grants [s snap_save_window_grants]
                 r debug reload nosave
                 assert_equal $ref [debug_digest]
             }
             $rd close
-            if {$::verbose} { puts "statement writers: $raced blocks raced the saves, $grants grants" }
+            if {$::verbose} { puts "statement writers: $raced blocks raced the saves" }
             assert {$raced >= 3}
-            assert {$grants > 0}
         }
 
         test {Hybrid snapshot: writes to keys the scan already passed are applied in place, not cloned} {
@@ -1202,7 +1200,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             snap_assert_placement_clean
         }
 
-        test {Hybrid snapshot: a long script that keeps reading keys does not hold the scan thread back} {
+        test {Hybrid snapshot: a long script holds the scan thread at its window; the save goes on when it ends} {
             r flushall
             populate 100000 sl: 10
             r set probe x
@@ -1210,8 +1208,8 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r config set rdb-key-save-delay 20   ;# 20 us x 100k keys: about 2 s of scan
             r bgsave
             snap_wait_save_started
-            # One write section for the whole script: before the credit window
-            # the thread waited for it to end; now each read raises hi.
+            # One write section for the whole script: the thread reads its
+            # window (W buckets) and waits at hi until the script ends.
             set t0 [clock milliseconds]
             # (TIME is frozen inside a script: a fixed number of reads instead)
             r eval {
@@ -1220,10 +1218,11 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             } 0
             set script_ms [expr {[clock milliseconds] - $t0}]
             set stall_ms [s snap_save_scan_stall_ms]
-            if {$::verbose} { puts "long script: $script_ms ms, scan stalled $stall_ms ms, [s snap_save_window_grants] grants" }
+            if {$::verbose} { puts "long script: $script_ms ms, scan stalled $stall_ms ms" }
             assert {$script_ms >= 200}
-            assert {[s snap_save_window_grants] > 0}
-            assert {$stall_ms < $script_ms / 4}
+            assert_equal 1 [s snap_save_in_progress]
+            assert {[s snap_save_scan_stalls] >= 1}
+            assert {$stall_ms <= $script_ms}
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]

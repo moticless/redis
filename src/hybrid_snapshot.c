@@ -52,7 +52,7 @@ typedef enum hybsnapSlotState {
     HYBSNAP_SLOT_DONE     = 3,   /* Completed by the main thread: overlay written back, dict unfrozen. */
 } hybsnapSlotState;
 
-/* The thread's credit W (buckets per grant); per-dict word: save generation and slot state. */
+/* The thread's credit W (buckets per write section); per-dict word: save generation and slot state. */
 #define HYBSNAP_WINDOW_BUCKETS_DEFAULT 2048
 #define HYBSNAP_WINDOW_BUCKETS_MAX 65536   /* overlay windows are W rounded up to a power of two: an array of that many buckets each */
 #ifndef HYBSNAP_SCAN_PREFETCH2
@@ -207,8 +207,6 @@ struct hybsnapScanCtx {
     uint64_t index_next;            /* overlay index: the dense index the next dict paused gets (hybsnapScanPauseLayout) */
     uint64_t pos_end;               /* the position past every dict: the thread's lo and cur at the end */
     uint64_t hi;                    /* main thread: its own last store of hybsnap_hi */
-    uint64_t mid;                   /* main thread: the next grant is due once lo reaches this */
-    int64_t grants;               /* main thread: hi raised inside a section */
     redisAtomic int64_t stalls;   /* thread: times it waited for hi */
     redisAtomic int64_t stall_us; /* thread: time spent waiting */
     redisAtomic int64_t keys_stamped;      /* keys the thread skipped (epoch: already emitted, or newer than the fork instant) */
@@ -397,7 +395,7 @@ static void hybsnapScanProgress(hybsnapScanCtx *ctx, long *slots_total, long *sl
 
 /* Every guard or funnel hook (main thread, or a module thread holding the GIL): the first opens the section and caps the thread, later ones may raise the cap. */
 static void hybsnapSectionOpen(void);
-/* The thread's credit W, buckets per grant (DEBUG SNAP-WINDOW-BUCKETS; tests). */
+/* The thread's credit W, buckets per write section (DEBUG SNAP-WINDOW-BUCKETS; tests). */
 static void hybsnapSetWindowBuckets(unsigned long n);
 static unsigned long hybsnapGetWindowBuckets(void);
 
@@ -1131,22 +1129,22 @@ static inline hybsnapSlotState hybsnapDictStateOf(hybsnapScanCtx *ctx, dict *d);
 #define HYBSNAP_POS_INF UINT64_MAX            /* hi: no limit */
 #define HYBSNAP_SCAN_BATCH 128                /* buckets the thread reads per announcement */
 #define HYBSNAP_SCAN_LOOKAHEAD (HYBSNAP_SCAN_PREFETCH > HYBSNAP_SCAN_PREFETCH2 ? HYBSNAP_SCAN_PREFETCH : HYBSNAP_SCAN_PREFETCH2)   /* announced past the batch for the prefetches */
-#define HYBSNAP_ADVANCE_DICTS 64              /* dicts one grant may open */
+#define HYBSNAP_ADVANCE_DICTS 64              /* dicts one window may open */
 /* The overlay index (kvstore_overlay.h) is sized for the buckets alive at
  * once: those inside the credit window and the ones the thread passed since
- * the last write-back, which comes before every raise of hi. Four W, and
+ * the last write-back, which comes at every section open and close. Four W, and
  * room for the thread's batch and lookahead when W is tiny. */
 #define HYBSNAP_INDEX_MIN_SLOTS 1024
 
 /* The credit window (hybrid_snapshot.h). Here:
  * cur is the last position of the batch the thread reads next (its prefetch
  * lookahead included), lo is stored after every bucket. hi is capped by
- * hybsnapWindowCap at section open and raised by hybsnapWindowRefill, at the
- * statement boundaries of EXEC and scripts only (hybsnapSectionGrant), each
- * time lo passes half the grant; the overlayed buckets the thread has passed
- * are written back first. Never in the middle of a command: a key it handed out ahead of
- * the thread (a link, a kvobj pointer) is written in place until the command
- * ends, so its bucket must stay out of the thread's reach until then.
+ * hybsnapWindowCap at section open and does not move until the section
+ * closes (hybsnapSectionClose lifts the cap): a key the main thread handed
+ * out ahead of the thread (a link, a kvobj pointer, a kvobj a queued argv
+ * still refers to) is written in place while the section is open, so its
+ * bucket must stay out of the thread's reach until then. The overlayed
+ * buckets the thread has passed are written back at the open and the close.
  * The cap is a seq_cst store-load pair on each side (thread: store cur,
  * load hi; main: store hi, load cur): either the main thread sees where the
  * thread is, or the thread sees the cap. After the cap the thread is at most
@@ -1160,7 +1158,7 @@ static struct {
 #define hybsnap_cur (hybsnap_pos_thread.cur)
 #define hybsnap_lo (hybsnap_pos_thread.lo)
 static uint64_t hybsnap_hi __attribute__((aligned(CACHE_LINE_SIZE))) = HYBSNAP_POS_INF;   /* main thread: seq_cst at the cap, release otherwise */
-static hybsnapScanCtx *hybsnap_live = NULL;      /* main thread: the scan whose thread runs (the cap and grants apply) */
+static hybsnapScanCtx *hybsnap_live = NULL;      /* main thread: the scan whose thread runs (the cap applies) */
 /* Write-section counter: odd while the main thread is inside a write section,
  * +1 at each open and close. The scan thread reads it once, at the end, to
  * wait for an open section to close (hybsnapWalkerQuiesce). */
@@ -1194,15 +1192,14 @@ static void hybsnapScanPauseLayout(hybsnapScanCtx *ctx, dict *d, uint64_t ord);
 static int hybsnapLayoutRehashing(dict *d);
 
 /* Main thread: the position 'budget' readable buckets after 'from' in the
- * scan order, and in *mid the one half way. Only buckets the thread will read
+ * scan order. Only buckets the thread will read
  * count (table 0 from rehashidx while rehashing, table 1 only then); dicts
  * the thread is done with, or that the save does not hold, are skipped. Every
  * dict the walk enters is paused first: positions name buckets by (table,
  * idx), so a dict's layout must hold still before hi may pass it. Stops
  * before the layout of the HYBSNAP_ADVANCE_DICTS-th dict. */
-static uint64_t hybsnapWindowAdvance(hybsnapScanCtx *ctx, uint64_t from, unsigned long budget, uint64_t *mid) {
-    unsigned long half = budget / 2, used = 0;
-    *mid = HYBSNAP_POS_INF;
+static uint64_t hybsnapWindowAdvance(hybsnapScanCtx *ctx, uint64_t from, unsigned long budget) {
+    unsigned long used = 0;
     if (from >= ctx->pos_end) return ctx->pos_end;
     int s, didx, dicts = 0;
     hybsnapOrdDecode(ctx, HYBSNAP_POS_ORD(from), &s, &didx);
@@ -1215,10 +1212,7 @@ static uint64_t hybsnapWindowAdvance(hybsnapScanCtx *ctx, uint64_t from, unsigne
             hybsnapSlotState st = hybsnapDictStateOf(ctx, d);
             if (st == HYBSNAP_SLOT_SCANNED || st == HYBSNAP_SLOT_DONE) continue;
             uint64_t ord = hybsnapOrd(ctx, s, didx);
-            if (++dicts > HYBSNAP_ADVANCE_DICTS) {
-                if (*mid == HYBSNAP_POS_INF) *mid = HYBSNAP_POS(ord, 0, 0);
-                return HYBSNAP_POS(ord, 0, 0);
-            }
+            if (++dicts > HYBSNAP_ADVANCE_DICTS) return HYBSNAP_POS(ord, 0, 0);
             hybsnapScanPauseLayout(ctx, d, ord);
             if (phase == 0) phase = 1, idx = 0;
             int rehashing = hybsnapLayoutRehashing(d);   /* not a table 1 made since the pause */
@@ -1227,7 +1221,6 @@ static uint64_t hybsnapWindowAdvance(hybsnapScanCtx *ctx, uint64_t from, unsigne
                 if (phase == 1 && rehashing && idx < (unsigned long)d->rehashidx) idx = (unsigned long)d->rehashidx;
                 if (idx >= size) continue;
                 unsigned long avail = size - idx;
-                if (*mid == HYBSNAP_POS_INF && used + avail >= half) *mid = HYBSNAP_POS(ord, phase, idx + (half - used));
                 if (used + avail >= budget) return HYBSNAP_POS(ord, phase, idx + (budget - used));
                 used += avail;
             }
@@ -1243,7 +1236,7 @@ static uint64_t hybsnapWindowAdvance(hybsnapScanCtx *ctx, uint64_t from, unsigne
  * with, and the one it is in is paused here. */
 static void hybsnapWindowCap(hybsnapScanCtx *ctx) {
     uint64_t lo = __atomic_load_n(&hybsnap_lo, __ATOMIC_SEQ_CST);
-    uint64_t mid, h = hybsnapWindowAdvance(ctx, lo, ctx->window_buckets, &mid);
+    uint64_t h = hybsnapWindowAdvance(ctx, lo, ctx->window_buckets);
     __atomic_store_n(&hybsnap_hi, h, __ATOMIC_SEQ_CST);
     uint64_t c = __atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST);
     if (c >= h && c < ctx->pos_end) {
@@ -1253,26 +1246,8 @@ static void hybsnapWindowCap(hybsnapScanCtx *ctx) {
         if (d && hybsnapDictStateOf(ctx, d) == HYBSNAP_SLOT_SCANNING) hybsnapScanPauseLayout(ctx, d, hybsnapOrd(ctx, s, didx));
         h = c + 1;
         __atomic_store_n(&hybsnap_hi, h, __ATOMIC_RELEASE);
-        mid = h;
     }
     ctx->hi = h;
-    ctx->mid = mid;
-}
-
-/* Main thread, at a statement boundary inside a section (hybsnapSectionGrant):
- * once the thread is half way through its grant, write back the overlayed
- * buckets it has passed (no caller holds a link here) and grant the next W
- * buckets (pausing the dicts they open). */
-static void hybsnapWindowRefill(hybsnapScanCtx *ctx) {
-    if (hybsnapPosLoLoad() < ctx->mid) return;
-    hybsnapSectionDrain();
-    uint64_t mid, h = hybsnapWindowAdvance(ctx, hybsnapPosLoLoad(), ctx->window_buckets, &mid);
-    if (h > ctx->hi) {
-        ctx->hi = h;
-        __atomic_store_n(&hybsnap_hi, h, __ATOMIC_RELEASE);
-        ctx->grants++;
-    }
-    ctx->mid = mid;
 }
 
 /* Scan thread: may it read positions [p, last]? Announces 'last' in cur,
@@ -1326,10 +1301,10 @@ static void hybsnapWalkerQuiesce(hybsnapScanCtx *ctx) {
 }
 
 /* Write sections (hybrid_snapshot.h, "The credit window"). Opened by the first
- * guard or funnel hook of a command, reads included: caps the thread
- * (hybsnapWindowCap). hi moves inside the section only at a statement boundary
- * (hybsnapSectionGrant). hybsnapSectionClose writes back the overlayed buckets
- * the thread has passed and lifts the cap. */
+ * guard or funnel hook after the last close, reads included: caps the thread
+ * (hybsnapWindowCap). hi does not move inside the section.
+ * hybsnapSectionClose writes back the overlayed buckets the thread has passed
+ * and lifts the cap. */
 static void hybsnapSectionOpen(void) {
     uint64_t v;
     atomicGet(hybsnap_section_seq, v);          /* single writer: relaxed read of our own value */
@@ -1343,15 +1318,6 @@ static void hybsnapSectionOpen(void) {
         elapsedStart(&hybsnap_sec.t_open);
         hybsnap_sec.counting = 1;
     }
-}
-
-/* Main thread, between two statements of EXEC or a script, inside the
- * command's section: no link or kvobj pointer of the outer command is live, so
- * the thread may be granted the next W buckets. */
-void hybsnapSectionGrant(void) {
-    uint64_t v;
-    atomicGet(hybsnap_section_seq, v);
-    if ((v & 1) && hybsnap_live) hybsnapWindowRefill(hybsnap_live);
 }
 
 void hybsnapSectionClose(void) {
@@ -1380,19 +1346,17 @@ void hybsnapSectionClose(void) {
     atomicSetWithSync(hybsnap_section_seq, v + 1);
 }
 
-/* The scan thread's waits for hi and the grants raised inside sections, of
- * the running save, else of the last one (kept at its release). */
-static struct { int64_t stalls, stall_us, grants; } hybsnap_last_window;
-static void hybsnapScanWindowStats(hybsnapScanCtx *ctx, int64_t *stalls, int64_t *stall_us, int64_t *grants) {
+/* The scan thread's waits for hi, of the running save, else of the last one
+ * (kept at its release). */
+static struct { int64_t stalls, stall_us; } hybsnap_last_window;
+static void hybsnapScanWindowStats(hybsnapScanCtx *ctx, int64_t *stalls, int64_t *stall_us) {
     if (!ctx) {
         *stalls = hybsnap_last_window.stalls;
         *stall_us = hybsnap_last_window.stall_us;
-        *grants = hybsnap_last_window.grants;
         return;
     }
     atomicGet(ctx->stalls, *stalls);
     atomicGet(ctx->stall_us, *stall_us);
-    *grants = ctx->grants;
 }
 
 /* Main thread: the scan thread is about to start (positions from the first
@@ -1403,7 +1367,6 @@ static void hybsnapWindowReset(hybsnapScanCtx *live) {
     __atomic_store_n(&hybsnap_hi, HYBSNAP_POS_INF, __ATOMIC_SEQ_CST);
     if (live) {
         live->hi = HYBSNAP_POS_INF;
-        live->mid = 0;
         memset(&hybsnap_sec, 0, sizeof(hybsnap_sec));   /* a new save: its sections are counted from here */
     }
     hybsnap_live = live;
@@ -1589,7 +1552,7 @@ static hybsnapScanCtx *hybsnapScanCreate(kvstore **stores, int num_stores,
     }
     serverAssert(ords < (1LL << HYBSNAP_POS_ORD_BITS));   /* hybsnapScanFits() */
     ctx->pos_end = HYBSNAP_POS(ords, 0, 0);
-    ctx->hi = 0;   /* no grant until the thread starts: every bucket is ahead */
+    ctx->hi = 0;   /* no window until the thread starts: every bucket is ahead */
     ctx->window_buckets = hybsnap_window_buckets;
     unsigned long slots = HYBSNAP_INDEX_MIN_SLOTS;
     while (slots < 4 * ctx->window_buckets) slots <<= 1;
@@ -1628,7 +1591,7 @@ static void hybsnapScanPauseLayout(hybsnapScanCtx *ctx, dict *d, uint64_t ord) {
     dictPauseRehashing(d);
     dictPauseAutoResize(d);
     /* The dict's run of overlay index slots, one per bucket the thread reads.
-     * Dicts are paused in scan order (the cap and the grants walk it from lo),
+     * Dicts are paused in scan order (the cap walks it from lo),
      * so the runs follow the scan and the buckets alive at once are packed; a
      * pause out of order would only cost index collisions. */
     ctx->index_next += kvstoreOverlayIndexBase(d, ctx->index_next);
@@ -2067,7 +2030,7 @@ static void hybsnapScanRelease(hybsnapScanCtx *ctx) {
     if (ctx == NULL) return;
     hybsnapScanJoin(ctx);
     if (ctx->started)
-        hybsnapScanWindowStats(ctx, &hybsnap_last_window.stalls, &hybsnap_last_window.stall_us, &hybsnap_last_window.grants);
+        hybsnapScanWindowStats(ctx, &hybsnap_last_window.stalls, &hybsnap_last_window.stall_us);
     if (ctx->started) {
         /* Drain the tail, then complete the slots the thread left unfinished (it
          * stopped early on a broken channel) so no slot stays frozen. */
@@ -2092,11 +2055,18 @@ static int hybsnapScanReadEventFd(hybsnapScanCtx *ctx) {
     return ctx->en ? getReadEventFd(ctx->en) : -1;
 }
 
+extern int ProcessingEventsWhileBlocked;   /* networking.c */
 static void hybsnapScanAeHandler(struct aeEventLoop *el, int fd, void *privdata, int mask) {
     UNUSED(el);
     UNUSED(fd);
     UNUSED(mask);
     hybsnapScanCtx *ctx = privdata;
+    /* Inside a command that lets the event loop run (a busy script,
+     * RM_Yield): completing a slot writes back its overlayed buckets and frees
+     * their originals, which that command may still refer to (a queued argv,
+     * an open key). The notifier is left unread, so this fires again from the
+     * event loop proper, where no command is running. */
+    if (ProcessingEventsWhileBlocked) return;
     handleEventNotifier(ctx->en);
     hybsnapScanHandleCompletions(ctx);
 }
@@ -2232,8 +2202,8 @@ sds hybsnapInfoPersistence(sds info) {
     int64_t keys_nofork = 0, keys_fork = 0, bytes_sent = 0;
     hybsnapSaveProgress(&slots_total, &slots_done, &keys_nofork, &keys_fork, &bytes_sent);
     kvstoreOverlayStats os = kvstoreOverlayStatsGet();
-    int64_t stalls, stall_us, grants;
-    hybsnapScanWindowStats(hybsnap_save ? hybsnap_save->scan : NULL, &stalls, &stall_us, &grants);
+    int64_t stalls, stall_us;
+    hybsnapScanWindowStats(hybsnap_save ? hybsnap_save->scan : NULL, &stalls, &stall_us);
     return sdscatprintf(info, FMTARGS(
         "snap_save_in_progress:%d\r\n", hybsnapSaveIsInProgress(),
         "snap_save_slots_total:%ld\r\n", slots_total,
@@ -2249,7 +2219,6 @@ sds hybsnapInfoPersistence(sds info) {
         "snap_save_overlay_paused_ms:%lld\r\n", os.paused_us / 1000,
         "snap_save_scan_stalls:%" PRId64 "\r\n", stalls,
         "snap_save_scan_stall_ms:%" PRId64 "\r\n", stall_us / 1000,
-        "snap_save_window_grants:%" PRId64 "\r\n", grants,
         "snap_save_sections:%" PRId64 "\r\n", hybsnap_sec.sections,
         "snap_save_section_open_ms:%" PRId64 "\r\n", hybsnap_sec.open_us / 1000,
         "snap_save_section_max_us:%" PRId64 "\r\n", hybsnap_sec.max_us,
@@ -2570,9 +2539,9 @@ static kvstoreOverlayPrepareResult hybsnapOverlayPrepare(void *privdata, int did
 /* Main thread, inside a write section at a point where no caller holds a
  * link: write back the overlayed buckets the scan thread has passed, i.e.
  * those at positions below lo. Called at a section's open (before the cap),
- * before every grant, at the end of every section and from cron, so the
- * buckets alive at once stay within the credit window and its last grant;
- * a no-op until lo has moved since the last drain. */
+ * at its close and from cron, so the buckets alive at once stay within the
+ * credit window and what the thread passed since; a no-op until lo has moved
+ * since the last drain. */
 static uint64_t hybsnap_drain_lo = 0;
 static void hybsnapSectionDrain(void) {
     hybsnapSave *sv = hybsnap_save;
@@ -4136,8 +4105,8 @@ static int hybsnapTestAllState(hybsnapScanCtx *ctx, hybsnapSlotState state) {
 }
 
 
-/* Tests without a scan thread: put the window where a thread and its
- * grants would have it. */
+/* Tests without a scan thread: put the window where a thread and a section's
+ * cap would have it. */
 static void hybsnapTestWindow(hybsnapScanCtx *ctx, uint64_t lo, uint64_t hi) {
     __atomic_store_n(&hybsnap_lo, lo, __ATOMIC_SEQ_CST);
     __atomic_store_n(&hybsnap_hi, hi, __ATOMIC_SEQ_CST);
@@ -4322,7 +4291,7 @@ static void hybsnapScanTests(int accurate) {
     test_cond("abort: all dicts unfrozen", hybsnapTestAllUnfrozen(stores));
     hybsnapScanRelease(ctx);
 
-    /* ---- Credit: inside a section the thread reads only its grant ---- */
+    /* ---- Credit: inside a section the thread reads only its window ---- */
     memset(st->seen, 0, sizeof(st->seen));
     memset(st->done_calls, 0, sizeof(st->done_calls));
     memset(st->done_aborted, 0, sizeof(st->done_aborted));
@@ -4341,19 +4310,15 @@ static void hybsnapScanTests(int accurate) {
     atomicGet(st->dispatched, first);
     usleep(20000);
     atomicGet(st->dispatched, dispatched);
-    test_cond("credit: the thread read its grant and waits at hi (64 buckets: d0, then part of d2)",
+    test_cond("credit: the thread read its window and waits at hi (64 buckets: d0, then part of d2)",
               stalls == 1 && first > 0 && dispatched == first && first < total_keys && !hybsnapScanIsFinished(ctx));
-    hybsnapSectionOpen();   /* a later hook of the same command: no grant */
+    uint64_t hi_open = ctx->hi;
+    hybsnapSectionOpen();   /* a later hook of the same section: hi stays */
     usleep(20000);
     long same;
     atomicGet(st->dispatched, same);
-    test_cond("credit: a later hook of the same command does not raise hi", ctx->grants == 0 && same == first);
-    hybsnapSectionGrant();  /* the next statement of EXEC or a script: the thread is past mid, the next 64 buckets are granted */
-    int64_t stalls2 = stalls;
-    for (int i = 0; i < 2000 && stalls2 == stalls; i++) { usleep(1000); atomicGet(ctx->stalls, stalls2); }
-    atomicGet(st->dispatched, dispatched);
-    test_cond("credit: a statement boundary inside the section raised hi, the thread read on and waits again",
-              ctx->grants == 1 && stalls2 == 2 && dispatched > first && dispatched < total_keys);
+    test_cond("credit: a later hook of the same section does not raise hi",
+              ctx->hi == hi_open && __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST) == hi_open && same == first);
     hybsnapSectionClose();   /* no limit outside sections */
     while (!hybsnapScanIsFinished(ctx)) usleep(100);
     hybsnapScanHandleCompletions(ctx);
@@ -4361,7 +4326,7 @@ static void hybsnapScanTests(int accurate) {
     atomicGet(st->bad, bad);
     atomicGet(ctx->stalls, stalls);
     test_cond("credit: after the section closed the thread ran to the end, every key once, no further wait",
-              dispatched == total_keys && bad == 0 && stalls == 2);
+              dispatched == total_keys && bad == 0 && stalls == 1);
     hybsnapScanRelease(ctx);
     hybsnapSetWindowBuckets(saved_w);
 
@@ -4380,7 +4345,7 @@ static void hybsnapScanTests(int accurate) {
     hybsnapScanRelease(ctx);
     hybsnapSectionClose();
 
-    /* ---- Positions and grants (no thread) ---- */
+    /* ---- Positions and the window's end (no thread) ---- */
     ctx = hybsnapScanCreate(stores, HYBSNAP_TEST_STORES, hybsnapTestDispatch, hybsnapTestSlotDone, st);
     st->ctx = ctx;
     for (int s2 = 0; s2 < HYBSNAP_TEST_STORES; s2++)
@@ -4402,18 +4367,18 @@ static void hybsnapScanTests(int accurate) {
                   ctx->pos_end > HYBSNAP_POS(hybsnapOrd(ctx, 1, 3), 2, 0));
         dict *d00 = kvstoreGetDict(stores[0], 0), *d02 = kvstoreGetDict(stores[0], 2), *d03 = kvstoreGetDict(stores[0], 3);
         unsigned long n00 = DICTHT_SIZE(d00->ht_size_exp[0]), n02 = DICTHT_SIZE(d02->ht_size_exp[0]);
-        uint64_t mid, h = hybsnapWindowAdvance(ctx, HYBSNAP_POS(o00, 1, 0), n00 + 2, &mid);
-        test_cond("grants: the empty slot (no dict) is a gap: a grant past dict 0 goes on in dict 2",
-                  h == HYBSNAP_POS(o02, 1, 2) && mid == HYBSNAP_POS(o00, 1, (n00 + 2) / 2) &&
+        uint64_t h = hybsnapWindowAdvance(ctx, HYBSNAP_POS(o00, 1, 0), n00 + 2);
+        test_cond("window: the empty slot (no dict) is a gap: a window past dict 0 goes on in dict 2",
+                  h == HYBSNAP_POS(o02, 1, 2) &&
                   d00->pauserehash == 1 && d02->pauserehash == 1 && d03->pauserehash == 0);
-        h = hybsnapWindowAdvance(ctx, HYBSNAP_POS(o02, 1, n02 - 3), 5, &mid);
-        test_cond("grants: a grant crossing into the next dict pauses it first and counts from its table 0",
+        h = hybsnapWindowAdvance(ctx, HYBSNAP_POS(o02, 1, n02 - 3), 5);
+        test_cond("window: a window crossing into the next dict pauses it first and counts from its table 0",
                   h == HYBSNAP_POS(o03, 1, 2) && d03->pauserehash == 1 && d02->pauserehash == 1);
         unsigned long rehashidx = (unsigned long)r12->rehashidx;
-        h = hybsnapWindowAdvance(ctx, HYBSNAP_POS(o12, 0, 0), (r12n - rehashidx) + 3, &mid);
-        test_cond("grants: a rehashing dict counts table 0 from rehashidx, then table 1",
+        h = hybsnapWindowAdvance(ctx, HYBSNAP_POS(o12, 0, 0), (r12n - rehashidx) + 3);
+        test_cond("window: a rehashing dict counts table 0 from rehashidx, then table 1",
                   rehashidx > 0 && dictIsRehashing(r12) && h == HYBSNAP_POS(o12, 2, 3) && r12->pauserehash == 1);
-        /* The cap, with the thread found past the grant (it ran free outside
+        /* The cap, with the thread found past the window (it ran free outside
          * sections and claimed store 1's dict 1). */
         dict *d11 = kvstoreGetDict(stores[1], 1);
         hybsnapWordStore(d11, HYBSNAP_WORD(ctx->gen, HYBSNAP_SLOT_SCANNING));
@@ -4436,8 +4401,7 @@ static void hybsnapScanTests(int accurate) {
     hybsnapWindowReset(NULL);
 
     /* ---- Bucket positions: ahead, inside and behind the window, and the
-     * layout phase. Simulates one write section spanning a window publish,
-     * with no thread running. ---- */
+     * layout phase. Simulated, with no thread running. ---- */
     ctx = hybsnapScanCreate(stores, HYBSNAP_TEST_STORES, hybsnapTestDispatch, hybsnapTestSlotDone, st);
     st->ctx = ctx;
     hybsnapScanFreeze(ctx);
@@ -4451,12 +4415,12 @@ static void hybsnapScanTests(int accurate) {
         hybsnapTestWindow(ctx, b0, b0 + mid);          /* the thread may read [0, mid) */
         hybsnapSectionOpen();                           /* a command opens its write section */
         hybsnapBucketPos p_ahead = hybsnapBucketPosition(ctx, 0, 3, d, 0, mid + 1, NULL);
-        hybsnapTestWindow(ctx, b0 + mid, b0 + size);   /* a grant at a later statement of the section moves the window over it */
+        hybsnapTestWindow(ctx, b0 + mid, b0 + size);   /* as a later section's window that covers it */
         hybsnapBucketPos p_after = hybsnapBucketPosition(ctx, 0, 3, d, 0, mid + 1, NULL);
         hybsnapBucketPos p_behind = hybsnapBucketPosition(ctx, 0, 3, d, 0, 0, NULL);
         hybsnapSectionClose();
         test_cond("positions: a bucket at or beyond hi is ahead", p_ahead == HYBSNAP_POS_AHEAD);
-        test_cond("positions: the same bucket is inside once a grant moved the window over it", p_after == HYBSNAP_POS_INSIDE);
+        test_cond("positions: the same bucket is inside once the window covers it", p_after == HYBSNAP_POS_INSIDE);
         test_cond("positions: a bucket below lo is behind", p_behind == HYBSNAP_POS_BEHIND);
 
         /* The layout phase: the thread has claimed the dict and reads its table
@@ -4481,7 +4445,7 @@ static void hybsnapScanTests(int accurate) {
 
     /* ---- A held dict grows into a new table 1: refused while the thread may
      * still read the layout, then table 0 holds still, new keys go to table
-     * 1, which is behind the thread and not in its grants. Simulated, no
+     * 1, which is behind the thread and not in its window. Simulated, no
      * thread. ---- */
     {
         dict *d = kvstoreGetDict(stores[1], 0);   /* 100 keys */
@@ -4515,14 +4479,14 @@ static void hybsnapScanTests(int accurate) {
         zfree(knew);
         hybsnapBucketPos p1 = hybsnapBucketPosition(ctx, 1, 0, d, 1, i1, NULL);
         hybsnapBucketPos p0 = hybsnapBucketPosition(ctx, 1, 0, d, 0, size - 1, NULL);
-        /* A grant over the dict counts table 0 only, then moves to the next dict. */
-        uint64_t mid, h = hybsnapWindowAdvance(ctx, HYBSNAP_POS(o, 1, 0), size + 3, &mid);
+        /* A window over the dict counts table 0 only, then moves to the next dict. */
+        uint64_t h = hybsnapWindowAdvance(ctx, HYBSNAP_POS(o, 1, 0), size + 3);
         hybsnapSectionClose();
         test_cond("expand while held: refused while the thread may be reading the layout", refused);
         test_cond("expand while held: once the layout is read, the dict grows a table 1 and table 0 holds still", grew);
         test_cond("expand while held: new keys go to table 1, none to table 0, no rehash step", t1_only && t == 1);
         test_cond("expand while held: table 1 is behind the thread, table 0 still the save's", p1 == HYBSNAP_POS_BEHIND && p0 == HYBSNAP_POS_AHEAD);
-        test_cond("expand while held: a grant counts table 0 only", HYBSNAP_POS_ORD(h) != o);
+        test_cond("expand while held: the window counts table 0 only", HYBSNAP_POS_ORD(h) != o);
         hybsnapScanAbort(ctx);   /* frozen, never started: unfreezes and unpauses */
         hybsnapScanRelease(ctx);
         hybsnapWindowReset(NULL);

@@ -18,9 +18,11 @@ proc rv_wait_done {} {
 start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot yes save "" appendonly no}} {
     # B1: hybsnapOverlayFreeOriginal frees an original whatever its refcount.
     # SET leaves the dict's kvobj in the queued command's argv (refcount 2)
-    # until the end of EXEC; a later statement overlays its bucket and a grant
-    # writes the bucket back, freeing the original under the argv.
-    test {B1: EXEC of SETs across window grants does not free a kvobj the queued argv still holds} {
+    # until the end of EXEC; a later statement overlays its bucket and a
+    # write-back inside the EXEC (a window grant between statements, before the
+    # window was held still for the whole section) freed the original under
+    # the argv.
+    test {B1: EXEC of SETs across the scan window does not free a kvobj the queued argv still holds} {
         set n 1000
         # the EXEC outlasts the scan (1000 keys at 5 ms each), so every bucket
         # is written ahead of the thread, then inside its window, then passed
@@ -43,13 +45,11 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set res [$rd read]
         assert_equal [expr {$queued - 1}] [llength $res]
         set clones [s snap_save_overlay_clones]
-        set grants [s snap_save_window_grants]
         r config set rdb-key-save-delay 0
         rv_wait_done
         r debug snap-window-buckets 2048
-        # the scenario was reached: buckets were overlayed during the EXEC (with
-        # grants between statements, hi also moved inside it: the failing case)
-        puts "B1: $clones keys cloned, $grants grants inside the EXEC"
+        # the scenario was reached: buckets were overlayed during the EXEC
+        puts "B1: $clones keys cloned inside the EXEC"
         assert {$clones > 0}
         # churn the allocator over the freed headers, then check every key
         for {set i 0} {$i < 3000} {incr i} { r set [format n%04d $i] [format new%05d $i] }

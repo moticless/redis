@@ -154,9 +154,9 @@ replica version loads a hybrid dump.
 Every keyspace write to a frozen dict goes through the kvstore overlay's `prepare` hook before it
 touches the dict. Reads go through the overlay too, so a key in an overlayed bucket (one whose
 chain was duplicated) is read from the duplicate; reads never clone. Every access runs inside a
-**write section**, opened at the first guard or overlay hook of a command (reads included) and
-closed when the outermost command returns, at `beforeSleep` and when a module thread releases the
-GIL. There the main thread derives the key's `(table, bucket)`, hence its scan position `p`, and
+**write section**, opened at the first guard or overlay hook after the last close (reads
+included) and closed just before the event loop sleeps (`beforeSleep`) and when a module thread
+releases the GIL: one section covers every command of an event loop iteration. There the main thread derives the key's `(table, bucket)`, hence its scan position `p`, and
 compares it with the dict's state and the credit window (below):
 
 | position | condition | action |
@@ -211,16 +211,16 @@ at or above `hi`, read up to `min(batch end, hi)`, store `lo` after each bucket.
   either the main thread sees the thread's announcement, or the thread's next load of `hi` sees
   `H`: after the cap the thread is at most on `cur`, and no later position it reaches can pass the
   cap. The main thread never waits.
-- **Inside a section (grants), between statements only.** Before each statement of EXEC or a
-  script (`hybsnapSectionGrant`) the main thread checks whether `lo` has reached the midpoint
-  recorded at the last grant (`advance(lo, W/2)`) and, if so, raises `hi` to `advance(lo, W)`
-  (release). Never in the middle of a command: a command keeps writing in place through the links
-  and kvobj pointers its lookups handed out ahead of `hi`, so those buckets must stay out of the
-  thread's reach until it returns. Not for an EXEC or a script run by `RM_Call` either: its module
-  may hold a key open. Before the grant the overlayed buckets the thread has passed are written
-  back, so the buckets alive at once never span more than the credit window and its last grant.
+- **Inside a section `hi` does not move**, and no bucket is written back. A command keeps writing
+  in place through the links and kvobj pointers its lookups handed out ahead of `hi`, and may
+  keep a reference to a kvobj beyond the statement that looked it up (`SET` leaves the dict's
+  kvobj in the argv of a queued command until the EXEC ends; a module may hold a key open), so
+  those buckets stay out of the thread's reach, and no original is freed, until the event loop
+  is about to sleep, where nothing of a command is left. The thread reads at most `W` buckets
+  (default 2048) per section and then waits; every write beyond them is emitted ahead.
 - **Section close.** Write back the overlayed buckets the thread has passed, then set `hi`
-  unlimited.
+  unlimited. A command that lets the event loop run while it executes (a busy script, `RM_Yield`)
+  does not close the section, and slot completions wait for it to return.
 
 `advance(p, W)` walks the scan order counting only buckets the thread will read (table 0 from
 `rehashidx` while rehashing, table 1 only then), skips dicts the thread is done with and dicts the
@@ -236,15 +236,12 @@ the layout of its 64th dict.
 - A bucket at or beyond `hi` cannot be reached until the main thread raises `hi`, which it does
   only after the stamps it wrote there (the release store of `hi` orders them; the thread reads a
   key's epoch after its load of `hi`). The thread then skips the stamped keys and reads the rest.
-- `hi` moves only between statements, so a bucket a command found ahead stays ahead until the
-  command returns, whatever it writes through the links and kvobj pointers it holds (in place,
+- `hi` moves only when the section closes, so a bucket a command found ahead stays ahead until
+  the command returns, whatever it writes through the links and kvobj pointers it holds (in place,
   inserts, unlinks, frees). The thread does not skip such a bucket as a whole: it walks its chain
   and reads its other keys once `hi` passes it, which is why `hi` must not pass it earlier.
 - Links the funnel hands out point into an overlayed bucket's chain, into a bucket behind the
-  thread, or into a bucket ahead of `hi`, which stays ahead until the command returns.
-- A bucket a statement only read while it was ahead may become readable by the thread at a later
-  statement of the same section: concurrent reads are fine, and a later write goes through
-  `prepare` again, which classifies it anew.
+  thread, or into a bucket ahead of `hi`, which stays ahead until the section closes.
 - A dict claimed by the thread while `hi` was unlimited is paused at the next section's cap (it
   finds the thread there), by `advance` (it enters the dict), or by the guard (an access to a
   SCANNING dict pauses it); the main thread touched no frozen dict in between.
@@ -254,8 +251,8 @@ the layout of its 64th dict.
   which writes the header's LRU field in place while the scan thread may read it: the only effect
   is the IDLE / FREQ the save records for that key (Valkey's forkless save does the same).
 - **Abort**: the thread's wait for `hi` checks for an abort, as does its final wait.
-- **Module threads** holding the GIL open, grant and close sections exactly as the main thread
-  does; the GIL serializes them with it.
+- **Module threads** holding the GIL open and close sections exactly as the main thread does;
+  the GIL serializes them with it.
 - **The end**: the thread stores `lo` and `cur` past every position (seq_cst) and waits once for an
   open section to close, since a section open before that may still be emitting. A section opened
   after sees every bucket behind the thread.
@@ -264,8 +261,8 @@ Value mutations that do not go through the hook (`APPEND`, `INCR`, `HSET` on a l
 further protection: the write lookup before them went through it, so the key is behind the thread,
 in an overlayed bucket, or stamped ahead of `hi`, where it stays until the command returns. The
 scan thread never blocks the main thread. The main thread holds the scan thread back only inside a
-section, and only once the thread reaches `hi`: for the rest of a command (one command is never
-granted more), until the next statement of EXEC or a script.
+section, and only once the thread reaches `hi`: until the event loop is about to sleep, so for the
+rest of the commands of that iteration, or for the rest of a long EXEC or script.
 
 **Attach and pause.** A dict acquires its per-save state on demand: the store's guard, which runs
 on every access to a dict without an overlay while the scan runs, attaches on the first
@@ -282,7 +279,7 @@ consecutive buckets of the scan have consecutive indices. One index serves the s
 `4W` slots (a power of two, at least 1024) keyed by the dense index (the dict's base plus the
 bucket's offset among the buckets read, from the paused dict's `rehashidx` and table size), each
 slot the chain of the buckets that share it, so a lookup is one slot, one load and one compare. The buckets alive at once fit the ring with room to spare because the passed ones
-are written back before every raise of `hi` (section open, grants, section close); a collision
+are written back before every raise of `hi` (section open, section close); a collision
 would cost a compare, never an answer. An overlayed bucket is named by `(table, bucket index)` and
 owns the duplicate chain (ordinary dict entries, so a position in it is an ordinary
 `dictEntryLink`) and records nothing per original: the originals are found by walking the dict's
@@ -483,7 +480,8 @@ the single-child rule applies as for any fork.
 | `snap_save_scan_stamped_keys` | keys the scan thread skipped for their epoch (emitted ahead, or created after the fork instant) |
 | `snap_save_epoch_reallocs` | keys written ahead that got their epoch in a new allocation (no room in theirs) |
 | `snap_save_scan_stalls`, `snap_save_scan_stall_ms` | times the scan thread waited at `hi`, and the time it spent waiting, in the current or last save |
-| `snap_save_window_grants` | times a write section raised `hi` between two statements of EXEC or a script (the thread was half way through its credit), in the current or last save |
+| `snap_save_sections`, `snap_save_section_open_ms`, `snap_save_section_max_us` | write sections opened while the scan thread ran, the time they stayed open in total and the longest one, in the current or last save |
+| `snap_save_section_buckets`, `snap_save_section_crossed` | buckets the thread read while sections were open (of the `W` each one allows), and sections during which it moved to another table (not counted in the buckets) |
 | `snap_save_retained_bytes`, `snap_last_save_retained_peak` | fork-instant originals kept alive by overlayed buckets, now and at the last save's peak |
 | `snap_save_queued_bytes`, `snap_last_save_queued_peak` | bytes in the scan thread's queues and the main thread's queue, now and at the last save's peak |
 | `snap_save_side_entries` | overlayed buckets pending write-back (the name predates the bucket overlay) |
@@ -502,7 +500,7 @@ status fields are the classic ones.
 
 **DEBUG**: `SNAP-PLACEMENT [dbid]` (placement statistics of the keyspace, arena versus class),
 `SNAP-DRIFT [dbid]` (up to 50 keys whose placement disagrees with their class),
-`SNAP-WINDOW-BUCKETS [n]` (get or set the credit `W`, buckets per grant; tests).
+`SNAP-WINDOW-BUCKETS [n]` (get or set the credit `W`, buckets per write section; tests).
 
 **Log lines** worth knowing: `Hybrid background saving started by pid ... (scan thread streams to
 the child)`, `Hybrid AOF rewrite started ...`, `Hybrid snapshot done, N HYBSNAP_FORK keys serialized by
@@ -530,13 +528,12 @@ MADV_DONTFORK`.
 - **position**: a bucket's place in the scan order, one integer: dict ordinal, phase (layout,
   table 0, table 1), bucket index.
 - **credit window**: `[lo, hi)`, the positions the scan thread may be reading. The thread moves
-  `lo`; the main thread alone moves `hi`, unlimited outside write sections, capped at a section's
-  start and raised by `W` buckets between its statements (a **grant**), never in the middle of a
-  command.
+  `lo`; the main thread alone moves `hi`, unlimited outside write sections, capped `W` buckets past
+  `lo` at a section's start and held there until the section closes.
 - **overlay index**: the ring of slots, keyed by a bucket's dense place in the scan, that finds an
   overlayed bucket; a bucket is written back once the thread is past its position.
-- **write section**: the interval on the main thread from a command's first hook on a frozen
-  dict (read or write) to the end of the outermost command; it caps the scan thread at its start
+- **write section**: the interval on the main thread from the first hook on a frozen dict (read
+  or write) to the point just before the event loop sleeps; it caps the scan thread at its start
   and lifts the cap at its end.
 - **funnel**: the overlay's `prepare` hook and the three outcomes of a write: in place, overlayed
   bucket, emit-ahead.
@@ -561,8 +558,9 @@ MADV_DONTFORK`.
    dict changes.
 2. The thread reads chain pointers only below `hi` and after announcing them in `cur`; the main
    thread writes chains only outside `[lo, hi)` and only inside a write section; a key's epoch is
-   written only at or beyond `hi`, before `hi` is raised over it; `hi` is raised only between
-   statements, so a bucket a command found ahead stays ahead until the command returns.
+   written only at or beyond `hi`, before `hi` is raised over it; `hi` is raised, and an original
+   freed, only when the section closes, where no command is running, so a bucket a command found
+   ahead stays ahead and a kvobj it refers to stays allocated until the command returns.
 3. Every fork-instant key reaches the output exactly once: by the thread, by the main thread's
    emit-ahead (key stamped, thread skips), or by the child from a header copy. A key deleted while its
    bucket is inside the window stays in the dict, as an original, until the bucket is written back.

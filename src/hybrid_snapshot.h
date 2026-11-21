@@ -193,12 +193,6 @@ extern uint32_t hybsnap_epoch_stamp;
 
 /* ---- Credit window and write sections ------------------------------------ */
 
-/* Raise hi inside an open section, once the thread is half way through its
- * credit. Not called by the server any more (prototype: hi moves only when
- * the section closes); the unit tests still drive it. To be removed with
- * hybsnapWindowRefill and the grants counter. */
-void hybsnapSectionGrant(void);
-
 /* End the open write section, if any: write back the overlayed buckets the
  * thread has passed and lift the cap. Called where the main thread holds no
  * link or kvobj pointer into the keyspace: just before the event loop sleeps
