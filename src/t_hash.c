@@ -3243,6 +3243,7 @@ static void hashTypeConvertTmplToListpackOrHT(robj *o, int lp_enc, int with_hfe)
 
     o->ptr = new_ptr;
     o->encoding = target_enc;
+    hybsnapPlaceValue(o);   /* hybrid snapshot: a single-allocation value again, or an arena-born listpackEx struct */
 }
 
 /* TMPL_LP -> TMPL_ARRAY */
@@ -3299,6 +3300,11 @@ void hashTypeConvertListpack(robj *o, int enc) {
         lpt->lp = o->ptr;
         o->encoding = OBJ_ENCODING_LISTPACK_EX;
         o->ptr = lpt;
+        /* Hybrid snapshot: the new struct is arena-born while the listpack is
+         * where its class put it. Bring the two together (and both out of the
+         * arena for a key with module metadata, which the fork child
+         * serializes). The struct's ExpireMeta is not registered yet. */
+        hybsnapPlaceValue(o);
     } else if (enc == OBJ_ENCODING_HT) {
         hashTypeIterator hi;
         dict *dict;
