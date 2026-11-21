@@ -1598,7 +1598,10 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 for {set i 0} {$i < 2000} {incr i 10} { r append ea:$i x }
                 for {set i 0} {$i < 200} {incr i 2} { r hset eh:$i g x }
                 assert_equal 1 [s snap_save_in_progress]
-                assert_equal 300 [expr {[s snap_save_main_keys] + [s snap_save_overlay_buckets]}]
+                # (two written keys may share one overlayed bucket: the hash
+                # seed is random and the window covers a few percent of the table)
+                set handled [expr {[s snap_save_main_keys] + [s snap_save_overlay_buckets]}]
+                assert {$handled <= 300 && $handled >= 295}
                 if {$prealloc} {
                     assert_equal 0 [s snap_save_epoch_reallocs]
                 } else {
