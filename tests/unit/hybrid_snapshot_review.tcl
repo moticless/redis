@@ -135,6 +135,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set val [string repeat a 200]
         for {set i 0} {$i < $nkeys} {incr i} { r set key:$i $val }
         r config set rdb-key-save-delay 1000
+        r debug snap-window-buckets 16   ;# the table is small: keep most of it ahead of the thread
         set s [socket [srv 0 host] [srv 0 port]]
         fconfigure $s -translation binary -blocking 1
         puts -nonewline $s "*3\r\n\$8\r\nREPLCONF\r\n\$15\r\nrdb-no-compress\r\n\$1\r\n1\r\n"
@@ -144,8 +145,12 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         flush $s
         rv_wait_started
         # overwrite keys ahead of the scan thread: each is emitted first, on the main thread
-        for {set i [expr {$nkeys - 1}]} {$i >= 0} {incr i -1} { r set key:$i other }
-        set emitted [s snap_save_main_keys]
+        # (the counter reads 0 once the save ends: keep the highest value seen)
+        set emitted 0
+        for {set i [expr {$nkeys - 1}]} {$i >= 0} {incr i -1} {
+            r set key:$i other
+            if {$i % 50 == 0} { set e [s snap_save_main_keys]; if {$e > $emitted} { set emitted $e } }
+        }
         r config set rdb-key-save-delay 0
         fconfigure $s -blocking 0
         set data ""
@@ -161,6 +166,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         }
         close $s
         rv_wait_done
+        r debug snap-window-buckets 2048
         r flushall
         # every fork-instant value is 200 'a': uncompressed, each appears literally in the stream
         set plain [regexp -all $val $data]

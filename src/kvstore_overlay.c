@@ -592,26 +592,61 @@ static void kvsoScanCb(void *p, const dictEntry *de, dictEntry **plink) {
     }
 }
 
+/* Hand out the chain of overlayed bucket ob (the callback may delete what it gets). */
+static void kvsoScanChain(kvsoBucket *ob, dictScanFunction *scan_cb, void *privdata) {
+    for (dictEntry *te = ob->chain; te;) {
+        dictEntry *nx = dictGetNext(te);
+        scan_cb(privdata, te, NULL);
+        te = nx;
+    }
+}
+
+/* The overlayed buckets with no originals at the bucket positions dictScan
+ * visits for 'cursor': the dict has no entry there, so its scan calls nobody
+ * back, yet the bucket's keys are in the logical keyspace at exactly that
+ * position, where the write-back will put them. Handing them out here, and
+ * not at the end of the scan, is what keeps the SCAN guarantee across a
+ * write-back: a key is returned at its bucket's cursor position whether the
+ * bucket is still overlayed then or already written back. Mirrors dictScan:
+ * one bucket of table 0, or while rehashing the bucket of the smaller table
+ * and its expansions in the larger one. */
+static void kvsoScanBareAt(kvstoreDictOverlay *ov, dict *d, unsigned long long cursor,
+                           dictScanFunction *scan_cb, void *privdata)
+{
+    kvsoBucket *ob;
+    if (!dictIsRehashing(d)) {
+        if (!d->ht_table[0]) return;
+        ob = kvsoLookup(ov, 0, cursor & DICTHT_SIZE_MASK(d->ht_size_exp[0]));
+        if (ob && !ob->norig) kvsoScanChain(ob, scan_cb, privdata);
+        return;
+    }
+    int ts = d->ht_size_exp[0] <= d->ht_size_exp[1] ? 0 : 1, tl = 1 - ts;
+    unsigned long ms = DICTHT_SIZE_MASK(d->ht_size_exp[ts]), ml = DICTHT_SIZE_MASK(d->ht_size_exp[tl]);
+    ob = kvsoLookup(ov, ts, cursor & ms);
+    if (ob && !ob->norig) kvsoScanChain(ob, scan_cb, privdata);
+    for (unsigned long j = cursor & ms; j <= ml; j += ms + 1) {
+        ob = kvsoLookup(ov, tl, j);
+        if (ob && !ob->norig) kvsoScanChain(ob, scan_cb, privdata);
+    }
+}
+
 /* kvstoreScan over a frozen dict with overlayed buckets: the dict through the
- * overlay, then the buckets it has no entry for with the final batch.
- * Returns the dict cursor. */
+ * overlay, and the overlayed buckets it has no entry for at the positions the
+ * cursor visits. Returns the dict cursor. */
 unsigned long long kvsoScan(kvstore *kvs, kvstoreDictOverlay *ov, dict *d, unsigned long long cursor,
                           dictScanFunction *scan_cb, void *privdata)
 {
     (void)kvs;
     struct kvsoScanCtx sctx = { ov, scan_cb, privdata, NULL };
-    unsigned long long next = (d && dictSize(d)) ? dictScan(d, cursor, kvsoScanCb, &sctx) : 0;
-    if (next == 0) {
+    if (!d || !dictSize(d)) {
+        /* No original at all: dictScan visits nothing. Every key is in a
+         * bucket the dict has no entry for; hand them all out, in one call. */
         kvsoBucket *it = ov->buckets;
-        for (kvsoBucket *ob; (ob = kvsoNextBare(&it)) != NULL;) {
-            for (dictEntry *te = ob->chain; te;) {
-                dictEntry *nx = dictGetNext(te);
-                scan_cb(privdata, te, NULL);
-                te = nx;
-            }
-        }
+        for (kvsoBucket *ob; (ob = kvsoNextBare(&it)) != NULL;) kvsoScanChain(ob, scan_cb, privdata);
+        return 0;
     }
-    return next;
+    kvsoScanBareAt(ov, d, cursor, scan_cb, privdata);
+    return dictScan(d, cursor, kvsoScanCb, &sctx);
 }
 
 /* Is the key of chain entry 'de' one of the first 'n' originals of the bucket (the iterator handed those out already)? */

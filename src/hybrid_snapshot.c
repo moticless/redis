@@ -5073,8 +5073,11 @@ static int ovTestKeyIndex(const char *k) {
     return sscanf(k, "k:0:0:%d", &i) == 1 ? i : -1;
 }
 
+static const char *ov_test_scan_watch;   /* a key ovTestScanSeen counts by name */
+static int ov_test_scan_watch_seen;
 static void ovTestScanSeen(void *priv, const dictEntry *de, dictEntry **plink) {
     UNUSED(plink);
+    if (ov_test_scan_watch && !strcmp(dictGetKey(de), ov_test_scan_watch)) ov_test_scan_watch_seen++;
     int i = ovTestKeyIndex(dictGetKey(de));
     if (i >= 0 && i < 300) ((int *)priv)[i]++;
 }
@@ -5188,6 +5191,39 @@ static void hybsnapOverlayBucketTests(void) {
     test_cond("overlay buckets: the write-back moved the chains into the dict",
               kvstoreOverlayPending() == 0 && dictSize(d) == (unsigned long)N && kvstoreDictSize(ks, 0) == (unsigned long)N &&
               dictFind(d, newkey) != NULL && dictFind(d, k1name) == NULL && cnt.frees == cnt.clones);
+
+    /* ---- 4. a key in a bucket the dict has no entry for, written back right
+     * after the scan passed that bucket: the scan must have returned it there
+     * (it is behind the cursor from then on) ---- */
+    unsigned long bare_b = size0;
+    for (unsigned long i = 0; i < size0 && bare_b == size0; i++) if (!d->ht_table[0][i]) bare_b = i;
+    char *barekey = NULL;
+    for (int t = 0; bare_b < size0 && !barekey && t < 1000000; t++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "k:0:0:%d", 2 * N + t);
+        if ((dictGetHash(d, buf) & DICTHT_SIZE_MASK(d->ht_size_exp[0])) == bare_b) barekey = zstrdup(buf);
+    }
+    serverAssert(barekey != NULL);
+    serverAssert(kvstoreDictAddRaw(ks, 0, barekey, NULL) != NULL);
+    serverAssert(dictFind(d, barekey) == NULL && !dictIsRehashing(d));
+    ov_test_scan_watch = barekey;
+    ov_test_scan_watch_seen = 0;
+    int drained_behind = 0;
+    cursor = 0;
+    do {
+        /* the dict's own cursor sits above the dict index bits */
+        int visits_bare = ((cursor >> HYBSNAP_TEST_DICT_BITS) & DICTHT_SIZE_MASK(d->ht_size_exp[0])) == bare_b;
+        cursor = kvstoreScan(ks, cursor, 0, ovTestScanSeen, NULL, seen);
+        if (visits_bare && !drained_behind && cursor) {
+            kvstoreOverlayDrain(UINT64_MAX);   /* the key goes into the dict, behind the cursor */
+            drained_behind = 1;
+        }
+    } while (cursor);
+    ov_test_scan_watch = NULL;
+    test_cond("overlay buckets: a key added to a bucket the dict had no entry for is returned by a scan that the write-back overtakes",
+              drained_behind && ov_test_scan_watch_seen >= 1 && dictFind(d, barekey) != NULL);
+    serverAssert(kvstoreDictDelete(ks, 0, barekey) == DICT_OK);
+    kvstoreOverlayDrain(UINT64_MAX);
 
     hybsnapSectionClose();
     hybsnapScanAbort(ctx);
