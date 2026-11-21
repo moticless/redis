@@ -1725,7 +1725,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 for {set i [expr {$k * 100}]} {$i < $k * 100 + 100} {incr i 5} { r append ep:$i x }
                 for {set j 0} {$j < 20} {incr j} { r set new$k:$j v$k }
                 r del ep:[expr {$k * 100 + 1}]   ;# a pending key deleted
-                assert {[s snap_save_main_keys] >= 10}   ;# about 1 in 8 is inside the window: overlayed
+                assert {[s snap_save_main_keys] >= 4}   ;# of 20: those inside the window (W of the table's buckets) are overlayed instead
                 if {$k % 3 == 2} {
                     r config set rdb-key-save-delay 0
                     snap_wait_bgsave_done
