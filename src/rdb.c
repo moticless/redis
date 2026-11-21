@@ -2268,8 +2268,7 @@ int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
     /* Hybrid snapshot: the scan thread and its child write the file; the
      * stock child below runs only when hybrid_snapshot.c declines (switch off,
      * functions-only request, or a module without the opt-in). */
-    if (!hybsnapTakeClassicFallback(0) && hybsnapSaveEligible(req))
-        return hybsnapStartSaveBackground(req, filename, rsi, rdbflags);
+    if (hybsnapSaveEligible(HYBSNAP_SAVE_RDB, req)) return hybsnapStartSaveBackground(req, filename, rsi, rdbflags);
     server.stat_rdb_saves++;
 
     server.dirty_before_bgsave = server.dirty;
@@ -5356,7 +5355,7 @@ int rdbSaveToSlavesSockets(int req, rdbSaveInfo *rsi) {
 
     /* Hybrid snapshot: the child streams the replicas from the scan thread's
      * channels; the stock child below runs when hybrid_snapshot.c declines. */
-    if (hybsnapSaveEligible(req)) return hybsnapStartSaveToSlavesSockets(req, rsi);
+    if (hybsnapSaveEligible(HYBSNAP_SAVE_SOCKETS, req)) return hybsnapStartSaveToSlavesSockets(req, rsi);
 
     if (!rdb_channel) {
         /* Before to fork, create a pipe that is used to transfer the rdb bytes to

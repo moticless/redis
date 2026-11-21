@@ -105,12 +105,6 @@ typedef void (hybsnapScanSlotDoneFn)(void *privdata, int store_idx, int didx, in
 /* Scan thread, after the last slot or on abort, before the scan is published as finished. */
 typedef void (hybsnapScanThreadDoneFn)(void *privdata, int aborted);
 typedef struct hybsnapSave hybsnapSave;
-/* What a hybrid save writes. */
-typedef enum hybsnapSaveKind {
-    HYBSNAP_SAVE_RDB     = 0,   /* BGSAVE or disk-based full sync: a file (filename, rsi, rdbflags) */
-    HYBSNAP_SAVE_SOCKETS = 1,   /* diskless full sync: the replicas' sockets (rsi) */
-    HYBSNAP_SAVE_AOF     = 2,   /* BGREWRITEAOF: the AOF base file */
-} hybsnapSaveKind;
 
 /* Keyspace placement statistics (DEBUG SNAP-PLACEMENT, SNAP-DRIFT). */
 typedef struct hybsnapPlacementStats {
@@ -2737,23 +2731,24 @@ static void hybsnapSaveRetainedSub(kvobj *orig, int value_shared) {
  * as the classic fork child, which holds nothing in the parent and so cannot
  * hit the mark (it pays copy-on-write instead, what the save cost before this
  * feature). hybsnapOnChildEnd() records the kind; the next save of that kind
- * is classic (hybsnapTakeClassicFallback), and hybsnapSaveCron() starts it
+ * is classic (hybsnapSaveEligible), and hybsnapSaveCron() starts it
  * when nothing else did. The save after it is hybrid again. A transfer to
  * sockets is not covered: its replicas were dropped with the child and sync
  * again by themselves. */
-#define HYBSNAP_FALLBACK_NONE 0
-#define HYBSNAP_FALLBACK_RDB 1
-#define HYBSNAP_FALLBACK_AOF 2
-static int hybsnap_fallback = HYBSNAP_FALLBACK_NONE;   /* kind whose next save is classic */
+#define HYBSNAP_FALLBACK_NONE (-1)
+static int hybsnap_fallback = HYBSNAP_FALLBACK_NONE;   /* hybsnapSaveKind whose next save is classic */
 static int hybsnap_fallback_start = 0;                 /* and hybsnapSaveCron() starts it */
 
-int hybsnapTakeClassicFallback(int aof) {
-    if (hybsnap_fallback != (aof ? HYBSNAP_FALLBACK_AOF : HYBSNAP_FALLBACK_RDB)) return 0;
+/* hybsnapSaveEligible(): 1 when the last hybrid save of this kind was aborted
+ * at the hard mark, so this one runs as the classic child. Consumes the
+ * request. */
+static int hybsnapTakeClassicFallback(hybsnapSaveKind kind) {
+    if (hybsnap_fallback != (int)kind) return 0;
     hybsnap_fallback = HYBSNAP_FALLBACK_NONE;
     hybsnap_fallback_start = 0;
     server.stat_hybsnap_hard_mark_fallbacks++;
     serverLog(LL_NOTICE, "Hybrid snapshot: the last %s was aborted at the hard mark, this one runs as the classic fork child",
-              aof ? "AOF rewrite" : "BGSAVE");
+              kind == HYBSNAP_SAVE_AOF ? "AOF rewrite" : "BGSAVE");
     return 1;
 }
 
@@ -2761,7 +2756,7 @@ int hybsnapTakeClassicFallback(int aof) {
  * aborted one. A failure to start is the classic save's own (it sets the
  * failure status); the request is dropped either way. */
 static void hybsnapFallbackStart(void) {
-    int aof = hybsnap_fallback == HYBSNAP_FALLBACK_AOF;
+    int aof = hybsnap_fallback == HYBSNAP_SAVE_AOF;
     hybsnap_fallback_start = 0;
     if (aof) {
         rewriteAppendOnlyFileBackground();
@@ -3698,8 +3693,11 @@ int hybsnapStartRewriteAofBackground(void) {
  * rewriteAppendOnlyFileBackground). 1 when the switch is on, the request has
  * keyspace content (functions-only transfers keep the classic child) and every
  * relevant module has opted in (a blocking module is logged once); 0 when the
- * caller must run the classic child. */
-int hybsnapSaveEligible(int req) {
+ * caller must run the classic child, which includes the one save that follows
+ * a hybrid save of the same kind aborted at the hard mark. Not a pure query
+ * for that reason: the caller starts the save right after asking. */
+int hybsnapSaveEligible(hybsnapSaveKind kind, int req) {
+    if (hybsnapTakeClassicFallback(kind)) return 0;
     if (!hybsnapIsEnabled()) return 0;
     /* A functions-only transfer has no keyspace content for the scan thread;
      * the classic child serves it (redisFork maps the arena). A slot snapshot
@@ -3889,13 +3887,13 @@ void hybsnapOnChildEnd(int exitcode, int bysignal) {
         /* Our own defined failure (hard mark): the child was ended with the
          * whitelisted SIGUSR1, which the done handlers do not count as a
          * failure. Neither do we: the save runs again as the classic child
-         * (see hybsnapTakeClassicFallback). An automatic rewrite cannot loop
+         * (see hybsnapSaveEligible). An automatic rewrite cannot loop
          * on the mark either, since the classic rewrite does not have one.
          * A save with a replica's filter is not started again here: its
          * replicas were dropped by the done handler and ask again, and that
          * save is the classic one.
          * A socket transfer reports through the replicas, as the classic save. */
-        hybsnap_fallback = hybsnapIsAof(sv) ? HYBSNAP_FALLBACK_AOF : HYBSNAP_FALLBACK_RDB;
+        hybsnap_fallback = sv->kind;
         hybsnap_fallback_start = hybsnapIsAof(sv) || sv->req == SLAVE_REQ_NONE;
     }
     hybsnap_last_retained_peak = sv->retained_peak;

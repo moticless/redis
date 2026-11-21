@@ -101,7 +101,7 @@
  * rdbSaveBackground(), rdbSaveToSlavesSockets() and
  * rewriteAppendOnlyFileBackground() each ask first:
  *
- *   if (hybsnapSaveEligible(req)) return hybsnapStartSaveBackground(...);
+ *   if (hybsnapSaveEligible(kind, req)) return hybsnapStartSaveBackground(...);
  *                                     // or hybsnapStartSaveToSlavesSockets(),
  *                                     //    hybsnapStartRewriteAofBackground()
  *
@@ -209,15 +209,19 @@ int hybsnapDictPausedExpandAllowed(dict *d);
 
 /* ---- Hybrid snapshot: the save --------------------------------------------- */
 
+/* What a hybrid save writes. */
+typedef enum hybsnapSaveKind {
+    HYBSNAP_SAVE_RDB     = 0,   /* BGSAVE or disk-based full sync: a file (filename, rsi, rdbflags) */
+    HYBSNAP_SAVE_SOCKETS = 1,   /* diskless full sync: the replicas' sockets (rsi) */
+    HYBSNAP_SAVE_AOF     = 2,   /* BGREWRITEAOF: the AOF base file */
+} hybsnapSaveKind;
+
 /* The one decision for rdb.c, replication.c and aof.c: 1 when a hybrid save
  * serves this request (the start functions below), 0 when the caller runs the
- * classic child. */
-int hybsnapSaveEligible(int req);
-/* rdbSaveBackground() and rewriteAppendOnlyFileBackground(), before
- * hybsnapSaveEligible(): 1 when the last hybrid save of this kind (aof: an AOF
- * rewrite, else an RDB file) was aborted at the hard mark, so this one runs
- * as the classic child. Consumes the request: the save after it is hybrid. */
-int hybsnapTakeClassicFallback(int aof);
+ * classic child. Call it only when the save is about to start: a classic
+ * answer given because the last hybrid save of this kind was aborted at the
+ * hard mark is given once, the save after it is hybrid again. */
+int hybsnapSaveEligible(hybsnapSaveKind kind, int req);
 
 /* Start a hybrid snapshot, verify before hybsnapSaveEligible() */
 int hybsnapStartSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags);
