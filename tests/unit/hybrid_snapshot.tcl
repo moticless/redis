@@ -1312,7 +1312,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert_equal 1 [r dbsize]
         }
 
-        test {Hybrid snapshot harness: passing the retained-bytes hard mark aborts the save, clients never wait} {
+        test {Hybrid snapshot harness: passing the retained-bytes hard mark aborts the hybrid save, a classic save replaces it, clients never wait} {
             snap_populate_race 0 1
             # A mark the emit-ahead records of the first window cross whatever
             # the client's speed (sanitizer builds run the writes 10x slower
@@ -1324,20 +1324,31 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r config set latency-monitor-threshold 50
             r latency reset
             set aborts0 [s snap_hard_mark_aborts]
+            set fallbacks0 [s snap_hard_mark_fallbacks]
+            set saves0 [s snap_saves]
             r bgsave
             snap_wait_save_started
             # overwrite a few thousand small keys ahead of the slow scan thread:
             # each is serialized into the queue for the child (accounted like
             # retained bytes) faster than the thread forwards it
             for {set i 0} {$i < 3000} {incr i} { r set filler:$i [string repeat g 60] }
-            snap_wait_bgsave_done
+            set aborted 0
+            for {set n 0} {$n < 200 && !$aborted} {incr n} {
+                if {[s snap_hard_mark_aborts] > $aborts0} { set aborted 1 } else { after 50 }
+            }
             # restore before asserting: a failed assertion must not leave the
             # tiny mark and the delay behind for the next tests
             r config set latency-monitor-threshold 0
             r config set hybrid-snapshot-max-retained-bytes 256mb
             r config set rdb-key-save-delay 0
-            assert_equal err [s rdb_last_bgsave_status]
+            assert_equal 1 $aborted
+            # the same save runs again as the classic child and is the one reported
+            wait_for_condition 100 50 {[s snap_hard_mark_fallbacks] == $fallbacks0 + 1} else { fail "no classic save replaced the aborted one" }
+            snap_wait_bgsave_done
+            assert_equal ok [s rdb_last_bgsave_status]
+            assert_equal [expr {$saves0 + 1}] [s snap_saves]
             assert_equal [expr {$aborts0 + 1}] [s snap_hard_mark_aborts]
+            verify_log_message 0 "*aborted at the hard mark, this one runs as the classic fork child*" 0
             assert {[s snap_last_save_retained_peak] > 8192}
             assert_equal 0 [s snap_save_retained_bytes]
             verify_log_message 0 "*hybrid-snapshot-max-retained-bytes*" 0

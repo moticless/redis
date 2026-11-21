@@ -213,6 +213,11 @@ int hybsnapDictPausedExpandAllowed(dict *d);
  * serves this request (the start functions below), 0 when the caller runs the
  * classic child. */
 int hybsnapSaveEligible(int req);
+/* rdbSaveBackground() and rewriteAppendOnlyFileBackground(), before
+ * hybsnapSaveEligible(): 1 when the last hybrid save of this kind (aof: an AOF
+ * rewrite, else an RDB file) was aborted at the hard mark, so this one runs
+ * as the classic child. Consumes the request: the save after it is hybrid. */
+int hybsnapTakeClassicFallback(int aof);
 
 /* Start a hybrid snapshot, verify before hybsnapSaveEligible() */
 int hybsnapStartSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags);
@@ -235,7 +240,7 @@ void hybsnapSaveAbort(void);
 /* The one child-end hook, for every child type, before the type's done handler. */
 void hybsnapOnChildEnd(int exitcode, int bysignal);
 
-/* serverCron/beforeSleep: act on a pending hard-mark abort. */
+/* serverCron: act on a pending hard-mark abort, start the classic save that replaces an aborted one. */
 void hybsnapSaveCron(void);
 
 /* Read paths: is 'kv' a fork-instant original the save has not serialized yet (opens the command's write section). */

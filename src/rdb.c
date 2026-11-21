@@ -2268,7 +2268,8 @@ int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
     /* Hybrid snapshot: the scan thread and its child write the file; the
      * stock child below runs only when hybrid_snapshot.c declines (switch off,
      * functions-only request, or a module without the opt-in). */
-    if (hybsnapSaveEligible(req)) return hybsnapStartSaveBackground(req, filename, rsi, rdbflags);
+    if (!hybsnapTakeClassicFallback(0) && hybsnapSaveEligible(req))
+        return hybsnapStartSaveBackground(req, filename, rsi, rdbflags);
     server.stat_rdb_saves++;
 
     server.dirty_before_bgsave = server.dirty;

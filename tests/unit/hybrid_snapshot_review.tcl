@@ -180,26 +180,41 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
 
 start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot yes save "" appendonly yes auto-aof-rewrite-percentage 0}} {
     # B3: the hard mark ends the child with SIGUSR1, which the AOF done handler
-    # whitelists, and hybsnapOnChildEnd sets the failure status for RDB only.
-    test {B3: a hybrid AOF rewrite aborted at the hard mark is reported as failed} {
+    # whitelists, and nothing kept an automatic rewrite from starting again on
+    # every cron tick. With B4's fallback the rewrite runs again once, as the
+    # classic child.
+    test {B3: a hybrid AOF rewrite aborted at the hard mark runs again as a classic rewrite} {
         wait_for_condition 100 50 {[s aof_rewrite_in_progress] == 0} else { fail "initial rewrite did not finish" }
         r debug populate 20000 filler 60
         r config set hybrid-snapshot-max-retained-bytes 8192
-        r config set rdb-key-save-delay 5000
+        # slow enough for the writes below to cross the mark before the scan
+        # thread forwards them; the classic rewrite that follows sleeps it per
+        # key too (20000 keys: 10 s at most, less once it is set to 0 below)
+        r config set rdb-key-save-delay 500
         set aborts0 [s snap_hard_mark_aborts]
+        set fallbacks0 [s snap_hard_mark_fallbacks]
+        set rewrites0 [s aof_rewrites]
         r bgrewriteaof
         rv_wait_started
         for {set i 0} {$i < 3000} {incr i} { r set filler:$i [string repeat g 60] }
+        wait_for_condition 200 50 {[s snap_hard_mark_aborts] > $aborts0} else { fail "no hard mark abort" }
+        r config set rdb-key-save-delay 0
+        wait_for_condition 100 50 {[s snap_hard_mark_fallbacks] == $fallbacks0 + 1} else { fail "no classic rewrite replaced the aborted one" }
         rv_wait_done
         set aborts [expr {[s snap_hard_mark_aborts] - $aborts0}]
         set status [s aof_last_bgrewrite_status]
-        puts "B3: hard mark aborts $aborts, aof_last_bgrewrite_status $status"
+        puts "B3: hard mark aborts $aborts, aof_last_bgrewrite_status $status, [expr {[s aof_rewrites] - $rewrites0}] rewrites started"
+        r config set rdb-key-save-delay 500   ;# for the next test
         assert_equal 1 $aborts
-        assert_equal err $status
+        assert_equal ok $status
+        assert_equal 2 [expr {[s aof_rewrites] - $rewrites0}]
+        r debug loadaof
+        assert_equal [string repeat g 60] [r get filler:2999]
     } {} {needs:debug}
 
-    # The consequence: nothing backs an automatic rewrite off, so under a write
-    # load that crosses the mark it restarts on every cron tick.
+    # The consequence was: nothing backs an automatic rewrite off, so under a
+    # write load that crosses the mark it restarts on every cron tick. Now the
+    # aborted rewrite is replaced by one classic rewrite.
     test {B3: an automatic rewrite that keeps hitting the hard mark is not restarted on every cron tick} {
         r config set auto-aof-rewrite-min-size 1
         r config set auto-aof-rewrite-percentage 1
@@ -257,10 +272,10 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
     # The scan thread fills its queue to hybrid-snapshot-max-queued-bytes and
     # waits there, so it no longer takes what the main thread emits ahead; that
     # only grows, and it counts toward hybrid-snapshot-max-retained-bytes. The
-    # save then aborts at the hard mark and nothing falls back to a classic
-    # save. A stopped child stands in for a child inside a multi-GB value; the
+    # hybrid save then aborts at the hard mark; the same save must run again
+    # as the classic child, not be reported as failed. A stopped child stands in for a child inside a multi-GB value; the
     # two limits are scaled down (1 MB and 4 MB for 100 MB and 256 MB).
-    test {B4: writes while the child is busy inside one value do not fail the save} {
+    test {B4: writes while the child is busy inside one value do not fail the save: a classic save replaces it} {
         r flushall
         r config set rdbcompression no
         r debug populate 200000 b4 100
@@ -268,6 +283,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         r config set hybrid-snapshot-max-retained-bytes 4mb
         r config set rdb-key-save-delay 20   ;# time to stop the child before the scan ends
         set aborts0 [s snap_hard_mark_aborts]
+        set fallbacks0 [s snap_hard_mark_fallbacks]
         r bgsave
         rv_wait_started
         set child [get_child_pid 0]
@@ -294,18 +310,26 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set retained1 [s snap_save_retained_bytes]
         set main1 [s snap_save_main_keys]
         set running [s snap_save_in_progress]
+        set digest [debug_digest]
         exec kill -CONT $child
         r config set rdb-key-save-delay 0
-        rv_wait_done
         set aborts [expr {[s snap_hard_mark_aborts] - $aborts0}]
+        if {$aborts} {
+            wait_for_condition 100 50 {[s snap_hard_mark_fallbacks] == $fallbacks0 + 1} else { fail "no classic save replaced the aborted one" }
+        }
+        rv_wait_done
+        set fallbacks [expr {[s snap_hard_mark_fallbacks] - $fallbacks0}]
         set status [s rdb_last_bgsave_status]
         r config set hybrid-snapshot-max-queued-bytes 100mb
         r config set hybrid-snapshot-max-retained-bytes 256mb
         r config set rdbcompression yes
-        puts "B4: queue filled $filled ($queued0 bytes); after $written writes ($refused refused): queued $queued1, retained $retained1, [expr {$main1 - $main0}] keys emitted by the main thread, save running $running; hard mark aborts $aborts, rdb_last_bgsave_status $status"
+        puts "B4: queue filled $filled ($queued0 bytes); after $written writes ($refused refused): queued $queued1, retained $retained1, [expr {$main1 - $main0}] keys emitted by the main thread, save running $running; hard mark aborts $aborts, classic fallbacks $fallbacks, rdb_last_bgsave_status $status"
         assert_equal 1 $filled
         assert_equal 0 $refused
-        assert_equal 0 $aborts
+        assert_equal $aborts $fallbacks
         assert_equal ok $status
+        # the file is the classic save's: it holds the dataset as it was when the writes ended
+        r debug reload nosave
+        assert_equal $digest [debug_digest]
     } {} {needs:debug}
 }

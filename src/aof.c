@@ -3289,7 +3289,7 @@ int rewriteAppendOnlyFileBackground(void) {
      * child like a BGSAVE, as an RDB with the preamble or in AOF command
      * form without it; the INCR file opened above takes the writes from the
      * fork instant on. The stock child below runs when hybrid_snapshot.c declines. */
-    if (hybsnapSaveEligible(SLAVE_REQ_NONE)) {
+    if (!hybsnapTakeClassicFallback(1) && hybsnapSaveEligible(SLAVE_REQ_NONE)) {
         if (hybsnapStartRewriteAofBackground() == C_ERR) {
             server.aof_lastbgrewrite_status = C_ERR;
             serverLog(LL_WARNING, "Can't rewrite append only file in background (hybrid)");

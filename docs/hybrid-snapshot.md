@@ -339,8 +339,11 @@ What a hybrid save holds beyond the dataset, and what bounds it:
 
 The **hard mark**, `hybrid-snapshot-max-retained-bytes` (default 256 MB, 0 unlimited), covers the
 retained originals plus the bytes the main thread has queued and the thread has not yet handed to
-its own queues. `hybsnapSaveCron` aborts the save when it is exceeded, and reports the save as failed
-(`rdb_last_bgsave_status:err`, `snap_hard_mark_aborts`). The worst-case memory a save holds in the
+its own queues. `hybsnapSaveCron` aborts the hybrid save when it is exceeded (`snap_hard_mark_aborts`).
+A save to a file (RDB or AOF base) is not reported as failed: the same save runs once more as the
+classic fork child (`snap_hard_mark_fallbacks`), which holds nothing in the parent and pays
+copy-on-write instead; the save after it is hybrid again. A transfer to sockets ends, and its
+replicas sync again. The worst-case memory a save holds in the
 parent is the sum of the two bounds. The queues, the retained originals and the save's
 fixed bookkeeping (per-slot size tables, dict tables, completion ring) are excluded from the eviction
 calculation, like the replication buffers, so a save never causes evictions by itself: that memory
@@ -399,7 +402,7 @@ What happens when something else touches the keyspace or the child during a hybr
 | `PFCOUNT` cache write on a key pending save | re-enters through the write path | hybrid-specific |
 | SHUTDOWN | kills the child; the hybrid abort runs through `killRDBChild` | yes |
 | child killed or crashed | the done handler aborts the scan, joins the thread, releases every state; the previous dump is untouched; a child crash report skips the keyspace sections it cannot read | yes |
-| hard mark exceeded | the save is aborted and reported as failed | hybrid-specific |
+| hard mark exceeded | the hybrid save is aborted; a save to a file runs again as the classic child, a transfer to sockets fails | hybrid-specific |
 | `CONFIG SET hybrid-snapshot` | refused while a child or save runs | hybrid-specific |
 
 ## 7. Module contract
@@ -491,6 +494,7 @@ the single-child rule applies as for any fork.
 | `snap_retained_dicts` | across saves, dicts their store let go of before the save completed them |
 | `snap_save_inplace_writes`, `snap_last_save_inplace_writes`, `snap_inplace_writes_total` | writes served in place on scanned keys |
 | `snap_hard_mark_aborts` | saves aborted at the hard mark |
+| `snap_hard_mark_fallbacks` | classic saves run in place of a hybrid save aborted at the hard mark |
 | `snap_saves` | hybrid saves started |
 | `snap_hybrid_blocked_by` | the module sending saves to the classic child, empty when none |
 

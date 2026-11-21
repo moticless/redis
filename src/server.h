@@ -2594,6 +2594,7 @@ struct redisServer {
     size_t hybrid_snapshot_max_retained_bytes; /* Hybrid save aborts when the overlay retains more than this (0 = no limit). */
     size_t hybrid_snapshot_max_queued_bytes;   /* Scan thread waits for the child past this much queued output (0 = no bound). */
     long long stat_hybsnap_hard_mark_aborts;    /* Hybrid saves aborted at the retained-bytes hard mark. */
+    long long stat_hybsnap_hard_mark_fallbacks; /* Classic saves run in place of a hybrid save aborted at the hard mark. */
     size_t hash_max_listpack_entries;
     size_t hash_max_listpack_value;
     /* Hash template config */
