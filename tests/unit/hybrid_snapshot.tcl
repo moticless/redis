@@ -294,7 +294,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
                 fail "table did not finish resizing after the save"
             }
             assert_equal 8000 [r dbsize]
-            r debug snap-window-buckets 1024
+            r debug snap-window-buckets 2048
             r flushall
         }
 
@@ -354,7 +354,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             snap_assert_grow_keys 6000 xy   ;# after the write-back of the overlayed buckets
             r debug reload nosave
             assert_equal $ref [debug_digest]
-            r debug snap-window-buckets 1024
+            r debug snap-window-buckets 2048
             r flushall
         }
 
@@ -1198,7 +1198,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert {[s snap_save_overlay_peak_buckets] > 0}
             r debug reload nosave
             assert_equal $ref [debug_digest]
-            r debug snap-window-buckets 1024
+            r debug snap-window-buckets 2048
             snap_assert_placement_clean
         }
 

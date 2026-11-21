@@ -243,7 +243,9 @@ IMPL_STATS = ["snap_last_save_retained_peak", "snap_last_save_queued_peak", "sna
 
 # Counters of the save in progress (0 once it ends): wait_save keeps the last value seen during the save.
 LIVE_STATS = ["snap_save_main_keys", "snap_save_main_buckets", "snap_save_scan_stamped_keys", "snap_save_epoch_reallocs",
-              "snap_save_overlay_buckets", "snap_save_overlay_clones", "snap_save_inplace_writes"]
+              "snap_save_overlay_buckets", "snap_save_overlay_clones", "snap_save_inplace_writes",
+              "snap_save_scan_stalls", "snap_save_scan_stall_ms", "snap_save_window_grants", "snap_save_sections",
+              "snap_save_section_open_ms", "snap_save_section_max_us", "snap_save_section_buckets", "snap_save_section_crossed"]
 LIVE_SEEN = {}
 
 def wait_save(r, poll=0.02):

@@ -45,13 +45,16 @@
  *      the child drains the small one first.
  *
  *   4. Write during the scan. The main thread touches the keyspace only
- *      inside a write section: opened by a command's first access to a frozen
- *      dict, closed when the outermost command returns, at beforeSleep and
- *      when a module thread releases the GIL. Opening one caps hi about W
- *      buckets past lo (default 1024, DEBUG SNAP-WINDOW-BUCKETS); hi moves
- *      again only between the statements of EXEC or a script, never in the
- *      middle of a command; outside sections the thread runs free. The zone of
- *      the written bucket decides the write:
+ *      inside a write section: opened by the first access to a frozen dict in
+ *      an event loop iteration (a command, the expire cycle, a module timer),
+ *      closed just before the event loop sleeps (beforeSleep, not when it is
+ *      re-entered from a command that yields) and when a module thread
+ *      releases the GIL. Opening one caps hi about W buckets past lo (default
+ *      2048, DEBUG SNAP-WINDOW-BUCKETS). hi does not move inside a section:
+ *      whatever a command, an EXEC or a script found ahead of the thread stays
+ *      ahead, and nothing is written back, until the section closes. Outside
+ *      sections the thread runs free. The zone of the written bucket decides
+ *      the write:
  *        behind  below lo      already read: ordinary in-place write.
  *        inside  in [lo, hi)   the thread may be reading it: the write goes to
  *                              a private copy of the bucket (overlay),
@@ -59,13 +62,17 @@
  *                              for the thread (kvstore_overlay.h).
  *        ahead   hi and above  not read yet: the main thread emits the key
  *                              first (NOFORK: DUMP to buffer; FORK: header
- *                              copy), stamps it with the save epoch and writes
- *                              in place; the thread skips stamped keys.
+ *                              copy), stamps it with this save's epoch and
+ *                              writes in place. The thread skips a key that
+ *                              carries this save's epoch (emitted ahead, or
+ *                              created after the fork instant); an epoch left
+ *                              by an earlier save is older and does not count.
  *      So every fork-instant key is written exactly once, as at a classic
- *      fork, and the main thread never waits. The thread waits only when it
- *      reaches hi during a long section, and once at the end for an open
- *      section to close. Encoding, grants and memory ordering:
- *      hybrid_snapshot.c, "Scan positions".
+ *      fork, and the main thread never waits. The thread waits when it
+ *      reaches hi, for the rest of that event loop iteration (it forwards the
+ *      main thread's records while it waits), and once at the end for an open
+ *      section to close. Encoding and memory ordering: hybrid_snapshot.c,
+ *      "Scan positions".
  *
  *   5. Complete. A dict the thread has read gets its overlay written back and
  *      is released; the child exits after END and hybsnapOnChildEnd joins the
@@ -91,10 +98,12 @@
  *
  * ENTRY POINTS
  * ------------
- * Usage: if (hybsnapSaveEligible(req))
- *           rdbSaveBackground()                 // opt1
- *           rdbSaveToSlavesSockets()            // opt2
- *           rewriteAppendOnlyFileBackground()   // opt3
+ * rdbSaveBackground(), rdbSaveToSlavesSockets() and
+ * rewriteAppendOnlyFileBackground() each ask first:
+ *
+ *   if (hybsnapSaveEligible(req)) return hybsnapStartSaveBackground(...);
+ *                                     // or hybsnapStartSaveToSlavesSockets(),
+ *                                     //    hybsnapStartRewriteAofBackground()
  *
  * The check answers yes when the switch is on, the request has keyspace
  * content, the databases fit the scan positions (HYBSNAP_POS_ORD_BITS) and
@@ -103,7 +112,7 @@
  * transfers. An atomic slot migration's slot snapshot is a hybrid save over the
  * migrating slots only, with RESTORE commands from DUMP payloads as records.
  *
- * RELEATED FILES
+ * RELATED FILES
  * --------------
  * hybrid_snapshot.c   the implementation (its head lists its sections) and the
  *                     unit tests (redis-server test hybrid_snapshot)
@@ -184,16 +193,18 @@ extern uint32_t hybsnap_epoch_stamp;
 
 /* ---- Credit window and write sections ------------------------------------ */
 
-/* Between two statements of EXEC or a script (no link or kvobj pointer of the
- * outer command is live): grant the thread more of the dict if it is half way
- * through its grant. Never called in the middle of a command. A no-op outside
- * a section. */
+/* Raise hi inside an open section, once the thread is half way through its
+ * credit. Not called by the server any more (prototype: hi moves only when
+ * the section closes); the unit tests still drive it. To be removed with
+ * hybsnapWindowRefill and the grants counter. */
 void hybsnapSectionGrant(void);
 
 /* End the open write section, if any: write back the overlayed buckets the
- * thread has passed and lift the cap. Called at the end of the outermost
- * command, in beforeSleep, and when a module thread releases the GIL. A no-op
- * outside a section: one relaxed load. */
+ * thread has passed and lift the cap. Called where the main thread holds no
+ * link or kvobj pointer into the keyspace: just before the event loop sleeps
+ * (beforeSleep, after its early return for processEventsWhileBlocked) and
+ * when a module thread releases the GIL. A no-op outside a section: one
+ * relaxed load. */
 void hybsnapSectionClose(void);
 
 /* ---- The server keyspace on the scan ------------------------------------- */

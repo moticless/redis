@@ -53,7 +53,7 @@ typedef enum hybsnapSlotState {
 } hybsnapSlotState;
 
 /* The thread's credit W (buckets per grant); per-dict word: save generation and slot state. */
-#define HYBSNAP_WINDOW_BUCKETS_DEFAULT 1024
+#define HYBSNAP_WINDOW_BUCKETS_DEFAULT 2048
 #define HYBSNAP_WINDOW_BUCKETS_MAX 65536   /* overlay windows are W rounded up to a power of two: an array of that many buckets each */
 #ifndef HYBSNAP_SCAN_PREFETCH2
 #define HYBSNAP_SCAN_PREFETCH2 8
@@ -169,7 +169,7 @@ struct hybsnapScanCtx {
     uint64_t gen;                   /* this save's generation (never 0): stamps every dict it touches (kvstoreDictMetaBase.ext_word) */
     uint32_t epoch;                 /* this save's epoch (set at freeze): a key whose epoch is at least this was serialized
                                        by the main thread or born after the fork instant, and the thread skips it */
-    int skip_stamped;               /* the keys are kvobjs and the thread skips the stamped ones (set by the owner before
+    int skip_stamped;               /* the keys are kvobjs and the thread skips those stamped with this save's epoch (set by the owner before
                                        start; the server keyspace; the unit tests' plain string keys have no epoch) */
     const slotRangeArray *slot_ranges;   /* cluster mode, optional: freeze and scan only these slots (a slot snapshot);
                                             borrowed, read by the freeze only, cleared after it */
@@ -1191,6 +1191,19 @@ static redisAtomic uint64_t hybsnap_section_seq = 0;
 
 static inline uint64_t hybsnapPosLoLoad(void) { return __atomic_load_n(&hybsnap_lo, __ATOMIC_ACQUIRE); }
 
+/* Write sections of the running save, else of the last one (main thread, or a
+ * module thread holding the GIL; reset when a scan thread starts): how many
+ * were opened while the thread ran, how long they stayed open, and how far the
+ * thread got inside them (lo's advance from the open to the close, counted
+ * when both are in the same table; 'crossed' counts the others). With the
+ * thread's stalls this says how much of its credit W a section uses. */
+static struct {
+    int64_t sections, open_us, max_us, buckets, crossed;
+    monotime t_open;       /* of the open section */
+    uint64_t lo_open;
+    int counting;          /* the open section was opened with a thread running */
+} hybsnap_sec;
+
 /* A dict's ordinal and back. */
 static inline uint64_t hybsnapOrd(hybsnapScanCtx *ctx, int s, int didx) { return (uint64_t)ctx->store[s].ord_base + (uint64_t)didx; }
 static void hybsnapOrdDecode(hybsnapScanCtx *ctx, uint64_t ord, int *s, int *didx) {
@@ -1300,6 +1313,11 @@ static uint64_t hybsnapScanReach(hybsnapScanCtx *ctx, uint64_t p, uint64_t last)
             if (hybsnapScanAborted(ctx)) return 0;
             if (++spins < 200) sched_yield();
             else usleep(20);
+            /* A long section (EXEC, a script, a busy event loop iteration)
+             * keeps emitting ahead: forward what the main thread queued, about
+             * once a millisecond, so its queue does not grow to the hard mark
+             * while we wait here. */
+            if (spins % 64 == 0 && ctx->window_done) ctx->window_done(ctx->privdata);
             hi = __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST);
         }
         atomicIncr(ctx->stall_us, (int64_t)elapsedUs(t));
@@ -1343,6 +1361,10 @@ static void hybsnapSectionOpen(void) {
     if (hybsnap_live) {
         hybsnapSectionDrain();   /* the first hook of a command: no link is held; the passed buckets go back before the cap */
         hybsnapWindowCap(hybsnap_live);
+        hybsnap_sec.sections++;
+        hybsnap_sec.lo_open = hybsnapPosLoLoad();
+        elapsedStart(&hybsnap_sec.t_open);
+        hybsnap_sec.counting = 1;
     }
 }
 
@@ -1363,6 +1385,17 @@ void hybsnapSectionClose(void) {
      * thread has passed, then let it run free. */
     hybsnapSectionDrain();
     hybsnapRetiredFree();
+    if (hybsnap_sec.counting) {
+        hybsnap_sec.counting = 0;
+        int64_t us = (int64_t)elapsedUs(hybsnap_sec.t_open);
+        hybsnap_sec.open_us += us;
+        if (us > hybsnap_sec.max_us) hybsnap_sec.max_us = us;
+        uint64_t a = hybsnap_sec.lo_open, b = hybsnapPosLoLoad();
+        if (HYBSNAP_POS_ORD(a) == HYBSNAP_POS_ORD(b) && HYBSNAP_POS_PHASE(a) == HYBSNAP_POS_PHASE(b))
+            hybsnap_sec.buckets += (int64_t)(HYBSNAP_POS_IDX(b) - HYBSNAP_POS_IDX(a));
+        else
+            hybsnap_sec.crossed++;
+    }
     if (hybsnap_live) {
         hybsnap_live->hi = HYBSNAP_POS_INF;
         __atomic_store_n(&hybsnap_hi, HYBSNAP_POS_INF, __ATOMIC_RELEASE);
@@ -1394,6 +1427,7 @@ static void hybsnapWindowReset(hybsnapScanCtx *live) {
     if (live) {
         live->hi = HYBSNAP_POS_INF;
         live->mid = 0;
+        memset(&hybsnap_sec, 0, sizeof(hybsnap_sec));   /* a new save: its sections are counted from here */
     }
     hybsnap_live = live;
 }
@@ -2241,6 +2275,11 @@ sds hybsnapInfoPersistence(sds info) {
         "snap_save_scan_stalls:%" PRId64 "\r\n", stalls,
         "snap_save_scan_stall_ms:%" PRId64 "\r\n", stall_us / 1000,
         "snap_save_window_grants:%" PRId64 "\r\n", grants,
+        "snap_save_sections:%" PRId64 "\r\n", hybsnap_sec.sections,
+        "snap_save_section_open_ms:%" PRId64 "\r\n", hybsnap_sec.open_us / 1000,
+        "snap_save_section_max_us:%" PRId64 "\r\n", hybsnap_sec.max_us,
+        "snap_save_section_buckets:%" PRId64 "\r\n", hybsnap_sec.buckets,
+        "snap_save_section_crossed:%" PRId64 "\r\n", hybsnap_sec.crossed,
         "snap_last_save_retained_peak:%zu\r\n", hybsnapSaveLastRetainedPeak(),
         "snap_save_queued_bytes:%zu\r\n", hybsnapSaveQueuedBytes(),
         "snap_last_save_queued_peak:%zu\r\n", hybsnapSaveLastQueuedPeak(),

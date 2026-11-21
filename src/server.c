@@ -1995,10 +1995,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
 
     updatePeakMemory();
 
-    /* Hybrid snapshot: keyspace writes outside call() (expire cycle, eviction,
-     * module timers) end with the event loop iteration at the latest. */
-    hybsnapSectionClose();
-
     /* Just call a subset of vital functions in case we are re-entering
      * the event loop from processEventsWhileBlocked(). Note that in this
      * case we keep track of the number of events we are processing, since
@@ -2200,6 +2196,13 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Before we are going to sleep, let the threads access the dataset by
      * releasing the GIL. Redis main thread will not touch anything at this
      * time. */
+    /* Hybrid snapshot: the write section, opened by the first keyspace access
+     * of this event loop iteration (commands, the expire cycle, module
+     * timers), ends here and nowhere else on the main thread: the scan
+     * thread's limit moves only while the main thread holds no link or kvobj
+     * pointer. Not reached when re-entered from processEventsWhileBlocked()
+     * (the early return above): a command is still running then. */
+    hybsnapSectionClose();
     if (moduleCount()) moduleReleaseGIL();
     /********************* WARNING ********************
      * Do NOT add anything below moduleReleaseGIL !!! *
@@ -4564,9 +4567,6 @@ static void afterCommandEx(client *c, long duration, int ops_before) {
      * So the messages are not interleaved with transaction response. */
     if (!server.execution_nesting) {
         listJoin(c->reply, server.pending_push_messages);
-        /* Hybrid snapshot: links into frozen dicts are never held across
-         * commands, so the write section (if any) ends here. */
-        hybsnapSectionClose();
     }
 
     /* Run debug assertions if any are enabled */
