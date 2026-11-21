@@ -469,7 +469,8 @@ ssize_t rdbSaveRawString(rio *rdb, unsigned char *s, size_t len) {
 
     /* Try LZF compression - under 20 bytes it's unable to compress even
      * aaaaaaaaaaaaaaaaaa so skip it */
-    int compression = hybsnapRdbCfgGet().compression;
+    int compression = (rdb && (rdb->flags & RIO_FLAG_RDB_CFG)) ?
+                      (rdb->flags & RIO_FLAG_RDB_COMPRESS) != 0 : server.rdb_compression;
     if (compression && len > 20) {
         n = rdbSaveLzfStringObject(rdb,s,len);
         if (n == -1) return -1;
@@ -1346,11 +1347,12 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) {
         {
             /* Save min/next HFE expiration time if needed */
             if (o->encoding == OBJ_ENCODING_LISTPACK_EX) {
-                /* On the hybrid snapshot scan thread the ExpireMeta of a
-                 * fork-instant original may be rewritten by the main thread
-                 * (ebuckets bookkeeping), so compute the min TTL from the
-                 * listpack itself there. */
-                uint64_t minExpire = hashTypeGetMinExpire(o, hybsnapRdbCfgGet().on_scan);
+                /* A hybrid snapshot (RIO_FLAG_RDB_CFG) may write this on its
+                 * scan thread, where the ExpireMeta of a fork-instant original
+                 * may be rewritten by the main thread (ebuckets bookkeeping):
+                 * compute the min TTL from the listpack itself there. */
+                int accurate = rdb && (rdb->flags & RIO_FLAG_RDB_CFG);
+                uint64_t minExpire = hashTypeGetMinExpire(o, accurate);
                 /* if invalid time then save 0 */
                 if (minExpire == EB_EXPIRE_TIME_INVALID)
                     minExpire = 0;
@@ -1692,13 +1694,13 @@ size_t rdbSavedObjectLen(robj *o, robj *key, int dbid) {
  * On error -1 is returned.
  * On success if the key was actually saved 1 is returned. */
 int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid) {
-    /* Hybrid snapshot: the scan thread serializes with the configuration frozen
-     * at save start and its own LRU clock (hybsnapRdbCfg). */
-    hybsnapRdbCfg cfg = hybsnapRdbCfgGet();
-    int on_scan = cfg.on_scan;
-    int policy = cfg.maxmemory_policy;
-    int savelru = policy & MAXMEMORY_FLAG_LRU;
-    int savelfu = policy & MAXMEMORY_FLAG_LFU;
+    /* A rio that carries its own settings (RIO_FLAG_RDB_CFG: a hybrid
+     * snapshot) may be written off the main thread, so it also computes the LRU
+     * clock itself (the cached one reads server.hz, which the main thread
+     * adjusts) and does not apply rdb-key-save-delay (the save paces itself). */
+    int own_cfg = (rdb->flags & RIO_FLAG_RDB_CFG) != 0;
+    int savelru = own_cfg ? (rdb->flags & RIO_FLAG_RDB_LRU) != 0 : server.maxmemory_policy & MAXMEMORY_FLAG_LRU;
+    int savelfu = own_cfg ? (rdb->flags & RIO_FLAG_RDB_LFU) != 0 : server.maxmemory_policy & MAXMEMORY_FLAG_LFU;
 
     /* Save the expire time */
     if (expiretime != -1) {
@@ -1708,7 +1710,7 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
 
     /* Save the LRU info. */
     if (savelru) {
-        uint64_t idletime = on_scan ? estimateObjectIdleTimeWithClock(val, getLRUClock())
+        uint64_t idletime = own_cfg ? estimateObjectIdleTimeWithClock(val, getLRUClock())
                                     : estimateObjectIdleTime(val);
         idletime /= 1000; /* Using seconds is enough and requires less space.*/
         if (rdbSaveType(rdb,RDB_OPCODE_IDLE) == -1) return -1;
@@ -1741,9 +1743,8 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
     if (rdbSaveStringObject(rdb,key) == -1) return -1;
     if (rdbSaveObject(rdb,val,key,dbid) == -1) return -1;
 
-    /* Delay return if required (for testing); not in the hybrid save's own
-     * serialization contexts (hybsnapRdbCfg). */
-    if (cfg.apply_key_save_delay && server.rdb_key_save_delay)
+    /* Delay return if required (for testing). */
+    if (!own_cfg && server.rdb_key_save_delay)
         debugDelay(server.rdb_key_save_delay);
 
     return 1;

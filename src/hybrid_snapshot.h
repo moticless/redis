@@ -209,15 +209,6 @@ void hybsnapSectionClose(void);
 
 /* ---- The server keyspace on the scan ------------------------------------- */
 
-/* The RDB serializer's configuration: live values on the main thread, the save-start copies on the scan thread. */
-typedef struct hybsnapRdbCfg {
-    int on_scan;                 /* serializing on the scan thread */
-    int compression;             /* rdbcompression */
-    int maxmemory_policy;
-    int apply_key_save_delay;    /* rdb-key-save-delay applies here (classic contexts only) */
-} hybsnapRdbCfg;
-hybsnapRdbCfg hybsnapRdbCfgGet(void);
-
 /* dictType.pausedExpandAllowed of the keyspace: may a dict whose layout a save
  * holds grow into a new table 1 now (hybrid_snapshot.c)? */
 int hybsnapDictPausedExpandAllowed(dict *d);

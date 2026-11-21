@@ -214,7 +214,6 @@ struct hybsnapScanCtx {
     redisAtomic int64_t keys_stamped;      /* keys the thread skipped (epoch: already emitted, or newer than the fork instant) */
     /* Optional hooks, set by the owner before start. */
     hybsnapScanThreadDoneFn *thread_done;   /* scan thread, after the last slot or on abort, before the scan is published as finished */
-    void (*thread_init)(void *privdata);   /* first thing on the scan thread */
     void (*window_done)(void *privdata);   /* after every window, and before thread_done */
     void (*store_done)(void *privdata, int s);   /* main thread, when a store's last slot completed */
     void (*free_retained)(dict *d);   /* main thread: frees a dict the save is the last to hold (the server's: on BIO); NULL frees it inline */
@@ -284,7 +283,7 @@ struct hybsnapSave {
     size_t retained_bytes;     /* originals kept alive by the overlay (main thread) */
     size_t retained_peak;
     redisAtomic int key_save_delay;   /* rdb-key-save-delay, copied for the scan thread */
-    int maxmemory_policy, rdb_compression;   /* config frozen at start for the scan thread */
+    uint64_t rio_cfg;                        /* RIO_FLAG_RDB_*: the serializer's settings, fixed at start, of every rio the parent writes records to */
     int64_t inplace_writes;  /* writes served in place on scanned keys (main thread) */
     /* Scan-thread staging buffer. */
     sds stage;
@@ -1107,28 +1106,6 @@ static void hybsnapPlacementScan(redisDb *db, hybsnapPlacementStats *st) {
  */
 
 
-static __thread int hybsnap_on_scan_thread = 0;
-static __thread int hybsnap_scan_maxmemory_policy = 0;
-static __thread int hybsnap_scan_rdb_compression = 0;
-static __thread int hybsnap_main_emitting = 0;   /* main thread: inside an emit-ahead serialization */
-
-/* The RDB serializer's configuration, read through one call (rdb.c). On the
- * main thread these are the live server values; on the scan thread the copies
- * frozen at save start, since the main thread may change the live ones while
- * the thread runs, and the LRU clock is computed by the thread itself
- * (LRU_CLOCK reads server.hz, which dynamic-hz adjusts on the main thread).
- * The key-save delay applies only in classic contexts: the scan thread applies
- * its own atomic copy and the main thread's emit-ahead must not slow the
- * command that triggered it. */
-hybsnapRdbCfg hybsnapRdbCfgGet(void) {
-    hybsnapRdbCfg c;
-    c.on_scan = hybsnap_on_scan_thread;
-    c.compression = c.on_scan ? hybsnap_scan_rdb_compression : server.rdb_compression;
-    c.maxmemory_policy = c.on_scan ? hybsnap_scan_maxmemory_policy : server.maxmemory_policy;
-    c.apply_key_save_delay = !c.on_scan && !hybsnap_main_emitting;
-    return c;
-}
-
 /* ---- Scan positions, the credit window and write sections (see hybrid_snapshot.h) ---- */
 
 static unsigned long hybsnap_window_buckets = HYBSNAP_WINDOW_BUCKETS_DEFAULT;
@@ -1892,8 +1869,6 @@ static void *hybsnapScanThreadMain(void *arg) {
     hybsnapScanCtx *ctx = arg;
     redis_set_thread_title("snap_scan");
     makeThreadKillable();
-    hybsnap_on_scan_thread = 1;
-    if (ctx->thread_init) ctx->thread_init(ctx->privdata);
 
     unsigned long since_done = 0;   /* buckets read since the last window_done */
     for (int s = 0; s < ctx->num_stores && !hybsnapScanAborted(ctx); s++) {
@@ -2421,7 +2396,6 @@ static int hybsnapSaveWriteRecord(hybsnapSave *sv, rio *r, kvobj *kv, int dbid) 
  * now, i.e. still at its fork-instant state (a key pending save is never
  * written in place before this). */
 static void hybsnapSaveEmitKey(hybsnapSave *sv, int s, int didx, kvobj *kv) {
-    hybsnap_main_emitting = 1;
     hybsnapValueClass cls = hybsnapKeyClass(kv);
     if (cls == HYBSNAP_NOFORK && getModuleMetaBits(kv->metabits)) cls = HYBSNAP_FORK;
     if (cls == HYBSNAP_FORK) {
@@ -2441,6 +2415,7 @@ static void hybsnapSaveEmitKey(hybsnapSave *sv, int s, int didx, kvobj *kv) {
         sdsclear(sv->mscratch);
         rio r;
         rioInitWithBuffer(&r, sv->mscratch);
+        r.flags |= sv->rio_cfg;
         if (hybsnapSaveWriteRecord(sv, &r, kv, s) != 0)
             serverPanic("Hybrid snapshot: failed to serialize a key on the main thread");
         sv->mscratch = r.io.buffer.ptr;
@@ -2457,7 +2432,6 @@ static void hybsnapSaveEmitKey(hybsnapSave *sv, int s, int didx, kvobj *kv) {
         pthread_mutex_unlock(&sv->mq_lock);
     }
     atomicIncr(sv->main_keys, 1);
-    hybsnap_main_emitting = 0;
 }
 
 /* Scan thread: rdb-key-save-delay for 'keys' fork-instant keys. The classic
@@ -3038,6 +3012,7 @@ static void hybsnapSaveDispatch(void *priv, int s, int didx, kvobj *kv) {
     } else {
         rio r;
         rioInitWithBuffer(&r, sv->stage);
+        r.flags |= sv->rio_cfg;
         if (hybsnapSaveWriteRecord(sv, &r, kv, s) != 0) {
             serverLog(LL_WARNING, "Hybrid snapshot: failed to serialize a key on the scan thread");
             hybsnapScanRequestAbort(sv->scan);
@@ -3057,13 +3032,6 @@ static void hybsnapSaveDispatch(void *priv, int s, int didx, kvobj *kv) {
             hybsnapStageFlush(sv);
         }
     }
-}
-
-/* Scan thread, before the first slot: publish the frozen config to this thread. */
-static void hybsnapSaveThreadInit(void *priv) {
-    hybsnapSave *sv = priv;
-    hybsnap_scan_maxmemory_policy = sv->maxmemory_policy;
-    hybsnap_scan_rdb_compression = sv->rdb_compression;
 }
 
 
@@ -3422,8 +3390,8 @@ static void hybsnapSaveChild(hybsnapSave *sv) {
         }
         redisSetProcTitle("redis-rdb-to-slaves");
         /* Disable RDB compression and checksum in the fork child if requested.
-         * The parent's configuration is not affected. (The scan thread's copy
-         * of the compression flag was set from the same request at start.) */
+         * The parent's configuration is not affected. (The records the parent
+         * writes follow sv->rio_cfg, set from the same request at start.) */
         if (sv->req & SLAVE_REQ_RDB_NO_COMPRESS) server.rdb_compression = 0;
         if (sv->req & SLAVE_REQ_RDB_NO_CHECKSUM) server.rdb_checksum = 0;
     } else if (hybsnapIsAof(sv)) {
@@ -3614,8 +3582,14 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
     sv->mscratch = sdsempty();
     sv->mstage_dbid = sv->mstage_slot = -1;
     atomicSet(sv->key_save_delay, server.rdb_key_save_delay);
-    sv->maxmemory_policy = server.maxmemory_policy;
-    sv->rdb_compression = (req & (SLAVE_REQ_RDB_NO_COMPRESS | SLAVE_REQ_SLOTS_SNAPSHOT)) ? 0 : server.rdb_compression;   /* a slot snapshot never compresses (slotSnapshotSaveRio) */
+    /* The serializer's settings for the whole save: the scan thread and the
+     * main thread's emit-ahead write records of one file, while CONFIG SET
+     * may change the live values. A slot snapshot never compresses
+     * (slotSnapshotWriteHeader). */
+    sv->rio_cfg = RIO_FLAG_RDB_CFG;
+    if (server.rdb_compression && !(req & (SLAVE_REQ_RDB_NO_COMPRESS | SLAVE_REQ_SLOTS_SNAPSHOT))) sv->rio_cfg |= RIO_FLAG_RDB_COMPRESS;
+    if (server.maxmemory_policy & MAXMEMORY_FLAG_LRU) sv->rio_cfg |= RIO_FLAG_RDB_LRU;
+    if (server.maxmemory_policy & MAXMEMORY_FLAG_LFU) sv->rio_cfg |= RIO_FLAG_RDB_LFU;
     server.stat_hybsnap_saves++;
     sv->scan = hybsnapScanCreate(sv->stores, sv->dbnum, hybsnapSaveDispatch, NULL, sv);
     sv->scan->skip_stamped = 1;
@@ -3624,7 +3598,6 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
     hybsnapScanSetOverlay(sv->scan, &hybsnap_server_hooks, NULL);
     sv->scan->store_done = hybsnapSaveStoreDone;
     sv->scan->thread_done = hybsnapSaveThreadDone;
-    sv->scan->thread_init = hybsnapSaveThreadInit;
     sv->scan->window_done = hybsnapSaveWindowDone;
     sv->scan->free_retained = freeDetachedDictAsync;
     return sv;

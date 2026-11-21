@@ -24,6 +24,18 @@
 #define RIO_FLAG_READ_ERROR (1<<0)
 #define RIO_FLAG_WRITE_ERROR (1<<1)
 #define RIO_FLAG_DUMP_PAYLOAD (1ULL<<2)
+/* The RDB serializer's settings for what is written to this rio. Without
+ * RIO_FLAG_RDB_CFG they are the server's configuration (rdbcompression,
+ * maxmemory-policy) as it is when each key is written. With it they are the
+ * three flags that follow, set by whoever created the rio: a writer that must
+ * not follow the configuration (a payload that is never compressed), or one
+ * that runs while the configuration may change under it (a hybrid snapshot,
+ * whose scan thread and main thread write parts of the same file). */
+#define RIO_FLAG_RDB_CFG (1ULL<<3)
+#define RIO_FLAG_RDB_COMPRESS (1ULL<<4)   /* LZF-compress strings */
+#define RIO_FLAG_RDB_LRU (1ULL<<5)        /* write each key's idle time */
+#define RIO_FLAG_RDB_LFU (1ULL<<6)        /* write each key's access frequency */
+#define RIO_FLAG_RDB_CFG_MASK (RIO_FLAG_RDB_CFG|RIO_FLAG_RDB_COMPRESS|RIO_FLAG_RDB_LRU|RIO_FLAG_RDB_LFU)
 
 #define RIO_TYPE_FILE (1<<0)
 #define RIO_TYPE_BUFFER (1<<1)

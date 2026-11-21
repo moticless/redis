@@ -154,16 +154,18 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         r config set rdb-key-save-delay 0
         fconfigure $s -blocking 0
         set data ""
+        # read the whole payload: "$<len>\r\n" and len bytes, or "$EOF:<40 byte mark>\r\n", the RDB, the mark again
         set deadline [expr {[clock milliseconds] + 30000}]
+        set complete 0
         while {[clock milliseconds] < $deadline} {
             append data [read $s]
-            if {[s rdb_bgsave_in_progress] == 0 && [s snap_save_in_progress] == 0} {
-                after 200
-                append data [read $s]
-                break
-            }
+            if {[regexp -indices {\$([0-9]+)\r\n} $data hdr] && [regexp {\$([0-9]+)\r\n} $data -> len] &&
+                [string length $data] >= [lindex $hdr 1] + 1 + $len} { set complete 1; break }
+            if {[regexp {\$EOF:([0-9a-f]{40})\r\n} $data -> mark] &&
+                [string last $mark $data] > [string first $mark $data]} { set complete 1; break }
             after 20
         }
+        assert {$complete}
         close $s
         rv_wait_done
         r debug snap-window-buckets 2048
