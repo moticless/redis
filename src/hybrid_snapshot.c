@@ -953,6 +953,10 @@ static void hybsnapOverlayFreeOriginal(void *privdata, int didx, void *orig_) {
     UNUSED(privdata);
     UNUSED(didx);
     kvobj *orig = orig_;
+    /* The header is freed below whatever its refcount: nobody else may hold
+     * the original (review finding B1: a queued EXEC argv or a propagated
+     * command does). */
+    debugServerAssert(orig->refcount == 1);
     int shared = hybsnapOriginalSharesValue(orig);
     hybsnapSaveRetainedSub(orig, shared);
     /* The clone carries the key metadata (no keyMetaOnFree here) and, when
