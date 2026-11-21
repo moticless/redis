@@ -68,6 +68,7 @@ static char *module_buf = NULL;
 #define NK_CALL_REACHED      4    /* RM_Call returned a reply */
 #define NK_CALL_ERRNO        8    /* RM_Call failed with an errno other than EPERM */
 #define NK_MODULE_MEM_BAD    16   /* the module's own buffer did not hold what the parent wrote */
+#define NK_INFO_BAD          32   /* RM_GetServerInfo lacked a keyspace-free field or returned one that reads the keyspace */
 
 /* FORK.NOKEYSPACE <key> <usleep>: fork with REDISMODULE_FORK_NO_KEYSPACE; the
  * child probes the keyspace APIs on <key>, reads module memory, sleeps and
@@ -117,6 +118,16 @@ int fork_nokeyspace(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
         code |= NK_CALL_ERRNO;
     }
     if (strcmp(module_buf, "module-owned") != 0) code |= NK_MODULE_MEM_BAD;
+    /* INFO: the default sections minus those that read the keyspace; a section that does is empty. */
+    RedisModuleServerInfoData *info = RedisModule_GetServerInfo(ctx, NULL);
+    if (!RedisModule_ServerInfoGetFieldC(info, "redis_version") ||
+        RedisModule_ServerInfoGetFieldC(info, "used_memory") ||
+        RedisModule_ServerInfoGetFieldC(info, "db0")) code |= NK_INFO_BAD;
+    RedisModule_FreeServerInfo(ctx, info);
+    info = RedisModule_GetServerInfo(ctx, "keyspace");
+    if (RedisModule_ServerInfoGetFieldC(info, "db0")) code |= NK_INFO_BAD;
+    RedisModule_FreeServerInfo(ctx, info);
+    RedisModule_SignalModifiedKey(ctx, argv[1]);   /* a no-op here: must not look the key up */
     usleep(usleep_us);
     RedisModule_Log(ctx, "notice", "nokeyspace child exiting");
     RedisModule_ExitFromChild(code);

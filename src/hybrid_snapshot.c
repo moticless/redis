@@ -39,6 +39,7 @@
 #include "eventnotifier.h"
 #include <pthread.h>
 #include <poll.h>
+#include <signal.h>
 
 /* ---- Constants -------------------------------------------------------- */
 
@@ -569,6 +570,7 @@ void hybsnapChildNoKeyspaceInit(void) {
 #ifdef HAVE_HYBRID_ARENA
     void *lo; size_t len;
     if (hybsnapForkSeesKeyspace() || !zmalloc_hybrid_arena_range(&lo, &len)) return;
+    zmalloc_hybrid_arena_set_active(0);   /* nothing is placed in an arena this process does not map */
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
 #ifdef MAP_FIXED_NOREPLACE
     flags |= MAP_FIXED_NOREPLACE;
@@ -1832,6 +1834,12 @@ static void *hybsnapScanThreadMain(void *arg) {
     hybsnapScanCtx *ctx = arg;
     redis_set_thread_title("snap_scan");
     makeThreadKillable();
+    /* Block SIGALRM so only the main thread receives the watchdog signal (as bio.c does). */
+    sigset_t sigset;
+    sigemptyset(&sigset);
+    sigaddset(&sigset, SIGALRM);
+    int sigerr = pthread_sigmask(SIG_BLOCK, &sigset, NULL);
+    if (sigerr) serverLog(LL_WARNING, "Warning: can't mask SIGALRM in the hybrid snapshot scan thread: %s", strerror(sigerr));
 
     unsigned long since_done = 0;   /* buckets read since the last window_done */
     for (int s = 0; s < ctx->num_stores && !hybsnapScanAborted(ctx); s++) {
@@ -3757,6 +3765,8 @@ int hybsnapStartSaveToSlavesSockets(int req, rdbSaveInfo *rsi) {
         server.rdb_pipe_numconns_writing = 0;
     }
 
+    /* The child's ends of the two pipes: sv is freed if the launch fails. */
+    int child_pipe_write = sv->rdb_pipe_write, child_exit_read = sv->safe_to_exit_pipe;
     if (hybsnapSaveLaunch(sv) != C_OK) {
         /* Undo the state change. The caller will perform cleanup on all the
          * replicas in BGSAVE_START state, but the setup above turned them
@@ -3768,6 +3778,8 @@ int hybsnapStartSaveToSlavesSockets(int req, rdbSaveInfo *rsi) {
                 slave->replstate = SLAVE_STATE_WAIT_BGSAVE_START;
         }
         if (!rdb_channel) {
+            close(child_pipe_write);
+            close(child_exit_read);
             close(server.rdb_pipe_read);
             close(server.rdb_child_exit_pipe);
             server.rdb_pipe_read = server.rdb_child_exit_pipe = -1;

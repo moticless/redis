@@ -2606,6 +2606,7 @@ void RM_SetModuleOptions(RedisModuleCtx *ctx, int options) {
  * RM_SetModuleOptions().
 */
 int RM_SignalModifiedKey(RedisModuleCtx *ctx, RedisModuleString *keyname) {
+    if (hybsnapIsChildNoKeyspace()) return REDISMODULE_OK;   /* no keyspace and no clients to signal in such a child */
     kvobj *kv = lookupKeyReadWithFlags(ctx->client->db, keyname, LOOKUP_NOEFFECTS);
     keyModified(ctx->client,ctx->client->db,keyname,kv,1);
     return REDISMODULE_OK;
@@ -11770,9 +11771,22 @@ RedisModuleServerInfoData *RM_GetServerInfo(RedisModuleCtx *ctx, const char *sec
     d->rax = raxNew();
     if (ctx != NULL) autoMemoryAdd(ctx,REDISMODULE_AM_INFO,d);
     int all = 0, everything = 0;
-    robj *argv[1];
-    argv[0] = section ? createStringObject(section, strlen(section)) : NULL;
-    dict *section_dict = genInfoSectionDict(argv, section ? 1 : 0, NULL, &all, &everything);
+    robj *argv[16];
+    int argc = 0;
+    const char *const *keep = hybsnapCrashReportInfoSections();
+    if (keep) {
+        /* A child forked without the keyspace (the hybrid save child, a
+         * REDISMODULE_FORK_NO_KEYSPACE module fork): only the sections that
+         * do not read the keyspace. The default set and "all" become those;
+         * any other section is returned empty. */
+        int whole = !section || !strcasecmp(section, "default") || !strcasecmp(section, "all") || !strcasecmp(section, "everything");
+        for (int i = 0; keep[i]; i++)
+            if (whole || !strcasecmp(section, keep[i])) argv[argc++] = createStringObject(keep[i], strlen(keep[i]));
+        if (argc == 0) return d;
+    } else if (section) {
+        argv[argc++] = createStringObject(section, strlen(section));
+    }
+    dict *section_dict = genInfoSectionDict(argv, argc, NULL, &all, &everything);
     sds info = genRedisInfoString(section_dict, all, everything);
     int totlines, i;
     sds *lines = sdssplitlen(info, sdslen(info), "\r\n", 2, &totlines);
@@ -11790,7 +11804,7 @@ RedisModuleServerInfoData *RM_GetServerInfo(RedisModuleCtx *ctx, const char *sec
     sdsfree(info);
     sdsfreesplitres(lines,totlines);
     releaseInfoSectionDict(section_dict);
-    if(argv[0]) decrRefCount(argv[0]);
+    for (i = 0; i < argc; i++) decrRefCount(argv[i]);
     return d;
 }
 

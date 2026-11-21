@@ -45,7 +45,8 @@ start_server {tags {"modules external:skip"}} {
             fail "fork didn't terminate"
         }
         # 0: KeyExists did not see the key, OpenKey and Call were refused with
-        # EPERM, the module's own buffer was readable
+        # EPERM, the module's own buffer was readable, GetServerInfo returned
+        # only sections that do not read the keyspace, SignalModifiedKey did nothing
         assert_equal 0 [r fork.exitcode]
         foreach api {RedisModule_KeyExists RedisModule_OpenKey RedisModule_Call} {
             wait_for_log_messages 0 [list "*called $api inside a module fork child created with REDISMODULE_FORK_NO_KEYSPACE*"] $loglines 50 10

@@ -456,7 +456,7 @@ the single-child rule applies as for any fork.
 | config | default | meaning |
 |---|---|---|
 | `hybrid-snapshot` | no | the switch; runtime, refused while a child or save runs |
-| `save-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values; affects values placed from then on |
+| `save-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values, at most 1 GB; affects values placed from then on |
 | `hybrid-snapshot-max-retained-bytes` | 256mb | the hard mark over retained originals plus main-thread queued bytes; 0 unlimited |
 | `hybrid-snapshot-max-queued-bytes` | 100mb | the bound over the scan thread's two queues; 0 unbounded |
 
