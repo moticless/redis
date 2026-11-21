@@ -332,4 +332,36 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         r debug reload nosave
         assert_equal $digest [debug_digest]
     } {} {needs:debug}
+
+    # The hard mark is acted on from serverCron, which does not run inside a
+    # script: one long script can retain and queue far more than the mark.
+    # The abort follows the script, and the save runs again as the classic
+    # child. The overshoot itself is by design (an abort writes buckets back
+    # and frees originals, which must not happen inside a command).
+    test {A long script that passes the hard mark: the save is aborted after it and replaced by a classic save} {
+        r flushall
+        r debug populate 20000 ls 100
+        r config set hybrid-snapshot-max-retained-bytes 64kb
+        r config set rdb-key-save-delay 200   ;# 4 s of scan; the classic child sleeps it per key too
+        set aborts0 [s snap_hard_mark_aborts]
+        set fallbacks0 [s snap_hard_mark_fallbacks]
+        r bgsave
+        rv_wait_started
+        r eval {
+            for i = 0, 19999 do redis.call('set', 'ls:' .. i, string.rep('s', 100)) end
+            return 1
+        } 0
+        set digest [debug_digest]
+        wait_for_condition 100 50 {[s snap_hard_mark_aborts] == $aborts0 + 1} else { fail "no hard mark abort after the script" }
+        r config set rdb-key-save-delay 0
+        wait_for_condition 100 50 {[s snap_hard_mark_fallbacks] == $fallbacks0 + 1} else { fail "no classic save replaced the aborted one" }
+        rv_wait_done
+        set status [s rdb_last_bgsave_status]
+        set peak [s snap_last_save_retained_peak]
+        r config set hybrid-snapshot-max-retained-bytes 256mb
+        puts "long script: retained peak $peak (as seen by serverCron), mark 65536; rdb_last_bgsave_status $status"
+        assert_equal ok $status
+        r debug reload nosave
+        assert_equal $digest [debug_digest]
+    } {} {needs:debug}
 }
