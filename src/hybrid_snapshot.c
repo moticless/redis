@@ -3888,12 +3888,20 @@ void hybsnapOnChildEnd(int exitcode, int bysignal) {
      * complete every remaining slot. Harmless after a clean finish. */
     if (!(!bysignal && exitcode == 0) || !hybsnapScanIsFinished(sv->scan))
         hybsnapScanAbort(sv->scan);
-    if (sv->failed && !hybsnapToSockets(sv) && !hybsnapIsAof(sv)) {
+    if (sv->failed && !hybsnapToSockets(sv)) {
         /* Our own defined failure (hard mark): the child was ended with the
-         * whitelisted SIGUSR1, which the plain done handler does not count.
+         * whitelisted SIGUSR1, which the done handlers do not count. Report
+         * it as the failure it is, so that an automatic rewrite that keeps
+         * hitting the mark backs off (aofRewriteLimited) instead of starting
+         * again on every cron tick, and a failed BGSAVE shows in its status.
          * A socket transfer reports through the replicas, as the classic save. */
-        server.lastbgsave_status = C_ERR;
-        server.stat_rdb_consecutive_failures++;
+        if (hybsnapIsAof(sv)) {
+            server.aof_lastbgrewrite_status = C_ERR;
+            server.stat_aofrw_consecutive_failures++;
+        } else {
+            server.lastbgsave_status = C_ERR;
+            server.stat_rdb_consecutive_failures++;
+        }
     }
     hybsnap_last_retained_peak = sv->retained_peak;
     atomicGet(sv->queued_peak, hybsnap_last_queued_peak);
