@@ -251,3 +251,61 @@ start_server {tags {"snapshot review modules external:skip"} overrides {hybrid-s
         } {} {needs:debug}
     }
 }
+
+start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot yes save "" appendonly no}} {
+    # B4: while the child is busy inside one value it does not read its pipe.
+    # The scan thread fills its queue to hybrid-snapshot-max-queued-bytes and
+    # waits there, so it no longer takes what the main thread emits ahead; that
+    # only grows, and it counts toward hybrid-snapshot-max-retained-bytes. The
+    # save then aborts at the hard mark and nothing falls back to a classic
+    # save. A stopped child stands in for a child inside a multi-GB value; the
+    # two limits are scaled down (1 MB and 4 MB for 100 MB and 256 MB).
+    test {B4: writes while the child is busy inside one value do not fail the save} {
+        r flushall
+        r config set rdbcompression no
+        r debug populate 200000 b4 100
+        r config set hybrid-snapshot-max-queued-bytes 1mb
+        r config set hybrid-snapshot-max-retained-bytes 4mb
+        r config set rdb-key-save-delay 20   ;# time to stop the child before the scan ends
+        set aborts0 [s snap_hard_mark_aborts]
+        r bgsave
+        rv_wait_started
+        set child [get_child_pid 0]
+        exec kill -STOP $child
+        # Observe while the child is stopped, assert after it is continued.
+        set filled 0
+        for {set n 0} {$n < 300 && !$filled} {incr n} {
+            after 50
+            if {[s snap_save_queued_bytes] >= 1000000} { set filled 1 }
+        }
+        set queued0 [s snap_save_queued_bytes]
+        set main0 [s snap_save_main_keys]
+        # one write to each of 100k distinct keys, most of them not saved yet
+        set rd [redis_deferring_client]
+        set written 0; set refused 0
+        for {set base 0} {$base < 100000} {incr base 1000} {
+            for {set i $base} {$i < $base + 1000} {incr i} { $rd set b4:$i [string repeat w 100] }
+            for {set i $base} {$i < $base + 1000} {incr i} {
+                if {[catch {$rd read}]} { incr refused } else { incr written }
+            }
+        }
+        $rd close
+        set queued1 [s snap_save_queued_bytes]
+        set retained1 [s snap_save_retained_bytes]
+        set main1 [s snap_save_main_keys]
+        set running [s snap_save_in_progress]
+        exec kill -CONT $child
+        r config set rdb-key-save-delay 0
+        rv_wait_done
+        set aborts [expr {[s snap_hard_mark_aborts] - $aborts0}]
+        set status [s rdb_last_bgsave_status]
+        r config set hybrid-snapshot-max-queued-bytes 100mb
+        r config set hybrid-snapshot-max-retained-bytes 256mb
+        r config set rdbcompression yes
+        puts "B4: queue filled $filled ($queued0 bytes); after $written writes ($refused refused): queued $queued1, retained $retained1, [expr {$main1 - $main0}] keys emitted by the main thread, save running $running; hard mark aborts $aborts, rdb_last_bgsave_status $status"
+        assert_equal 1 $filled
+        assert_equal 0 $refused
+        assert_equal 0 $aborts
+        assert_equal ok $status
+    } {} {needs:debug}
+}
