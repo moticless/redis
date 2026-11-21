@@ -2480,3 +2480,67 @@ Main-thread emit-ahead (keys serialized by the main thread before an in-place wr
 - **Peak during the save: B is the worst on small.** B reallocates about 25% of the keys it stamps (71 k at 20k, 172 k at 50k; 17-48 k on mixed and mixed1m). Each realloc repoints the dict table entry (and the expires entry), which lives in memory shared with the fork child, so the child's private dirty grows by about 70 MB (extra 72-78 MB vs A's 4 and before's 8). On mixed and mixed1m the big values' copy-on-write (0.5-1.5 GB) dominates and the three are equal. A keeps the default.
 - **Overlay (writes into the scan window):** 5-50 buckets per save, 0.001-0.004% of the writes, about 1.6 keys cloned per bucket. The new build overlays about 1.5-2x more buckets than before: a bucket emitted ahead earlier was skipped whole by the old scan (bitmap), so writes into it stayed in place once the window reached it; now only the written key is stamped and the thread still walks the bucket. A lazy per-key clone (TASK-1.65 phase 2) would save some 20-30 clones per save.
 - **Profile** (perf record -a on the server cores, mixed1m 50k, one save each): child 45.8% vs 46.7% of the samples, scan thread 30.2% vs 32.6%, main thread 17.5% vs 15.2%. The child's top functions are identical (lzf_compress 28%, entryGetValue 5%, crc64 3%, fwrite 3%) and it is the save's critical path (it finishes 4-5 s after the scan). In the scan thread hybsnapScanThreadMain goes from 4.6% to 6.3%: the entry callback with the epoch read is inlined there, and hybsnapKeyClass (1.7% before) no longer shows separately.
+
+## Run 166 (2026-11-20/21): scan window held for the whole write section vs grants between statements, 1 GB datasets, c7i.4xlarge
+
+- **Baseline:** the hybrid snapshot before the change (`3351efe16`): a write section per command,
+  `hi` raised between the statements of EXEC and scripts once the thread is half way through its
+  credit, W = 1024.
+- **Prototype:** `f1e761b63`: a section lasts until the event loop is about to sleep and `hi` does
+  not move inside it; a thread waiting at `hi` forwards the main thread's queue. W = 1024 and 2048
+  (run 166b), 8192 and 65536 (run 166, 2 repetitions).
+- Both builds carry the section counters; plain `make`; server on 8 vCPUs, load on the other 8,
+  dumps on tmpfs; datasets at scale 4 (about 1 GB).
+- CSVs: `run166-small.csv`, `run166-mixed.csv`, `run166b-small.csv`, `run166b-mixed.csv`,
+  `run166-longscript.csv`.
+
+Means of 3 repetitions from run 166b (`run166b-small.csv`, `run166b-mixed.csv`):
+
+| dataset | rate | config | save s | main CPU s | PING p99 ms | load p99 / p99.9 ms | stalls | keys cloned |
+|---|---|---|---|---|---|---|---|---|
+| small | 50,000 | baseline W=1024 | 8.25 | 3.93 | 0.43 | 0.31 / 0.91 | 0 | 76 |
+| small | 50,000 | prototype W=1024 | 8.41 | 3.98 | 0.40 | 0.30 / 0.69 | 0 | 95 |
+| small | 50,000 | prototype W=2048 | 8.40 | 3.99 | 0.43 | 0.30 / 0.70 | 0 | 181 |
+| small | 200,000 | baseline W=1024 | 7.75 | 5.65 | 0.45 | 1.09 / 1.17 | 0 | 308 |
+| small | 200,000 | prototype W=1024 | 7.61 | 5.79 | 0.45 | 1.09 / 1.52 | 0 | 264 |
+| small | 200,000 | prototype W=2048 | 7.71 | 5.49 | 0.46 | 1.09 / 1.33 | 0 | 631 |
+| mixed | 50,000 | baseline W=1024 | 4.86 | 2.45 | 0.50 | 0.51 / 1.00 | 1 | 39 |
+| mixed | 50,000 | prototype W=1024 | 4.95 | 2.54 | 0.48 | 0.40 / 0.77 | 2 | 35 |
+| mixed | 50,000 | prototype W=2048 | 5.11 | 2.65 | 0.48 | 0.40 / 0.76 | 1 | 86 |
+| mixed | 200,000 | baseline W=1024 | 4.88 | 4.12 | 0.62 | 1.28 / 1.56 | 2 | 160 |
+| mixed | 200,000 | prototype W=1024 | 5.03 | 4.07 | 0.53 | 1.62 / 2.15 | 10 | 162 |
+| mixed | 200,000 | prototype W=2048 | 5.11 | 4.13 | 0.49 | 1.32 / 1.75 | 2 | 305 |
+
+- Client throughput and latency are the same in the three configs, within run-to-run spread.
+- On `mixed` the prototype's save is 2 to 5% longer (about 0.1 to 0.25 s); the cause is not
+  identified. On `small` there is no difference.
+- Stalls are negligible everywhere (at most 10 per save, 2 ms in total). W = 2048 brings the
+  prototype's stalls back to the baseline's count at no measurable cost.
+- From run 166 (2 repetitions): W = 8192 has no stalls and no CPU cost but overlays ten times more
+  buckets; W = 65536 costs 25 to 70% more main-thread CPU. Retained plus queued memory peaks stay
+  under 7 MB in every cell.
+- The section counters explain why 1024 is nearly enough: the prototype's longest section is 0.6 to
+  2 ms and the scan thread covers roughly 700 to 1000 buckets per millisecond.
+
+**The case the design gives up: one long script that writes during a save**
+(`utils/snap-bench/run166-longscript.csv`; 5M keys, one EVAL overwriting N existing keys, 2
+repetitions, values of the two repetitions shown):
+
+| keys written | config | script time | save time | scan stalled |
+|---|---|---|---|---|
+| 500,000 | baseline | 1.12 / 1.16 s | 3.94 / 3.89 s | 0 |
+| 500,000 | prototype W=1024 | 1.05 / 1.06 s | 5.07 / 4.80 s | 1.04 / 1.06 s |
+| 2,000,000 | baseline | 3.68 / 3.73 s | 4.10 / 4.16 s | 0 |
+| 2,000,000 | prototype W=1024 | 4.08 / 4.13 s | 6.92 / 6.96 s | 4.08 / 4.12 s |
+| 4,000,000 | baseline | 6.52 / 6.33 s | 6.95 / 6.76 s | 0 |
+| 4,000,000 | prototype W=1024 | 8.09 / 8.12 s | 9.53 / 9.44 s | 8.09 / 8.12 s |
+
+- The scan thread waits for the whole script, so the save ends about one script-length later.
+- The script itself is 11% slower at 2M writes and 25% slower at 4M: every key it writes is ahead
+  of the thread and is serialized on the main thread, where the baseline's thread would have passed
+  many of them already.
+- No failure: the queue peak stays at 0.36 MB (the waiting thread forwards it), no hard-mark abort,
+  every save `ok`. W = 2048 behaves the same as 1024 here.
+
+**Not measured:** 4 GB datasets, cluster mode with many small slot dicts, long EXEC (expected to
+behave like the script), module threads.
