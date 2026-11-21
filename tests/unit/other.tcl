@@ -384,6 +384,11 @@ start_server {tags {"other external:skip"}} {
     test {Don't rehash if redis has child process} {
         r config set save ""
         r config set rdb-key-save-delay 1000000
+        # With hybrid-snapshot yes the child does not map the keyspace's
+        # tables, so they keep resizing while it runs (by design, covered by
+        # unit/hybrid_snapshot): this test's premise is the classic child.
+        set hybrid [lindex [r config get hybrid-snapshot] 1]
+        if {$hybrid eq "yes"} { r config set hybrid-snapshot no }
 
         populate 4095 "" 1
         r bgsave
@@ -406,6 +411,7 @@ start_server {tags {"other external:skip"}} {
         } else {
             fail "hash table did not rehash after child process killed"
         }
+        if {$hybrid eq "yes"} { assert_equal OK [r config set hybrid-snapshot yes] }
     } {} {needs:debug needs:local-process}
 }
 
