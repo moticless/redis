@@ -80,11 +80,11 @@ typedef enum hybsnapSlotState {
 #define HYBSNAP_STAGE_BYTES (64 * 1024)   /* staging buffer flush threshold */
 
 /* Where the scan thread is relative to a bucket. */
-typedef enum hybsnapBucketPos {
-    HYBSNAP_POS_BEHIND = 0,   /* the thread already read this bucket */
-    HYBSNAP_POS_INSIDE = 1,   /* the thread is reading it now */
-    HYBSNAP_POS_AHEAD  = 2,   /* the thread has not reached it */
-} hybsnapBucketPos;
+typedef enum hybsnapBucketZone {
+    HYBSNAP_ZONE_BEHIND = 0,   /* the thread already read this bucket */
+    HYBSNAP_ZONE_INSIDE = 1,   /* the thread is reading it now */
+    HYBSNAP_ZONE_AHEAD  = 2,   /* the thread has not reached it */
+} hybsnapBucketZone;
 
 /* Outbound queue drain modes and buffer pool. */
 typedef enum hybsnapDrainMode {
@@ -2327,17 +2327,17 @@ int hybsnapDebugCommand(client *c) {
  * in between it may be reading it. A dict the save holds but has not paused
  * is beyond hi as a whole. For an inside bucket and a non-NULL 'pos', *pos is
  * its scan position. */
-static hybsnapBucketPos hybsnapBucketPosition(hybsnapScanCtx *ctx, int s, int didx, dict *d, int table, unsigned long idx, uint64_t *pos) {
+static hybsnapBucketZone hybsnapBucketPosition(hybsnapScanCtx *ctx, int s, int didx, dict *d, int table, unsigned long idx, uint64_t *pos) {
     hybsnapSlotState st = hybsnapScanDictStateMain(ctx, s, didx, d);
-    if (st >= HYBSNAP_SLOT_SCANNED) return HYBSNAP_POS_BEHIND;
-    if (st == HYBSNAP_SLOT_PENDING && !hybsnapDictPaused(d)) return HYBSNAP_POS_AHEAD;
-    if (table == 1 && !hybsnapLayoutRehashing(d)) return HYBSNAP_POS_BEHIND;   /* made since the pause: not the save's */
+    if (st >= HYBSNAP_SLOT_SCANNED) return HYBSNAP_ZONE_BEHIND;
+    if (st == HYBSNAP_SLOT_PENDING && !hybsnapDictPaused(d)) return HYBSNAP_ZONE_AHEAD;
+    if (table == 1 && !hybsnapLayoutRehashing(d)) return HYBSNAP_ZONE_BEHIND;   /* made since the pause: not the save's */
     uint64_t base = HYBSNAP_POS(hybsnapOrd(ctx, s, didx), 1 + table, 0);
     uint64_t p = base + idx;
-    if (p < hybsnapPosLoLoad()) return HYBSNAP_POS_BEHIND;
-    if (p >= ctx->hi) return HYBSNAP_POS_AHEAD;
+    if (p < hybsnapPosLoLoad()) return HYBSNAP_ZONE_BEHIND;
+    if (p >= ctx->hi) return HYBSNAP_ZONE_AHEAD;
     if (pos) *pos = p;
-    return HYBSNAP_POS_INSIDE;
+    return HYBSNAP_ZONE_INSIDE;
 }
 
 /* A message buffer holding only the header space; the payload is appended
@@ -2536,9 +2536,9 @@ static kvstoreOverlayPrepareResult hybsnapOverlayPrepare(void *privdata, int did
     int table;
     unsigned long idx;
     kvstoreOverlayKeyBucket(d, key, &table, &idx);
-    hybsnapBucketPos pos = hybsnapBucketPosition(sv->scan, s, didx, d, table, idx, win);
-    if (pos == HYBSNAP_POS_INSIDE) return KVSTORE_OVERLAY_DEFER;
-    if (pos == HYBSNAP_POS_AHEAD) {
+    hybsnapBucketZone pos = hybsnapBucketPosition(sv->scan, s, didx, d, table, idx, win);
+    if (pos == HYBSNAP_ZONE_INSIDE) return KVSTORE_OVERLAY_DEFER;
+    if (pos == HYBSNAP_ZONE_AHEAD) {
         /* The layout holds still for the decision (kvsoWriteBucket pauses
          * rehashing), so the link stays valid. */
         dictEntryLink link = dictFindLink(d, key, NULL);
@@ -2657,7 +2657,7 @@ int hybsnapKvobjIsPendingSave(redisDb *db, kvobj *kv) {
     int table;
     unsigned long idx;
     kvstoreOverlayKeyBucket(d, key, &table, &idx);
-    if (hybsnapBucketPosition(sv->scan, s, slot, d, table, idx, NULL) == HYBSNAP_POS_BEHIND) return 0;
+    if (hybsnapBucketPosition(sv->scan, s, slot, d, table, idx, NULL) == HYBSNAP_ZONE_BEHIND) return 0;
     /* Emitted ahead of the thread (whatever the position now: hi may have
      * passed it since), or newer than the fork instant: the thread skips it. */
     if (kvobjGetEpoch(kv) >= sv->scan->epoch) return 0;
@@ -4489,11 +4489,11 @@ static void hybsnapScanTests(int accurate) {
         test_cond("cap: a thread found past H gets hi = cur + 1, and the dict it is in is paused",
                   ctx->hi == c1 && __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST) == c1 && d11->pauserehash == 1);
         hybsnapSectionOpen();
-        hybsnapBucketPos p_in = hybsnapBucketPosition(ctx, 1, 1, d11, 0, 3, NULL);
-        hybsnapBucketPos p_ahead = hybsnapBucketPosition(ctx, 1, 1, d11, 0, 6, NULL);
+        hybsnapBucketZone p_in = hybsnapBucketPosition(ctx, 1, 1, d11, 0, 3, NULL);
+        hybsnapBucketZone p_ahead = hybsnapBucketPosition(ctx, 1, 1, d11, 0, 6, NULL);
         hybsnapSectionClose();
         test_cond("cap: below cur + 1 the bucket may be being read, at it the thread cannot be",
-                  p_in == HYBSNAP_POS_INSIDE && p_ahead == HYBSNAP_POS_AHEAD);
+                  p_in == HYBSNAP_ZONE_INSIDE && p_ahead == HYBSNAP_ZONE_AHEAD);
         (void)o10;
     }
     hybsnapScanAbort(ctx);   /* frozen, never started: unfreezes and unpauses */
@@ -4514,14 +4514,14 @@ static void hybsnapScanTests(int accurate) {
         hybsnapWordStore(d, HYBSNAP_WORD(ctx->gen, HYBSNAP_SLOT_SCANNING));   /* as the thread's claim would */
         hybsnapTestWindow(ctx, b0, b0 + mid);          /* the thread may read [0, mid) */
         hybsnapSectionOpen();                           /* a command opens its write section */
-        hybsnapBucketPos p_ahead = hybsnapBucketPosition(ctx, 0, 3, d, 0, mid + 1, NULL);
+        hybsnapBucketZone p_ahead = hybsnapBucketPosition(ctx, 0, 3, d, 0, mid + 1, NULL);
         hybsnapTestWindow(ctx, b0 + mid, b0 + size);   /* as a later section's window that covers it */
-        hybsnapBucketPos p_after = hybsnapBucketPosition(ctx, 0, 3, d, 0, mid + 1, NULL);
-        hybsnapBucketPos p_behind = hybsnapBucketPosition(ctx, 0, 3, d, 0, 0, NULL);
+        hybsnapBucketZone p_after = hybsnapBucketPosition(ctx, 0, 3, d, 0, mid + 1, NULL);
+        hybsnapBucketZone p_behind = hybsnapBucketPosition(ctx, 0, 3, d, 0, 0, NULL);
         hybsnapSectionClose();
-        test_cond("positions: a bucket at or beyond hi is ahead", p_ahead == HYBSNAP_POS_AHEAD);
-        test_cond("positions: the same bucket is inside once the window covers it", p_after == HYBSNAP_POS_INSIDE);
-        test_cond("positions: a bucket below lo is behind", p_behind == HYBSNAP_POS_BEHIND);
+        test_cond("positions: a bucket at or beyond hi is ahead", p_ahead == HYBSNAP_ZONE_AHEAD);
+        test_cond("positions: the same bucket is inside once the window covers it", p_after == HYBSNAP_ZONE_INSIDE);
+        test_cond("positions: a bucket below lo is behind", p_behind == HYBSNAP_ZONE_BEHIND);
 
         /* The layout phase: the thread has claimed the dict and reads its table
          * sizes, no chain yet (hi just past the layout position). Every bucket
@@ -4534,7 +4534,7 @@ static void hybsnapScanTests(int accurate) {
             unsigned long tsize = DICTHT_SIZE(d->ht_size_exp[t]);
             unsigned long probe[3] = { 0, tsize / 2, tsize - 1 };
             for (int j = 0; j < 3; j++)
-                if (hybsnapBucketPosition(ctx, 0, 3, d, t, probe[j], NULL) != HYBSNAP_POS_AHEAD) layout_ahead = 0;
+                if (hybsnapBucketPosition(ctx, 0, 3, d, t, probe[j], NULL) != HYBSNAP_ZONE_AHEAD) layout_ahead = 0;
         }
         hybsnapSectionClose();
         hybsnapWindowReset(NULL);
@@ -4577,15 +4577,15 @@ static void hybsnapScanTests(int accurate) {
         char *knew = hybsnapTestKey(1, 0, n - 1);
         dictKeyBucket(d, knew, &t, &i1);
         zfree(knew);
-        hybsnapBucketPos p1 = hybsnapBucketPosition(ctx, 1, 0, d, 1, i1, NULL);
-        hybsnapBucketPos p0 = hybsnapBucketPosition(ctx, 1, 0, d, 0, size - 1, NULL);
+        hybsnapBucketZone p1 = hybsnapBucketPosition(ctx, 1, 0, d, 1, i1, NULL);
+        hybsnapBucketZone p0 = hybsnapBucketPosition(ctx, 1, 0, d, 0, size - 1, NULL);
         /* A window over the dict counts table 0 only, then moves to the next dict. */
         uint64_t h = hybsnapWindowAdvance(ctx, HYBSNAP_POS(o, 1, 0), size + 3);
         hybsnapSectionClose();
         test_cond("expand while held: refused while the thread may be reading the layout", refused);
         test_cond("expand while held: once the layout is read, the dict grows a table 1 and table 0 holds still", grew);
         test_cond("expand while held: new keys go to table 1, none to table 0, no rehash step", t1_only && t == 1);
-        test_cond("expand while held: table 1 is behind the thread, table 0 still the save's", p1 == HYBSNAP_POS_BEHIND && p0 == HYBSNAP_POS_AHEAD);
+        test_cond("expand while held: table 1 is behind the thread, table 0 still the save's", p1 == HYBSNAP_ZONE_BEHIND && p0 == HYBSNAP_ZONE_AHEAD);
         test_cond("expand while held: the window counts table 0 only", HYBSNAP_POS_ORD(h) != o);
         hybsnapScanAbort(ctx);   /* frozen, never started: unfreezes and unpauses */
         hybsnapScanRelease(ctx);
@@ -5831,7 +5831,7 @@ static void hybsnapEpochEmitAheadTests(void) {
         if (stamped != (i == w)) stamped_only_w = 0;
     }
     test_cond("emit-ahead: the keys share one bucket, ahead of the thread", one_bucket &&
-              hybsnapBucketPosition(ctx, 0, 0, d, 0, 0, NULL) == HYBSNAP_POS_AHEAD);
+              hybsnapBucketPosition(ctx, 0, 0, d, 0, 0, NULL) == HYBSNAP_ZONE_AHEAD);
     test_cond("emit-ahead: a write to one key of a multi-key bucket emits that key alone and stamps it",
               r1 == KVSTORE_OVERLAY_INPLACE && emitted == 1 && one_record && stamped_only_w);
     int64_t inplace0 = sv->inplace_writes;
