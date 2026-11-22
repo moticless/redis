@@ -304,6 +304,7 @@ struct hybsnapSave {
     int mstage_dbid, mstage_slot;
     sds mscratch;                       /* main thread only: one record at a time */
     redisAtomic size_t mq_bytes;        /* allocation bytes of the messages in mq, not yet forwarded */
+    redisAtomic size_t mstage_bytes;    /* room of mstage, set under mq_lock (for hybsnapSaveOverheadBytes) */
     int64_t epoch_reallocs;           /* main thread only: keys given an epoch in a new allocation (no room in theirs) */
     redisAtomic int64_t main_keys;    /* keys the main thread emitted ahead (read by the scan thread: their save delay is due on it) */
     int64_t delayed_main_keys;        /* scan thread only: main-emitted keys it has slept the key-save delay for */
@@ -314,6 +315,9 @@ struct hybsnapSave {
     list *oq;                           /* small channel: sds, header followed by payload */
     list *bq;                           /* big channel */
     list *oq_pool;                      /* drained message buffers kept for reuse (scan thread) */
+    size_t pool_alloc;                  /* their bytes (scan thread) */
+    redisAtomic size_t idle_bytes;      /* the staging buffer plus the pool: buffers the save holds outside its queues */
+    size_t stage_alloc;                 /* the staging buffer's bytes (scan thread) */
     size_t oq_head_off, bq_head_off;    /* bytes of each head message already written */
     size_t oq_limit;                    /* hybrid-snapshot-max-queued-bytes at save start, 0 = none */
     redisAtomic size_t oq_bytes;        /* allocation bytes of the messages queued for both pipes */
@@ -2144,14 +2148,21 @@ static long hybsnapSaveRetainedDicts(void) { return hybsnap_stat_retained_dicts;
 /* What the running save holds in the parent that the classic child would hold
  * in its own process, for the eviction calculation (evict.c): the records
  * queued for the child, the fork-instant originals the overlay keeps alive
- * while it reads them, and the fixed bookkeeping (the
- * per-slot size tables, the dict tables, the completion ring). Memory the
+ * while it reads them, the buffers records are staged in on both threads
+ * (with the pool of drained ones), and the fixed bookkeeping (the
+ * per-slot size tables, the dict tables, the completion ring, the overlay's
+ * bucket index). Memory the
  * save holds for its duration and releases, not the dataset's: counting it
  * would evict keys during every save on an instance near its limit. */
 size_t hybsnapSaveOverheadBytes(void) {
     hybsnapSave *sv = hybsnap_save;
     if (!sv) return 0;
     size_t bytes = hybsnapSaveQueuedBytes() + sv->retained_bytes + hybsnapScanTableBytes(sv->scan);
+    size_t idle, mstage;
+    atomicGet(sv->idle_bytes, idle);
+    atomicGet(sv->mstage_bytes, mstage);
+    bytes += idle + mstage + sdsalloc(sv->mscratch);   /* mscratch is this thread's */
+    bytes += kvstoreOverlayIndexBytes();
     bytes += (size_t)sv->dbnum * sizeof(hybsnapDbSizes);
     for (int j = 0; j < sv->dbnum; j++)
         bytes += (size_t)sv->sizes[j].nslots * 2 * sizeof(uint64_t);
@@ -2351,6 +2362,7 @@ static void hybsnapSaveMainStageFlushLocked(hybsnapSave *sv) {
     if (sdslen(sv->mstage) <= sizeof(hybsnapMsgHdr)) return;
     hybsnapSaveQueuePushLocked(sv, HYBSNAP_MSG_BUFFER, sv->mstage_dbid, sv->mstage_slot, sv->mstage, 0, 0);
     sv->mstage = hybsnapMsgNew(0);
+    atomicSet(sv->mstage_bytes, sdsalloc(sv->mstage));
 }
 
 /* One record of 'kv' in the save's format, from any producer (main thread,
@@ -2399,6 +2411,7 @@ static void hybsnapSaveEmitKey(hybsnapSave *sv, int s, int didx, kvobj *kv) {
             sv->mstage_slot = didx;
         }
         sv->mstage = sdscatlen(sv->mstage, sv->mscratch, sdslen(sv->mscratch));
+        atomicSet(sv->mstage_bytes, sdsalloc(sv->mstage));
         /* mq_bytes counts the stage once, when it is handed over as a
          * message (hybsnapSaveQueuePushLocked), not per record. */
         if (sdslen(sv->mstage) - sizeof(hybsnapMsgHdr) >= HYBSNAP_STAGE_BYTES) hybsnapSaveMainStageFlushLocked(sv);
@@ -2841,6 +2854,8 @@ static sds hybsnapOutTake(hybsnapSave *sv, size_t need) {
     if (need >= HYBSNAP_STAGE_BYTES && (ln = listFirst(sv->oq_pool)) != NULL) {
         sds m = listNodeValue(ln);
         listDelNode(sv->oq_pool, ln);
+        sv->pool_alloc -= sdsAllocSize(m);
+        atomicSet(sv->idle_bytes, sv->stage_alloc + sv->pool_alloc);
         return sdsMakeRoomForNonGreedy(m, need);
     }
     return sdsMakeRoomForNonGreedy(sdsempty(), need);
@@ -2853,6 +2868,8 @@ static void hybsnapOutRecycle(hybsnapSave *sv, sds m) {
     if (a >= HYBSNAP_STAGE_BYTES && a <= 4 * HYBSNAP_STAGE_BYTES && listLength(sv->oq_pool) < HYBSNAP_OUT_POOL_MAX) {
         sdsclear(m);
         listAddNodeTail(sv->oq_pool, m);
+        sv->pool_alloc += sdsAllocSize(m);
+        atomicSet(sv->idle_bytes, sv->stage_alloc + sv->pool_alloc);
     } else {
         sdsfree(m);
     }
@@ -2992,6 +3009,8 @@ static int hybsnapSendMsg(hybsnapSave *sv, uint32_t type, int dbid, int slot,
 static void hybsnapStageReset(hybsnapSave *sv) {
     sv->stage = hybsnapOutTake(sv, sizeof(hybsnapMsgHdr) + HYBSNAP_STAGE_BYTES + HYBSNAP_STAGE_SLACK);
     sdsIncrLen(sv->stage, sizeof(hybsnapMsgHdr));
+    sv->stage_alloc = sdsAllocSize(sv->stage);   /* once per buffer; a record that outgrows it is not followed */
+    atomicSet(sv->idle_bytes, sv->stage_alloc + sv->pool_alloc);
 }
 
 static void hybsnapStageFlush(hybsnapSave *sv) {

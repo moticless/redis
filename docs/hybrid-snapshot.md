@@ -345,7 +345,8 @@ classic fork child (`snap_hard_mark_fallbacks`), which holds nothing in the pare
 copy-on-write instead; the save after it is hybrid again. A transfer to sockets ends, and its
 replicas sync again. The worst-case memory a save holds in the
 parent is the sum of the two bounds. The queues, the retained originals and the save's
-fixed bookkeeping (per-slot size tables, dict tables, completion ring) are excluded from the eviction
+fixed bookkeeping (staging buffers, per-slot size tables, dict tables, completion ring, the overlay's
+bucket index) are excluded from the eviction
 calculation, like the replication buffers, so a save never causes evictions by itself: that memory
 is what the classic child would hold in its own process.
 

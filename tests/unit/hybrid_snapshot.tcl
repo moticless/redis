@@ -893,7 +893,8 @@ proc snap_race_iteration {ops multidb module {policy ""}} {
     set evicted0 [s evicted_keys]
     if {$policy ne ""} {
         r config set maxmemory-policy $policy
-        r config set maxmemory [expr {[s used_memory] - 4096}]   ;# already over: the next writes evict
+        # already over: the next writes evict (what the save itself holds is not counted)
+        r config set maxmemory [expr {[s used_memory] - [s mem_not_counted_for_evict] - 4096}]
     }
     set okops 0
     r config set slowlog-log-slower-than 1000

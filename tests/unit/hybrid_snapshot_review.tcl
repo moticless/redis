@@ -185,12 +185,13 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
     # classic child.
     test {B3: a hybrid AOF rewrite aborted at the hard mark runs again as a classic rewrite} {
         wait_for_condition 100 50 {[s aof_rewrite_in_progress] == 0} else { fail "initial rewrite did not finish" }
-        r debug populate 20000 filler 60
+        r debug populate 3000 filler 60
         r config set hybrid-snapshot-max-retained-bytes 8192
-        # slow enough for the writes below to cross the mark before the scan
-        # thread forwards them; the classic rewrite that follows sleeps it per
-        # key too (20000 keys: 10 s at most, less once it is set to 0 below)
-        r config set rdb-key-save-delay 500
+        # Slow enough for the writes below to cross the mark before the scan
+        # thread forwards them at its first window boundary (about 1500 keys,
+        # 3 s), in a sanitizer build too. The classic rewrite that follows
+        # sleeps it per key as well: 6 s at most, less once it is set to 0 below.
+        r config set rdb-key-save-delay 2000
         set aborts0 [s snap_hard_mark_aborts]
         set fallbacks0 [s snap_hard_mark_fallbacks]
         set rewrites0 [s aof_rewrites]
@@ -341,7 +342,9 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
     test {A long script that passes the hard mark: the save is aborted after it and replaced by a classic save} {
         r flushall
         r debug populate 20000 ls 100
-        r config set hybrid-snapshot-max-retained-bytes 64kb
+        # a mark that the originals the script's writes retain inside the scan
+        # window cross whatever part of the window the thread has done
+        r config set hybrid-snapshot-max-retained-bytes 4096
         r config set rdb-key-save-delay 200   ;# 4 s of scan; the classic child sleeps it per key too
         set aborts0 [s snap_hard_mark_aborts]
         set fallbacks0 [s snap_hard_mark_fallbacks]
@@ -359,7 +362,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set status [s rdb_last_bgsave_status]
         set peak [s snap_last_save_retained_peak]
         r config set hybrid-snapshot-max-retained-bytes 256mb
-        puts "long script: retained peak $peak (as seen by serverCron), mark 65536; rdb_last_bgsave_status $status"
+        puts "long script: retained peak $peak (as seen by serverCron), mark 4096; rdb_last_bgsave_status $status"
         assert_equal ok $status
         r debug reload nosave
         assert_equal $digest [debug_digest]

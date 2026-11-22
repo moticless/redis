@@ -139,6 +139,12 @@ void kvstoreOverlayIndexInit(unsigned long slots) {
     kvso_index.mask = slots - 1;
 }
 
+size_t kvstoreOverlayIndexBytes(void) {
+    if (!kvso_index.slot) return 0;
+    size_t slots = (size_t)kvso_index.mask + 1;
+    return slots * sizeof(*kvso_index.slot) + (slots >> 6 ? slots >> 6 : 1) * sizeof(*kvso_index.bits);
+}
+
 void kvstoreOverlayIndexFree(void) {
     assert(kvso_index.count == 0);   /* every overlay released its buckets */
     zfree(kvso_index.slot);

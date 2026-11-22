@@ -145,6 +145,7 @@ void kvstoreOverlayKeyBucket(dict *d, const void *key, int *table, unsigned long
  * the buckets that share it). Free once every overlay is released. */
 void kvstoreOverlayIndexInit(unsigned long slots);
 void kvstoreOverlayIndexFree(void);
+size_t kvstoreOverlayIndexBytes(void);   /* what the index itself allocates */
 /* Give dict d (its layout paused) the dense indices from 'base': returns how many it takes, one per bucket the scan reads
  * (table 0 from rehashidx, then table 1), so the next dict in scan order starts at base + that. Before any DEFER on it. */
 uint64_t kvstoreOverlayIndexBase(dict *d, uint64_t base);
