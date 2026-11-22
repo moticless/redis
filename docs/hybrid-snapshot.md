@@ -502,11 +502,11 @@ the single-child rule applies as for any fork.
 | `snap_save_section_buckets`, `snap_save_section_crossed` | buckets the thread read while sections were open (of the `W` each one allows), and sections during which it moved to another table (not counted in the buckets) |
 | `snap_save_retained_bytes`, `snap_last_save_retained_peak` | fork-instant originals kept alive by overlayed buckets, now and at the last save's peak |
 | `snap_save_queued_bytes`, `snap_last_save_queued_peak` | bytes in the scan thread's queues and the main thread's queue, now and at the last save's peak |
-| `snap_save_side_entries` | overlayed buckets pending write-back (the name predates the bucket overlay) |
+| `snap_save_overlay_pending` | overlayed buckets pending write-back (the name predates the bucket overlay) |
 | `snap_save_overlay_buckets`, `snap_save_overlay_clones` | writes that overlayed a bucket (collisions with the window) and the keys cloned by them, since the current or last save started |
 | `snap_save_overlay_peak_buckets` | most buckets overlayed at once, over every dict |
 | `snap_save_overlay_paused_ms` | dict-time rehash and auto-resize were held by overlayed buckets (summed over dicts) |
-| `snap_retained_dicts` | across saves, dicts their store let go of before the save completed them |
+| `snap_detached_dicts` | across saves, dicts their store let go of before the save completed them |
 | `snap_save_inplace_writes`, `snap_last_save_inplace_writes`, `snap_inplace_writes_total` | writes served in place on scanned keys |
 | `snap_hard_mark_aborts` | saves aborted at the hard mark |
 | `snap_hard_mark_fallbacks` | classic saves run in place of a hybrid save aborted at the hard mark |

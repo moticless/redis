@@ -1,9 +1,9 @@
-/* Test module for the hybrid snapshot module contract (TASK-1.25).
+/* Test module for the hybrid snapshot module contract.
  *
  * A data type whose rdb_save deliberately reaches for the keyspace (RM_OpenKey
  * on another key and RM_Call) and logs what it got back, so a test can verify
  * (a) without REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT the server falls back
- * to the stock fork child, and (b) with it the hybrid child refuses those
+ * to the classic fork child, and (b) with it the hybrid child refuses those
  * calls (NULL / error) instead of faulting. hv.optin toggles the option at
  * runtime; hv.setlru exercises RM_SetLRU/RM_SetLFU on READ and WRITE handles. */
 #include "redismodule.h"

@@ -3762,7 +3762,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
                 fail "hybrid save still running after the migration"
             }
             assert_equal 0 [status [Rn 0] snap_save_retained_bytes]
-            assert_equal 0 [status [Rn 0] snap_save_side_entries]
+            assert_equal 0 [status [Rn 0] snap_save_overlay_pending]
         }
 
         test "Cancelling a migration mid slot snapshot ends the hybrid save cleanly" {
@@ -3788,7 +3788,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
                 fail "hybrid save did not end after the cancel"
             }
             assert_equal 0 [status [Rn 0] snap_save_retained_bytes]
-            assert_equal 0 [status [Rn 0] snap_save_side_entries]
+            assert_equal 0 [status [Rn 0] snap_save_overlay_pending]
 
             # The source's keyspace is intact: the migrating and the other slot.
             assert_equal keep-migrating [R 0 get $marker]

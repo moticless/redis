@@ -72,7 +72,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         rv_wait_started
         after 500
         for {set i 0} {$i < 1000} {incr i} { r set new:$i v }
-        set overlayed [s snap_save_side_entries]
+        set overlayed [s snap_save_overlay_pending]
         set res [r scan 0 count 1500]
         set cur [lindex $res 0]
         set seen [lindex $res 1]

@@ -376,7 +376,7 @@ int zmalloc_hybrid_arena_active = 0;                 /* placement gate, see zmal
 static extent_hooks_t *hybrid_arena_default_hooks = NULL;
 static extent_hooks_t hybrid_arena_hooks;            /* must outlive the arena */
 static __thread int hybrid_arena_thread_flags = 0;   /* MALLOCX_ARENA|MALLOCX_TCACHE, 0 = uninit */
-static int hybrid_arena_forkable = 0;                /* 1 while the range is MADV_DOFORK (stock fork fallback) */
+static int hybrid_arena_forkable = 0;                /* 1 while the range is MADV_DOFORK (classic fork fallback) */
 
 /* Carve [aligned, aligned+size) out of the reservation and make it RW. The
  * whole reservation carries VM_DONTCOPY; mprotect splits the VMA but keeps
@@ -487,7 +487,7 @@ int zmalloc_hybrid_arena_init(void) {
 void zmalloc_hybrid_arena_set_active(int active) { zmalloc_hybrid_arena_active = (zmalloc_hybrid_arena != UINT_MAX) && active; }
 
 /* Flip the whole reserved range between MADV_DONTFORK (children never map it)
- * and MADV_DOFORK (a stock fork child sees it, at copy-on-write cost). The
+ * and MADV_DOFORK (a classic fork child sees it, at copy-on-write cost). The
  * flag is per VMA and the range is one reservation split only by mprotect,
  * so one madvise over [lo, hi) covers every extent, present and future
  * (alloc/commit never re-apply a flag). Affects forks made after the call

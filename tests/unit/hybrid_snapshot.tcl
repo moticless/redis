@@ -1171,7 +1171,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             # outlives the drain by seconds
             for {set i 0} {$i < 5000} {incr i} { r set sd:$i [string repeat d 40] }
             assert_equal 1 [s snap_save_in_progress]
-            assert {[s snap_save_side_entries] > 0}
+            assert {[s snap_save_overlay_pending] > 0}
             assert {[s snap_save_main_keys] > 0}
             # the overlay's counters: buckets overlayed, keys cloned by them
             # (at least one per bucket), most buckets at once (the pending ones
@@ -1179,13 +1179,13 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             set ob [s snap_save_overlay_buckets]
             assert {$ob > 0}
             assert {[s snap_save_overlay_clones] >= $ob}
-            assert {[s snap_save_overlay_peak_buckets] >= [s snap_save_side_entries]}
+            assert {[s snap_save_overlay_peak_buckets] >= [s snap_save_overlay_pending]}
             assert {[s snap_save_overlay_peak_buckets] <= $ob}
             assert {[s snap_save_overlay_paused_ms] >= 0}
             # once the walker moves to the second window the overlayed buckets
             # are written back (at the end of a write section or within a cron
             # tick), while the save is still running
-            wait_for_condition 400 50 {[s snap_save_side_entries] == 0} else { fail "overlayed buckets were not written back" }
+            wait_for_condition 400 50 {[s snap_save_overlay_pending] == 0} else { fail "overlayed buckets were not written back" }
             assert_equal 1 [s snap_save_in_progress]
             assert_equal 0 [s snap_save_retained_bytes]
             r config set rdb-key-save-delay 0
@@ -1382,7 +1382,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert {[s snap_save_main_keys] > 50000}
             assert_equal 1 [s snap_save_in_progress]
             # with the writes over, the queue empties within a few windows:
-            # before TASK-1.32 the figure stayed at the whole emitted volume
+            # before the fix the figure stayed at the whole emitted volume
             # (about 7 MB here, 268 MB in run 34) and tripped the hard mark
             wait_for_condition 100 50 {[s snap_save_queued_bytes] < 1000000} else {
                 fail "queued bytes stuck at [s snap_save_queued_bytes] after the writes stopped"
@@ -2280,7 +2280,7 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
-            assert_equal 0 [s snap_retained_dicts]
+            assert_equal 0 [s snap_detached_dicts]
             r debug reload nosave
             assert_equal $digest [debug_digest]   ;# the 30k, none of the 300
             assert_equal 0 [r exists "$tag:0"]
@@ -2292,11 +2292,11 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
     }
 }
 
-# TASK-1.37: the save holds a reference on every fork-instant slot dict until
+# The save holds a reference on every fork-instant slot dict until
 # it completes the slot. The background trim of atomic slot migration moves
 # the migrated slots' dicts out of the keyspace (kvstoreMoveDict) and frees
 # them on BIO; under a save it waits for the save to let go of them
-# (TASK-1.37.1), and the dump holds the fork instant. The source's own
+#, and the dump holds the fork instant. The source's own
 # snapshot for the migration is a child, so the trim can only meet a save that
 # started during the streaming phase: the fail point below holds the source in
 # that phase. The scan goes up the slots: the migrated upper half is the part
@@ -2355,7 +2355,7 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             wait_for_condition 100 50 {
                 [CI 0 cluster_slot_migration_bg_trim_save_wait] == 0 && [snap_raw_keys 0] == $nkeys - $moved
             } else { fail "the deferred trim did not run" }
-            assert_equal 0 [status [Rn 0] snap_retained_dicts]
+            assert_equal 0 [status [Rn 0] snap_detached_dicts]
             assert_equal [expr {$nkeys - $moved}] [R 0 dbsize]   ;# the histograms are recounted after it
             R 0 debug keysizes-hist-assert 0
             assert_equal 0 [count_log_message 0 "crashed by signal"]
@@ -2449,7 +2449,7 @@ start_cluster 2 1 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             wait_for_condition 100 50 {
                 [CI 2 cluster_slot_migration_bg_trim_save_wait] == 0 && [snap_raw_keys 2] == $nkeys - $moved
             } else { fail "the replica's deferred trim did not run" }
-            assert_equal 0 [status [Rn 2] snap_retained_dicts]
+            assert_equal 0 [status [Rn 2] snap_detached_dicts]
             R 2 debug keysizes-hist-assert 0
             set dump [file join [lindex [R 2 config get dir] 1] [lindex [R 2 config get dbfilename] 1]]
             set out [exec src/redis-check-rdb $dump]
@@ -2567,7 +2567,7 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip experimental"} override
                 [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] snap_save_in_progress] == 0
             } else { fail "hybrid snapshot did not finish" }
             assert_equal ok [status [Rn 0] rdb_last_bgsave_status]
-            assert_equal 0 [status [Rn 0] snap_retained_dicts]
+            assert_equal 0 [status [Rn 0] snap_detached_dicts]
             R 0 debug keysizes-hist-assert 0
             # The dump is the fork instant: every key, the flushed slots included.
             set dump [file join [lindex [R 0 config get dir] 1] [lindex [R 0 config get dbfilename] 1]]
@@ -2587,7 +2587,7 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip experimental"} override
 }
 
 # ---------------------------------------------------------------------------
-# Arena fork visibility (TASK-1.22): classic fork children (AOF rewrite, diskless
+# Arena fork visibility: classic fork children (AOF rewrite, diskless
 # sync, module fork) map the hybrid arena while they run, the hybrid child
 # never does, and hybrid-snapshot is a runtime switch.
 # ---------------------------------------------------------------------------
@@ -2600,7 +2600,7 @@ proc snap_wait_forkable {want} {
     }
 }
 
-# ---- Diskless full sync through the hybrid child (TASK-1.14) ----------------
+# ---- Diskless full sync through the hybrid child ----------------
 
 proc snap_sync_dataset {} {
     r flushall
@@ -2762,7 +2762,7 @@ foreach rdb_channel {yes no} {
     }
 }
 
-# ---- Module contract: REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT (TASK-1.25) ----
+# ---- Module contract: REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT ----
 
 set ::snap_violate_module [file normalize tests/modules/hybridviolate.so]
 

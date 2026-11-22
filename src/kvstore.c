@@ -92,7 +92,7 @@ static inline int kvsoAttached(kvstore *kvs, int didx) { return kvsoGet(kvs, did
 /* Debug-build check at the entry points that bypass the overlay on purpose:
  * none of them may meet a frozen dict. Side-effect free (kvsoPeek: no guard
  * call), so it never attaches an overlay itself. The reason each site is
- * exempt is stated at the site; see also TASK-1.43's caller audit. */
+ * exempt is stated at the site. */
 #define kvstoreDebugAssertNotAttached(kvs, didx) debugAssert(kvsoPeek((kvs), (didx)) == NULL)
 
 
