@@ -272,6 +272,7 @@ struct hybsnapSave {
     int ae_registered;
     int aborted;               /* hybsnapSaveAbort() ran; waiting for the child to exit */
     int hard_mark_hit;         /* retained bytes passed the configured maximum */
+    redisAtomic int scan_failed;   /* the scan thread stopped the save for a failure of its own */
     int failed;                /* a defined failure of ours (hard mark): report status err */
     size_t retained_bytes;     /* originals kept alive by the overlay (main thread) */
     size_t retained_peak;
@@ -3030,6 +3031,7 @@ static void hybsnapSaveDispatch(void *priv, int s, int didx, kvobj *kv) {
         r.flags |= sv->rio_cfg;
         if (hybsnapSaveWriteRecord(sv, &r, kv, s) != 0) {
             serverLog(LL_WARNING, "Hybrid snapshot: failed to serialize a key on the scan thread");
+            atomicSet(sv->scan_failed, 1);
             hybsnapScanRequestAbort(sv->scan);
         }
         sv->stage = r.io.buffer.ptr;
@@ -3081,6 +3083,17 @@ static void hybsnapSaveThreadDone(void *priv, int aborted) {
 }
 
 /* ---- child ---- */
+
+/* Child: the PERSISTENCE module events around the save, as the classic child
+ * of the same kind fires them. A slot snapshot's classic child
+ * (slotSnapshotSaveRio) fires none. */
+static void hybsnapChildStartSaving(hybsnapSave *sv) {
+    if (!sv->slots_form) startSaving(sv->rdbflags);
+}
+
+static void hybsnapChildStopSaving(hybsnapSave *sv, int success) {
+    if (!sv->slots_form) stopSaving(success);
+}
 
 static int hybsnapChildSelect(rio *rdb, hybsnapSave *sv, int dbid, int slot, int *cur_db, int *cur_slot) {
     if (sv->slots_form) {
@@ -3153,7 +3166,7 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
     rio filerio;
     rio *rdb = out;
 
-    startSaving(sv->rdbflags);
+    hybsnapChildStartSaving(sv);
     if (!out) {
         if (hybsnapIsAof(sv))
             snprintf(tmpfile, sizeof(tmpfile), "temp-rewriteaof-%d.aof", (int)getpid());   /* as rewriteAppendOnlyFile() */
@@ -3162,7 +3175,7 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
         fp = fopen(tmpfile, "w");
         if (!fp) {
             serverLog(LL_WARNING, "Hybrid snapshot: failed opening the temp RDB file %s: %s", tmpfile, strerror(errno));
-            stopSaving(0);
+            hybsnapChildStopSaving(sv, 0);
             return C_ERR;
         }
         rioInitWithFile(&filerio, fp);
@@ -3342,7 +3355,7 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
         if (rioFlush(rdb) == 0) { err_op = "flush"; goto werr; }
         serverLog(LL_NOTICE, "Hybrid %s transfer done, %ld HYBSNAP_FORK keys serialized by the child, %zu bytes sent.",
                   sv->slots_form ? "slot snapshot" : "RDB", key_counter, rdb->processed_bytes);
-        stopSaving(1);
+        hybsnapChildStopSaving(sv, 1);
         return C_OK;
     }
     if (fflush(fp)) { err_op = "fflush"; goto werr; }
@@ -3354,24 +3367,24 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
     if (rename(tmpfile, sv->filename) == -1) {
         serverLog(LL_WARNING, "Hybrid snapshot: error moving temp DB file %s to %s: %s", tmpfile, sv->filename, strerror(errno));
         unlink(tmpfile);
-        stopSaving(0);
+        hybsnapChildStopSaving(sv, 0);
         return C_ERR;
     }
     if (hybsnapIsAof(sv)) {
         /* The parent's done handler renames it into the manifest and fsyncs the directory. */
         serverLog(LL_NOTICE, "Hybrid AOF rewrite done, %ld HYBSNAP_FORK keys serialized by the child, %zu bytes written to %s.",
                   key_counter, rdb->processed_bytes, sv->filename);
-        stopSaving(1);
+        hybsnapChildStopSaving(sv, 1);
         return C_OK;
     }
     if (fsyncFileDir(sv->filename) != 0) {
         serverLog(LL_WARNING, "Hybrid snapshot: failed to fsync directory: %s", strerror(errno));
-        stopSaving(0);
+        hybsnapChildStopSaving(sv, 0);
         return C_ERR;
     }
     serverLog(LL_NOTICE, "Hybrid snapshot done, %ld HYBSNAP_FORK keys serialized by the child, %zu bytes written.",
               key_counter, rdb->processed_bytes);
-    stopSaving(1);
+    hybsnapChildStopSaving(sv, 1);
     return C_OK;
 
 werr:
@@ -3385,7 +3398,7 @@ werr:
     zfree(bigbuf);
     if (fp) fclose(fp);
     if (tmpfile[0]) unlink(tmpfile);
-    stopSaving(0);
+    hybsnapChildStopSaving(sv, 0);
     return aborted ? SERVER_CHILD_NOERROR_RETVAL : C_ERR;
 }
 
@@ -3883,8 +3896,10 @@ void hybsnapOnChildEnd(int exitcode, int bysignal) {
      * complete every remaining slot. Harmless after a clean finish. */
     if (!(!bysignal && exitcode == 0) || !hybsnapScanIsFinished(sv->scan))
         hybsnapScanAbort(sv->scan);
-    if (sv->failed && !hybsnapToSockets(sv)) {
-        /* Our own defined failure (hard mark): the child was ended with the
+    if (sv->failed && !hybsnapToSockets(sv) && !(!bysignal && exitcode == 0)) {
+        /* (A child that had finished cleanly when the mark was acted on left a
+         * complete file: the done handler reports it, nothing to replace.)
+         * Our own defined failure (hard mark): the child was ended with the
          * whitelisted SIGUSR1, which the done handlers do not count as a
          * failure. Neither do we: the save runs again as the classic child
          * (see hybsnapSaveEligible). An automatic rewrite cannot loop
@@ -3895,6 +3910,21 @@ void hybsnapOnChildEnd(int exitcode, int bysignal) {
          * A socket transfer reports through the replicas, as the classic save. */
         hybsnap_fallback = sv->kind;
         hybsnap_fallback_start = hybsnapIsAof(sv) || sv->req == SLAVE_REQ_NONE;
+    }
+    int scan_failed;
+    atomicGet(sv->scan_failed, scan_failed);
+    if (scan_failed && !sv->failed && bysignal == SIGUSR1 && !hybsnapToSockets(sv)) {
+        /* The scan thread gave up on its own and told the child to stop
+         * (ABORT): the child left with the code of an intended abort, which
+         * the done handlers do not count. This one is a failure: without the
+         * status an automatic save would start again on every cron tick. */
+        if (hybsnapIsAof(sv)) {
+            server.aof_lastbgrewrite_status = C_ERR;
+            server.stat_aofrw_consecutive_failures++;
+        } else {
+            server.lastbgsave_status = C_ERR;
+            server.stat_rdb_consecutive_failures++;
+        }
     }
     hybsnap_last_retained_peak = sv->retained_peak;
     atomicGet(sv->queued_peak, hybsnap_last_queued_peak);
