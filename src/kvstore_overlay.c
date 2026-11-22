@@ -86,7 +86,7 @@ typedef struct kvstoreDictOverlay {
     dict *d;                    /* the frozen dict itself (the store's dict of slot didx while owned) */
     int nb;                     /* overlayed buckets */
     long delta;                 /* logical size - dict size: the adds minus the deletes of the overlayed buckets */
-    const kvstoreSnapHooks *h;  /* the store's hooks at attach time (kvstore_overlay.h kvstoreSnapHooks) */
+    const kvstoreOverlayHooks *h;  /* the store's hooks at attach time (kvstore_overlay.h kvstoreOverlayHooks) */
     int paused;                 /* rehash and auto-resize are held while buckets are overlayed */
     long long paused_at;        /* when, us (kvso_stats) */
     int unlink_frozen;          /* the pending two-phase unlink targets the frozen dict */
@@ -392,7 +392,7 @@ static inline void kvsoEnter(kvstoreDictOverlay *ov) {
 static inline kvstoreOverlayPrepareResult kvsoPrepare(int didx, kvstoreDictOverlay *ov, const void *key, uint64_t *pos) {
     if (!ov->h->prepare) {
         *pos = 0;
-        return KVSTORE_OV_DEFER;
+        return KVSTORE_OVERLAY_DEFER;
     }
     return ov->h->prepare(ov->privdata, didx, ov->d, key, pos);
 }
@@ -416,7 +416,7 @@ void kvstoreOverlayAttach(kvstore *kvs, int didx)
     ov->kvs = kvs;
     ov->didx = didx;
     ov->d = d;
-    ov->h = kvstoreSnapHooksGet(kvs, &ov->privdata);
+    ov->h = kvstoreOverlayGetHooks(kvs, &ov->privdata);
     assert(ov->h != NULL);
     __atomic_store_n(&meta->ov, ov, __ATOMIC_RELEASE);
 }
@@ -428,7 +428,7 @@ static inline kvstoreDictOverlay *kvsoOf(kvstore *kvs, int didx) {
     return d ? ((kvstoreDictMetaBase *)dictMetadata(d))->ov : NULL;
 }
 
-int kvstoreOverlayIsFrozen(kvstore *kvs, int didx) {
+int kvstoreOverlayIsAttached(kvstore *kvs, int didx) {
     return kvsoOf(kvs, didx) != NULL;
 }
 
@@ -468,7 +468,7 @@ static kvsoWriteTarget kvsoWriteBucket(kvstore *kvs, int didx, kvstoreDictOverla
         w = KVSO_W_BUCKET;
     } else if (!miss_ok && dictFind(d, key) == NULL) {
         w = KVSO_W_ABSENT;
-    } else if (kvsoPrepare(didx, ov, key, &pos) == KVSTORE_OV_INPLACE) {
+    } else if (kvsoPrepare(didx, ov, key, &pos) == KVSTORE_OVERLAY_INPLACE) {
         w = KVSO_W_INPLACE;
     } else {
         *out = kvsoBucketCreate(didx, ov, t, i, pos);

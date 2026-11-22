@@ -194,7 +194,7 @@ struct hybsnapScanCtx {
     redisAtomic int64_t keys_dispatched;
 
     /* Keyspace overlay (optional). */
-    kvstoreSnapHooks hooks;         /* installed on every store: the scan's guard and layout hooks plus the user's overlay callbacks */
+    kvstoreOverlayHooks hooks;         /* installed on every store: the scan's guard and layout hooks plus the user's overlay callbacks */
     int has_ov;
     void **ov_priv;                 /* Per store. */
     int frozen_all;                 /* hybsnapScanFreeze() done. */
@@ -367,7 +367,7 @@ static void hybsnapPlacementDriftReply(struct client *c, redisDb *db, int limit)
 static hybsnapScanCtx *hybsnapScanCreate(kvstore **stores, int num_stores, hybsnapScanDispatchFn *dispatch,
                             hybsnapScanSlotDoneFn *slot_done, void *privdata);
 /* Before start: the keyspace overlay callbacks (clone, free_orig, enter, prepare). */
-static void hybsnapScanSetOverlay(hybsnapScanCtx *ctx, const kvstoreSnapHooks *hooks, void **store_privdata);
+static void hybsnapScanSetOverlay(hybsnapScanCtx *ctx, const kvstoreOverlayHooks *hooks, void **store_privdata);
 /* Before start, cluster mode: freeze and scan only these slot ranges (borrowed, read by the freeze only). */
 static void hybsnapScanSetSlotRanges(hybsnapScanCtx *ctx, const slotRangeArray *ranges);
 /* Main thread: freeze every store (the fork instant), then, after the fork, spawn the thread; C_OK / C_ERR. */
@@ -1511,7 +1511,7 @@ static void hybsnapScanSetSlotRanges(hybsnapScanCtx *ctx, const slotRangeArray *
     ctx->slot_ranges = ranges;
 }
 
-static void hybsnapScanSetOverlay(hybsnapScanCtx *ctx, const kvstoreSnapHooks *hooks, void **store_privdata)
+static void hybsnapScanSetOverlay(hybsnapScanCtx *ctx, const kvstoreOverlayHooks *hooks, void **store_privdata)
 {
     serverAssert(!ctx->started);
     ctx->hooks.clone = hooks->clone;
@@ -1702,7 +1702,7 @@ static void hybsnapScanFreezeStore(hybsnapScanCtx *ctx, int s) {
     ctx->slots_total += st->nrefs;
     ctx->hooks.guard = hybsnapOverlayGuard;
     st->guard.user = ctx->ov_priv ? ctx->ov_priv[s] : NULL;
-    kvstoreSnapGuardSet(kvs, &ctx->hooks, &st->guard);
+    kvstoreOverlaySetHooks(kvs, &ctx->hooks, &st->guard);
     st->frozen = 1;
 }
 
@@ -1713,7 +1713,7 @@ static void hybsnapScanStoreDone(hybsnapScanCtx *ctx, int s) {
     hybsnapScanStore *st = &ctx->store[s];
     if (!st->frozen) return;
     serverAssert(st->nrefs == 0);
-    kvstoreSnapGuardSet(st->kvs, NULL, NULL);
+    kvstoreOverlaySetHooks(st->kvs, NULL, NULL);
     st->frozen = 0;
     if (ctx->store_done) ctx->store_done(ctx->privdata, s);
 }
@@ -2532,12 +2532,12 @@ static kvobj *hybsnapKvobjStamp(hybsnapSave *sv, int s, int didx, dict *d, dictE
 static kvstoreOverlayPrepareResult hybsnapOverlayPrepare(void *privdata, int didx, dict *d, const void *key, uint64_t *win) {
     int s = ((struct hybsnapGuardPriv *)privdata)->s;
     hybsnapSave *sv = hybsnap_save;
-    if (!sv || sv->aborted) return KVSTORE_OV_INPLACE;
+    if (!sv || sv->aborted) return KVSTORE_OVERLAY_INPLACE;
     int table;
     unsigned long idx;
     kvstoreOverlayKeyBucket(d, key, &table, &idx);
     hybsnapBucketPos pos = hybsnapBucketPosition(sv->scan, s, didx, d, table, idx, win);
-    if (pos == HYBSNAP_POS_INSIDE) return KVSTORE_OV_DEFER;
+    if (pos == HYBSNAP_POS_INSIDE) return KVSTORE_OVERLAY_DEFER;
     if (pos == HYBSNAP_POS_AHEAD) {
         /* The layout holds still for the decision (kvsoWriteBucket pauses
          * rehashing), so the link stays valid. */
@@ -2545,12 +2545,12 @@ static kvstoreOverlayPrepareResult hybsnapOverlayPrepare(void *privdata, int did
         if (link && kvobjGetEpoch(dictGetKV(*link)) < sv->scan->epoch) {
             hybsnapSaveEmitKey(sv, s, didx, dictGetKV(*link));
             hybsnapKvobjStamp(sv, s, didx, d, link);
-            return KVSTORE_OV_INPLACE;
+            return KVSTORE_OVERLAY_INPLACE;
         }
     }
     sv->inplace_writes++;
     server.stat_hybsnap_inplace_writes++;
-    return KVSTORE_OV_INPLACE;
+    return KVSTORE_OVERLAY_INPLACE;
 }
 
 /* Main thread, inside a write section at a point where no caller holds a
@@ -3527,7 +3527,7 @@ static void hybsnapSaveFree(hybsnapSave *sv) {
 
 /* Overlay callbacks for the server keyspace (privdata = the store's hybsnapGuardPriv). */
 static void hybsnapOverlayEnter(void *privdata) { UNUSED(privdata); hybsnapSectionOpen(); }
-static const kvstoreSnapHooks hybsnap_server_hooks = {
+static const kvstoreOverlayHooks hybsnap_server_hooks = {
     .clone = hybsnapOverlayCloneKey, .free_orig = hybsnapOverlayFreeOriginal, .enter = hybsnapOverlayEnter,
     .prepare = hybsnapOverlayPrepare,
 };
@@ -4855,7 +4855,7 @@ static void hybsnapRefcountTests(void) {
     st->stores = stores;
     struct ovTestCounters cnt = {0, 0};
     void *privs[1] = { &cnt };
-    kvstoreSnapHooks hooks = { .clone = ovTestClone, .free_orig = ovTestFree, .enter = hybsnapOverlayEnter };
+    kvstoreOverlayHooks hooks = { .clone = ovTestClone, .free_orig = ovTestFree, .enter = hybsnapOverlayEnter };
     long dispatched, bad, t, sc, dn;
     int64_t kd;
 
@@ -4881,11 +4881,11 @@ static void hybsnapRefcountTests(void) {
     serverAssert(kvstoreDictAddRaw(ks, 2, hybsnapTestKey(0, 2, 5), NULL) != NULL);
     test_cond("refs: writes to dicts outside the table attach nothing",
               hybsnapScanSlotState(ctx, 0, 1) == HYBSNAP_SLOT_DONE && hybsnapScanSlotState(ctx, 0, 2) == HYBSNAP_SLOT_DONE &&
-              !kvstoreOverlayIsFrozen(ks, 1) && !kvstoreOverlayIsFrozen(ks, 2) &&
+              !kvstoreOverlayIsAttached(ks, 1) && !kvstoreOverlayIsAttached(ks, 2) &&
               hybsnapMeta(kvstoreGetDict(ks, 1))->ext == NULL && hybsnapMeta(kvstoreGetDict(ks, 2))->ext == NULL);
     /* A write to a table dict the thread has not reached attaches it (an overlayed bucket whose duplicate chain lacks the key). */
     serverAssert(kvstoreDictDelete(ks, 3, "k:0:3:7") == DICT_OK);
-    test_cond("refs: the write attached dict 3", kvstoreOverlayIsFrozen(ks, 3) && kvstoreDictSize(ks, 3) == 49);
+    test_cond("refs: the write attached dict 3", kvstoreOverlayIsAttached(ks, 3) && kvstoreDictSize(ks, 3) == 49);
     /* Move dict 3 to another store while the save holds it (the slot-trim path
      * of atomic slot migration), then release that store the way BIO does. */
     kvstore *tmp = kvstoreCreate(&KvstoreTestType, &noval, HYBSNAP_TEST_DICT_BITS, KVSTORE_ALLOCATE_DICTS_ON_DEMAND);
@@ -4926,7 +4926,7 @@ static void hybsnapRefcountTests(void) {
               kvstoreSize(ks) == 0 && kvstoreGetDict(ks, 0) == NULL && kvstoreDictRefcount(d0) == 1 && kvstoreDictDetached(d0) &&
               hybsnapScanSlotState(ctx, 0, 0) != HYBSNAP_SLOT_DONE);
     serverAssert(kvstoreDictAddRaw(ks, 0, hybsnapTestKey(0, 0, 60), NULL) != NULL);   /* a fresh dict in the slot */
-    test_cond("refs: the slot's new dict is not the save's", kvstoreGetDict(ks, 0) != d0 && !kvstoreOverlayIsFrozen(ks, 0));
+    test_cond("refs: the slot's new dict is not the save's", kvstoreGetDict(ks, 0) != d0 && !kvstoreOverlayIsAttached(ks, 0));
     hybsnapSectionClose();
     while (!hybsnapScanIsFinished(ctx)) { hybsnapScanHandleCompletions(ctx); usleep(100); }
     hybsnapScanHandleCompletions(ctx);
@@ -4999,11 +4999,11 @@ static void hybsnapOverlayTests(int abort_variant) {
 
     hybsnapScanCtx *ctx = hybsnapScanCreate(stores, 1, hybsnapTestDispatch, hybsnapTestSlotDone, st);
     st->ctx = ctx;
-    kvstoreSnapHooks hooks = { .clone = ovTestClone, .free_orig = ovTestFree, .enter = hybsnapOverlayEnter };
+    kvstoreOverlayHooks hooks = { .clone = ovTestClone, .free_orig = ovTestFree, .enter = hybsnapOverlayEnter };
     hybsnapScanSetOverlay(ctx, &hooks, privs);
     test_cond("overlay: start", hybsnapScanStart(ctx) == C_OK);
     test_cond("overlay: nothing is attached at start, the empty slot is DONE",
-              !kvstoreOverlayIsFrozen(ks, 0) && !kvstoreOverlayIsFrozen(ks, 3) && !hybsnapScanSlotNotDone(ctx, 0, 3));
+              !kvstoreOverlayIsAttached(ks, 0) && !kvstoreOverlayIsAttached(ks, 3) && !hybsnapScanSlotNotDone(ctx, 0, 3));
     dict *frozen = kvstoreGetDict(ks, 0);
 
     /* Read: original, no clone. */
@@ -5016,7 +5016,7 @@ static void hybsnapOverlayTests(int abort_variant) {
     char *clone5 = link ? dictGetKey(*link) : NULL;
     test_cond("overlay: write lookup returns a clone", link && clone5 && clone5 != orig5 && !strcmp(clone5, "k:0:0:5") && cnt.clones == 1);
     test_cond("overlay: the write attached the overlay to the populated slot only",
-              kvstoreOverlayIsFrozen(ks, 0) && !kvstoreOverlayIsFrozen(ks, 3));
+              kvstoreOverlayIsAttached(ks, 0) && !kvstoreOverlayIsAttached(ks, 3));
     test_cond("overlay: frozen dict still holds the original", dictGetKey(dictFind(frozen, "k:0:0:5")) == orig5);
     de = kvstoreDictFind(ks, 0, "k:0:0:5");
     test_cond("overlay: subsequent read returns the clone", de && dictGetKey(de) == clone5);
@@ -5093,7 +5093,7 @@ static void hybsnapOverlayTests(int abort_variant) {
     }
 
     /* After the drain: a single live dict with the logical contents. */
-    test_cond("overlay: slots are unfrozen after completion", !kvstoreOverlayIsFrozen(ks, 0) && !kvstoreOverlayIsFrozen(ks, 3));
+    test_cond("overlay: slots are unfrozen after completion", !kvstoreOverlayIsAttached(ks, 0) && !kvstoreOverlayIsAttached(ks, 3));
     frozen = kvstoreGetDict(ks, 0);
     test_cond("overlay: drained dict holds the clone, the re-added key and the new key",
               dictGetKey(dictFind(frozen, "k:0:0:5")) == clone5 &&
@@ -5148,7 +5148,7 @@ static void hybsnapOverlayBucketTests(void) {
     st->stores = stores;
     struct ovTestCounters cnt = {0, 0};
     void *privs[1] = { &cnt };
-    kvstoreSnapHooks hooks = { .clone = ovTestClone, .free_orig = ovTestFree, .enter = hybsnapOverlayEnter };
+    kvstoreOverlayHooks hooks = { .clone = ovTestClone, .free_orig = ovTestFree, .enter = hybsnapOverlayEnter };
     hybsnapScanCtx *ctx = hybsnapScanCreate(stores, 1, hybsnapTestDispatch, hybsnapTestSlotDone, st);
     st->ctx = ctx;
     hybsnapScanSetOverlay(ctx, &hooks, privs);
@@ -5274,7 +5274,7 @@ static void hybsnapOverlayBucketTests(void) {
     hybsnapScanAbort(ctx);
     hybsnapScanRelease(ctx);
     test_cond("overlay buckets: after the release the dict holds the logical keys and every original was freed",
-              !kvstoreOverlayIsFrozen(ks, 0) && kvstoreDictSize(ks, 0) == (unsigned long)N && cnt.frees == cnt.clones);
+              !kvstoreOverlayIsAttached(ks, 0) && kvstoreDictSize(ks, 0) == (unsigned long)N && cnt.frees == cnt.clones);
     kvstoreRelease(ks);
     zfree(st);
 }
@@ -5284,7 +5284,7 @@ static uint64_t ov_test_seq;
 static kvstoreOverlayPrepareResult ovTestPreparePos(void *priv, int didx, dict *d, const void *key, uint64_t *pos) {
     UNUSED(priv); UNUSED(didx); UNUSED(d); UNUSED(key);
     *pos = ov_test_seq;
-    return KVSTORE_OV_DEFER;
+    return KVSTORE_OVERLAY_DEFER;
 }
 
 /* A key of dict didx (k:0:didx:i, i < n) in a table-0 bucket of the lower or
@@ -5327,7 +5327,7 @@ static void hybsnapOverlayWindowTests(void) {
     st->stores = stores;
     struct ovTestCounters cnt = {0, 0};
     void *privs[1] = { &cnt };
-    kvstoreSnapHooks hooks = { .clone = ovTestClone, .free_orig = ovTestFree, .enter = hybsnapOverlayEnter,
+    kvstoreOverlayHooks hooks = { .clone = ovTestClone, .free_orig = ovTestFree, .enter = hybsnapOverlayEnter,
                                .prepare = ovTestPreparePos };
     hybsnapScanCtx *ctx = hybsnapScanCreate(stores, 1, hybsnapTestDispatch, hybsnapTestSlotDone, st);
     st->ctx = ctx;
@@ -5416,7 +5416,7 @@ static void hybsnapOverlayWindowTests(void) {
     hybsnapScanAbort(ctx);
     hybsnapScanRelease(ctx);
     test_cond("overlay window: after the release nothing is overlayed and nothing is frozen",
-              kvstoreOverlayPending() == 0 && !kvstoreOverlayIsFrozen(ks, 0) && !kvstoreOverlayIsFrozen(ks, 2) &&
+              kvstoreOverlayPending() == 0 && !kvstoreOverlayIsAttached(ks, 0) && !kvstoreOverlayIsAttached(ks, 2) &&
               kvstoreSize(ks) == 3ULL * N - 15);
     for (int didx = 0; didx < HYBSNAP_TEST_DICTS; didx++) zfree(used[didx]);
     kvstoreRelease(ks);
@@ -5452,7 +5452,7 @@ static void hybsnapOverlayRehashTests(void) {
     st->stores = stores;
     struct ovTestCounters cnt = {0, 0};
     void *privs[1] = { &cnt };
-    kvstoreSnapHooks hooks = { .clone = ovTestClone, .free_orig = ovTestFree, .enter = hybsnapOverlayEnter };
+    kvstoreOverlayHooks hooks = { .clone = ovTestClone, .free_orig = ovTestFree, .enter = hybsnapOverlayEnter };
     hybsnapScanCtx *ctx = hybsnapScanCreate(stores, 1, hybsnapTestDispatch, hybsnapTestSlotDone, st);
     st->ctx = ctx;
     hybsnapScanSetOverlay(ctx, &hooks, privs);
@@ -5833,13 +5833,13 @@ static void hybsnapEpochEmitAheadTests(void) {
     test_cond("emit-ahead: the keys share one bucket, ahead of the thread", one_bucket &&
               hybsnapBucketPosition(ctx, 0, 0, d, 0, 0, NULL) == HYBSNAP_POS_AHEAD);
     test_cond("emit-ahead: a write to one key of a multi-key bucket emits that key alone and stamps it",
-              r1 == KVSTORE_OV_INPLACE && emitted == 1 && one_record && stamped_only_w);
+              r1 == KVSTORE_OVERLAY_INPLACE && emitted == 1 && one_record && stamped_only_w);
     int64_t inplace0 = sv->inplace_writes;
     kvstoreOverlayPrepareResult r2 = hybsnapOverlayPrepare(&gp, 0, d, k[w], &win);
     kvstoreOverlayPrepareResult r3 = hybsnapOverlayPrepare(&gp, 0, d, k[HYBSNAP_TEST_BUCKET_KEYS], &win);   /* an insert */
     atomicGet(sv->main_keys, emitted);
     test_cond("emit-ahead: a second write to the stamped key and an insert into the bucket emit nothing",
-              r2 == KVSTORE_OV_INPLACE && r3 == KVSTORE_OV_INPLACE && emitted == 1 &&
+              r2 == KVSTORE_OVERLAY_INPLACE && r3 == KVSTORE_OVERLAY_INPLACE && emitted == 1 &&
               sdslen(sv->mstage) == staged && listLength(sv->mq) == msgs && sv->inplace_writes == inplace0 + 2);
     hybsnapRetiredFree();   /* as at the end of the section */
     serverAssert(hybsnapScanStartThread(ctx) == C_OK);

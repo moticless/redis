@@ -15,7 +15,7 @@
  * this header is the contract; the second, INTERNALS, is how it is built.
  *
  * While a scan runs, the snapshot's hooks are installed on the store
- * (kvstoreSnapGuardSet):
+ * (kvstoreOverlaySetHooks):
  *   guard    every access to a dict without an overlay asks it first; it may
  *            attach one. A dict with an overlay is "frozen".
  *   prepare  before every structural write to a frozen dict: in place, or
@@ -44,7 +44,7 @@
  * kvstore.c and kvstore_overlay.c only, each after #define
  * INCLUDE_KVSTORE_OVERLAY_H (any other includer does not see them); they are
  * not an API. kvstore.c keeps the public entry points and decides, per access,
- * whether the overlay steps in (its inline kvsoRead/kvsoWrite/kvsoFrozen
+ * whether the overlay steps in (its inline kvsoRead/kvsoWrite/kvsoAttached
  * helpers, one load on the common path); kvstore_overlay.c holds the overlay
  * halves of those entry points and the overlayed buckets themselves. The store
  * struct is private to kvstore.c and the overlay struct is private to
@@ -111,7 +111,7 @@
 /* ---- The contract (the hybrid snapshot) -------------------------------------- */
 
 /* Guard: a dict with no overlay is accessed (write = structural): attach one and return it, or NULL. */
-typedef struct kvstoreDictOverlay *(kvstoreSnapGuardFn)(void *privdata, kvstore *kvs, int didx, int write);
+typedef struct kvstoreDictOverlay *(kvstoreOverlayGuardFn)(void *privdata, kvstore *kvs, int didx, int write);
 /* Overlay callbacks: a private copy of a frozen key for the bucket's duplicate, and the release of a frozen original after the write-back. */
 typedef void *(kvstoreOverlayCloneFn)(void *privdata, int didx, void *orig);
 typedef void (kvstoreOverlayFreeOrigFn)(void *privdata, int didx, void *orig);
@@ -120,24 +120,24 @@ typedef void (kvstoreOverlayEnterFn)(void *privdata);
 /* Before a structural write of 'key': may the frozen chain be written in place; on DEFER, the bucket's scan position
  * (the drain writes it back once the scan is past it). Optional: absent = DEFER at position 0. */
 typedef enum kvstoreOverlayPrepareResult {
-    KVSTORE_OV_DEFER   = 0,   /* the scan thread is reading the bucket: the write goes to the bucket's duplicate */
-    KVSTORE_OV_INPLACE = 1,   /* the snapshot holds the bucket (or just emitted it): write in place */
+    KVSTORE_OVERLAY_DEFER   = 0,   /* the scan thread is reading the bucket: the write goes to the bucket's duplicate */
+    KVSTORE_OVERLAY_INPLACE = 1,   /* the snapshot holds the bucket (or just emitted it): write in place */
 } kvstoreOverlayPrepareResult;
 typedef kvstoreOverlayPrepareResult (kvstoreOverlayPrepareFn)(void *privdata, int didx, dict *d, const void *key, uint64_t *pos);
 /* The snapshot's hooks on a store, one struct and one privdata; it must outlive every overlay attached while installed. */
-typedef struct kvstoreSnapHooks {
-    kvstoreSnapGuardFn *guard;
+typedef struct kvstoreOverlayHooks {
+    kvstoreOverlayGuardFn *guard;
     kvstoreOverlayCloneFn *clone;
     kvstoreOverlayFreeOrigFn *free_orig;
     kvstoreOverlayEnterFn *enter;
     kvstoreOverlayPrepareFn *prepare;
-} kvstoreSnapHooks;
+} kvstoreOverlayHooks;
 /* Install the hooks on a store; NULL turns the snapshot off for it. */
-void kvstoreSnapGuardSet(kvstore *kvs, const kvstoreSnapHooks *hooks, void *privdata);
+void kvstoreOverlaySetHooks(kvstore *kvs, const kvstoreOverlayHooks *hooks, void *privdata);
 
 /* The overlay of a dict: attach (the store's hooks serve it), is it attached, release (scan complete or save aborted: buckets written back). */
 void kvstoreOverlayAttach(kvstore *kvs, int didx);
-int kvstoreOverlayIsFrozen(kvstore *kvs, int didx);
+int kvstoreOverlayIsAttached(kvstore *kvs, int didx);
 void kvstoreOverlayRelease(dict *d);
 /* The bucket of 'key' in dict d (dictKeyBucket()) as the dict's overlay, if any, sees it. */
 void kvstoreOverlayKeyBucket(dict *d, const void *key, int *table, unsigned long *idx);
@@ -176,7 +176,7 @@ typedef kvstoreOvCursor kvsoCursor;
 /* ---- What the overlay may reach of its store (kvstore.c) ------------------ */
 
 /* The store's snapshot hooks and privdata; NULL outside a save. */
-const kvstoreSnapHooks *kvstoreSnapHooksGet(kvstore *kvs, void **privdata);
+const kvstoreOverlayHooks *kvstoreOverlayGetHooks(kvstore *kvs, void **privdata);
 /* The one key-count update of the store; 'after' is the dict's logical size after the change. */
 void kvstoreKeyCountAdd(kvstore *kvs, int didx, long delta, unsigned long after);
 

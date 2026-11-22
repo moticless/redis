@@ -30,7 +30,7 @@
  * unchanged while commands keep writing. One save, step by step:
  *
  *   1. Freeze (the fork instant). The main thread installs its hooks on the
- *      keyspace stores (kvstoreSnapGuardSet), takes a reference to every
+ *      keyspace stores (kvstoreOverlaySetHooks), takes a reference to every
  *      dict, stamps it with the save's generation and bumps the save epoch.
  *      Nothing is copied.
  *
