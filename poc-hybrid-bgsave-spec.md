@@ -991,3 +991,12 @@ Side finding, not module related: a crash inside the hybrid child runs
 re-entry guard in `sigsegvHandler` then prints the reduced report, so a child
 crash log is truncated but produced. Skipping the keyspace section when
 `server.in_fork_child` is a hybrid child would keep the full report.
+
+## Note moved from docs/hybrid-snapshot.md
+
+**Why an epoch and not a generation byte.** An earlier design kept a small save generation in
+`kvBits` (`save_gen`, removed). It needed byte-wide atomics on every kvobj creation and writes from
+the scan thread, and its few bits wrapped, so it carried a trust counter and a clone-everything
+fallback. The epoch needs none of that: the window orders the main thread's stamp before the
+thread's read, the thread never writes a key, 2^32 saves do not wrap in practice, and it takes one
+unused `kvBits` bit.
