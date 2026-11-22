@@ -3,12 +3,13 @@
 Hybrid snapshot is a `fork()`-based snapshot that keeps the fork for the values it is good at and
 keeps everything else out of the child. This document describes the design as implemented, for
 a reader who knows Redis internals (kvstore, dict, rdb.c, the fork child) but has not seen this
-code. It is the reference; `src/hybrid_snapshot.c` carries a shorter overview in its file header and
-`poc-hybrid-bgsave-spec.md` is the design history.
+code. It is the reference; the header comments of `src/hybrid_snapshot.h` and
+`src/kvstore_overlay.h` are short summaries that point here, and `poc-hybrid-bgsave-spec.md` is the
+design history.
 
-Contents: 1 problem and classes, 2 one save end to end, 3 the write funnel and the bucket overlay,
-4 memory model and bounds, 5 entry points, 6 interactions, 7 module contract, 8 observability,
-9 glossary, 10 invariants.
+Contents: 1 problem and classes, 2 one save end to end, 3 invariants, 4 the write funnel and the
+bucket overlay, 5 memory model and bounds, 6 entry points, 7 interactions, 8 atomic slot migration,
+9 module contract, 10 observability, 11 glossary.
 
 ## 1. Problem and the two classes
 
@@ -39,7 +40,7 @@ cap is a knob (`save-small-max-bytes`); the encoding list is `hybsnapEncodingIsN
 single-allocation value (`hybsnapPlaceValue`). A value that crosses the cap or converts to a
 multi-allocation encoding is moved out of the arena; a listpack adopted as the first node of a
 quicklist is detached from the arena first. Only the value moves; the header, and every pointer
-to it, stays. `DEBUG SNAP-PLACEMENT` and `DEBUG SNAP-DRIFT` report where values are versus where
+to it, stays. `DEBUG hybrid-snapshot PLACEMENT` and `DEBUG hybrid-snapshot DRIFT` report where values are versus where
 their class says they should be.
 
 **The arena.** One address range (16 TB on 64-bit) reserved at startup, `MADV_DONTFORK` applied in
@@ -58,40 +59,9 @@ and the **child**. The scan thread and the main thread share the keyspace; the c
 nothing but the two pipes, a `MAP_SHARED` page and its copy-on-write view of the forkable
 memory.
 
-| step | main thread | scan thread | child |
-|---|---|---|---|
-| 1 | Capture per-db (and per-slot) key and expire counts for `RESIZEDB` / `SLOT_INFO`. | | |
-| 2 | **Freeze**: for every non-empty keyspace dict take one reference, stamp it `(generation, PENDING)` and record it in the save's table; install the store's snapshot guard. Nothing is paused, nothing allocated per dict. | | |
-| 3 | `redisFork()`. The arena stays `MADV_DONTFORK`. | | Inherits the HYBSNAP_FORK values (copy-on-write), the forkable half of the server, no headers, no tables, no small values. Reserves the arena's address range `PROT_NONE` so its own mappings cannot land there. |
-| 4 | Start the scan thread; register the completion notifier with the event loop. Serve commands: every keyspace write goes through the funnel (section 3). | Walk the save's table of dicts in scan order (section 3, the window). For each dict: claim it, announce its layout position and read its table sizes, then announce batches of 128 buckets (plus the prefetch lookahead) and read their chains with atomic loads, staying below `hi` and skipping keys whose save epoch is the save's (emitted ahead, or created after the fork instant); publish `lo` behind each bucket. HYBSNAP_NOFORK keys are serialized into a 64 KB staging buffer; HYBSNAP_FORK keys become KVOBJ messages. Every `W` buckets (default 2048) and at the end of each dict forward what the main thread queued. | Write the RDB header (or the AOF prologue). Then loop: take the small channel while the parent reports at least 1 MB of small backlog, waiting up to 20 ms for it to reach the pipe; otherwise take one big value. Track `SELECTDB` / `RESIZEDB` / `SLOT_INFO` (or `SELECT`) per message. |
-| 5 | Write back overlayed buckets at the end of every write section and once per cron tick: a bucket the thread has passed (its scan position below `lo`) gets its duplicate chain installed in the dict and its originals released. Complete dicts the thread published as SCANNED: write back what is left, resume layout changes, mark DONE, drop the reference. Abort at the hard mark (section 4). | When a dict is fully read publish SCANNED. When all are read, set `lo` and `cur` past every position, wait once for an open write section to close (it may still be emitting), drain the queue a last time, send END with both channels' message counts. | Finish when both counts are consumed: footer, fsync, rename (or the EOF mark on the sockets). Exit. |
-| 6 | `checkChildrenDone` -> the classic done handler -> `hybsnapOnChildEnd`: abort the scan if the child failed or the scan is unfinished, join the thread, release every remaining state, publish the last-save peaks. | Joined. | Reaped. |
-
-![One hybrid save in flight](images/hybrid-snapshot-flow.png)
-
-*Blue memory is the arena, never mapped in the child; pink is forkable. Any of the four entry
-points starts the save, which forks the child and creates the scan thread with the save's epoch
-(7). The thread reads the frozen dict between "low win" and "high win" (`lo` and `hi` in the
-window's terms); the dict's rehashing is paused while the window covers it. Behind the
-window the thread is done and writes go in place (kv2 -> kv2'). Inside it reads go to the dict
-(kv3, kv6), while writes and deletes go to the overlay (kv4, kv7 updated, kv5, kv8 deleted) and the
-thread reads the fork-instant originals: small values (kv3-kv5: listpack, str, intset) are
-serialized by the thread (green D) into buffers on the small pipe, big values (kv6-kv8: hash,
-list, module) travel as header copies on the big pipe and the child serializes them from its own
-snapshot (purple D). A small value written in the overlay is copied (str dup); a big one is shared
-with the clone (kv7 -> list). kv5 and kv8 are deleted during the save and still reach the file.
-Ahead of the window an update to kv9, whose epoch (3) is older than the save's, first emits kv9
-alone on the main thread and stamps it with epoch 7, so the thread skips it; then the write goes in
-place. The emitted record is a serialized small value (yellow D), or a header copy of a big one
-(stream) that the child serializes; the thread forwards it. The child drains the small pipe first.
-
-The figure draws the overlay per key ("dup", "tomb"). The implemented overlay copies the written
-key's whole bucket: every key of the chain is cloned, a deleted key is absent from the copy and no
-tombstone exists.*
-
-**The same picture in text**, one save in flight: the thread reads the buckets of the
+**The three zones**, one save in flight: the thread reads the buckets of the
 window `[lo, hi)` and the zone of the bucket a command writes decides how the write is
-done (the header comment of `src/hybrid_snapshot.h` carries this figure too).
+done.
 
 ```
   main thread              scan thread                           child
@@ -145,11 +115,104 @@ large value never stalls the scan. The main thread's queue `mq` is the only plac
 and the scan thread meet under a mutex, and the thread takes it only every `W` buckets and at the
 end of each dict.
 
+**The steps.**
+
+1. **Capture.**
+   - *Main thread.* Capture per-db (and per-slot) key and expire counts for `RESIZEDB` /
+     `SLOT_INFO`.
+2. **Freeze.**
+   - *Main thread.* For every non-empty keyspace dict take one reference, stamp it `(generation,
+     PENDING)` and record it in the save's table; install the store's snapshot guard. Nothing is
+     paused, nothing allocated per dict.
+3. **Fork.**
+   - *Main thread.* `redisFork()`. The arena stays `MADV_DONTFORK`.
+   - *Child.* Inherits the HYBSNAP_FORK values (copy-on-write), the forkable half of the server,
+     no headers, no tables, no small values. Reserves the arena's address range `PROT_NONE` so its
+     own mappings cannot land there.
+4. **Scan.**
+   - *Main thread.* Start the scan thread; register the completion notifier with the event loop.
+     Serve commands: every keyspace write goes through the funnel (section 4).
+   - *Scan thread.* Walk the save's table of dicts in scan order (section 4, the window). For each
+     dict: claim it, announce its layout position and read its table sizes, then announce batches
+     of 128 buckets (plus the prefetch lookahead) and read their chains with atomic loads, staying
+     below `hi` and skipping keys whose save epoch is the save's (emitted ahead, or created after
+     the fork instant); publish `lo` behind each bucket. HYBSNAP_NOFORK keys are serialized into a
+     64 KB staging buffer; HYBSNAP_FORK keys become KVOBJ messages. Every `W` buckets (default
+     2048) and at the end of each dict forward what the main thread queued.
+   - *Child.* Write the RDB header (or the AOF prologue). Then loop: take the small channel while
+     the parent reports at least 1 MB of small backlog, waiting up to 20 ms for it to reach the
+     pipe; otherwise take one big value. Track `SELECTDB` / `RESIZEDB` / `SLOT_INFO` (or `SELECT`)
+     per message.
+5. **Write back and complete.**
+   - *Main thread.* Write back overlayed buckets at the end of every write section and once per
+     cron tick: a bucket the thread has passed (its scan position below `lo`) gets its duplicate
+     chain installed in the dict and its originals released. Complete dicts the thread published
+     as SCANNED: write back what is left, resume layout changes, mark DONE, drop the reference.
+     Abort at the hard mark (section 5).
+   - *Scan thread.* When a dict is fully read publish SCANNED. When all are read, set `lo` and
+     `cur` past every position, wait once for an open write section to close (it may still be
+     emitting), drain the queue a last time, send END with both channels' message counts.
+   - *Child.* Finish when both counts are consumed: footer, fsync, rename (or the EOF mark on the
+     sockets). Exit.
+6. **End.**
+   - *Main thread.* `checkChildrenDone` -> the classic done handler -> `hybsnapOnChildEnd`: abort
+     the scan if the child failed or the scan is unfinished, join the thread, release every
+     remaining state, publish the last-save peaks.
+   - *Scan thread.* Joined.
+   - *Child.* Reaped.
+
+![One hybrid save in flight](images/hybrid-snapshot-flow.png)
+
+*Blue memory is the arena, never mapped in the child; pink is forkable. Any of the four entry
+points starts the save, which forks the child and creates the scan thread with the save's epoch
+(7). The thread reads the frozen dict between "low win" and "high win" (`lo` and `hi` in the
+window's terms); the dict's rehashing is paused while the window covers it. Behind the
+window the thread is done and writes go in place (kv2 -> kv2'). Inside it reads go to the dict
+(kv3, kv6), while writes and deletes go to the overlay (kv4, kv7 updated, kv5, kv8 deleted) and the
+thread reads the fork-instant originals: small values (kv3-kv5: listpack, str, intset) are
+serialized by the thread (green D) into buffers on the small pipe, big values (kv6-kv8: hash,
+list, module) travel as header copies on the big pipe and the child serializes them from its own
+snapshot (purple D). A small value written in the overlay is copied (str dup); a big one is shared
+with the clone (kv7 -> list). kv5 and kv8 are deleted during the save and still reach the file.
+Ahead of the window an update to kv9, whose epoch (3) is older than the save's, first emits kv9
+alone on the main thread and stamps it with epoch 7, so the thread skips it; then the write goes in
+place. The emitted record is a serialized small value (yellow D), or a header copy of a big one
+(stream) that the child serializes; the thread forwards it. The child drains the small pipe first.
+
+The figure draws the overlay per key ("dup", "tomb"). The implemented overlay copies the written
+key's whole bucket: every key of the chain is cloned, a deleted key is absent from the copy and no
+tombstone exists.*
+
 **Replication offset.** The snapshot is point in time at the fork instant, so the offset is the
 one a classic save records before forking; the wire protocol and the RDB format are unchanged, and any
 replica version loads a hybrid dump.
 
-## 3. The write funnel and the bucket overlay
+## 3. Invariants
+
+1. The scan thread reads a fork-instant header or HYBSNAP_NOFORK value only while it is unchanged:
+   every keyspace write to a bucket pending save goes through the funnel, which emits or clones before the
+   dict changes.
+2. The thread reads chain pointers only below `hi` and after announcing them in `cur`; the main
+   thread writes chains only outside `[lo, hi)` and only inside a write section; a key's epoch is
+   written only at or beyond `hi`, before `hi` is raised over it; `hi` is raised, and an original
+   freed, only when the section closes, where no command is running, so a bucket a command found
+   ahead stays ahead and a kvobj it refers to stays allocated until the command returns.
+3. Every fork-instant key reaches the output exactly once: by the thread, by the main thread's
+   emit-ahead (key stamped, thread skips), or by the child from a header copy. A key deleted while its
+   bucket is inside the window stays in the dict, as an original, until the bucket is written back.
+4. The snapshot is the fork instant: a key's record is its state at the fork, under its
+   fork-instant db id, with its fork-instant TTL and field TTLs read from the value.
+5. Memory held by a save in the parent is bounded by the hard mark plus the queue bound, and is
+   released when the save ends; the previous dump is untouched by a failed or aborted save.
+6. The hybrid child never dereferences the arena; module APIs that would are refused.
+7. No state the save attached to a dict outlives the save: every reference, overlay and
+   pause is released before the store's guard comes off. The keys' epochs outlive it by design:
+   they are older than the next save's.
+8. The main thread never waits for the scan thread or the child; the scan thread waits for the
+   main thread only inside a write section once it reaches `hi` (for at most the rest of that
+   section) and once at the end, and for the child only at the queue bound.
+
+## 4. The write funnel and the bucket overlay
 
 Every keyspace write to a frozen dict goes through the kvstore overlay's `prepare` hook before it
 touches the dict. Reads go through the overlay too, so a key in an overlayed bucket (one whose
@@ -311,12 +374,12 @@ released on the lazyfree thread outlives its detached dicts. This is what lets F
 kvstore release run while the save still reads the dict. An atomic slot migration's trim never
 detaches one: a background trim of slots the node no longer serves waits until the save has
 completed every one of its dicts, and SFLUSH of slots the save holds runs as an active trim,
-deleting key by key (section 5). A generation
+deleting key by key (section 8). A generation
 stamp on every dict the save touched identifies its own state; because the save releases every
 state it attached before its guard comes off, no state can outlive its save and no leftover
 handling exists.
 
-## 4. Memory model and bounds
+## 5. Memory model and bounds
 
 What a hybrid save holds beyond the dataset, and what bounds it:
 
@@ -347,12 +410,12 @@ The small channel policy keeps the queue small in practice: the child drains the
 before each big value, so the queue peaks at about one big value's worth of scan output. A single
 value longer than `bound / scan rate` parks the thread for the remainder of that value.
 
-## 5. Entry points
+## 6. Entry points
 
 Every consumer of a fork-based snapshot goes through the same dispatch rule
 (`hybsnapSaveEligible`): `hybrid-snapshot` on, the request has keyspace content, every loaded
-module with save callbacks has opted in (section 7), and the previous save of this kind was not
-aborted at the hard mark (section 4: that one save runs classic). Otherwise the classic child runs and `redisFork` flips the arena to `MADV_DOFORK` for
+module with save callbacks has opted in (section 9), and the previous save of this kind was not
+aborted at the hard mark (section 5: that one save runs classic). Otherwise the classic child runs and `redisFork` flips the arena to `MADV_DOFORK` for
 that child's lifetime, flipping it back when no child of any kind is left; such a child pays classic
 copy-on-write on the arena.
 
@@ -364,18 +427,18 @@ copy-on-write on the arena.
 | diskless full sync, rdb channel | hybrid; the child writes the replicas' sockets | several replicas share one child; the replication stream buffers on the replica |
 | diskless full sync, one connection | hybrid; the child writes a pipe, the parent relays it | about 2 CPU-seconds of relay per 4 GB on the main thread |
 | functions-only transfer | classic child | no keyspace content |
-| atomic slot migration's slot snapshot | hybrid over the migrating slots only; the child writes the rdb-channel connection | a third record form: the stream is RESP (`FUNCTION RESTORE`, `SELECT`, `CLUSTER SYNCSLOTS CONF SLOT-INFO` once per slot, `RESTORE ... ABSTTL` from a `DUMP` payload per key, `CLUSTER SYNCSLOTS SNAPSHOT-EOF`), written by the same producers through `slotSnapshotSaveKeyValuePair`; only the migrating slots' dicts are frozen and scanned (`hybsnapScanSetSlotFilter`), writes to every other slot are plain writes; the child never maps the arena, so the migration pays the fork-class page tables and fork-class copy-on-write, as a hybrid BGSAVE does |
+| atomic slot migration's slot snapshot | hybrid over the migrating slots only; the child writes the rdb-channel connection | section 8 |
 | BGREWRITEAOF, `aof-use-rdb-preamble yes` | hybrid, AOF child, RDB base file | the INCR file opens before the freeze, so the fork instant is where its history starts |
 | BGREWRITEAOF, `aof-use-rdb-preamble no` | hybrid, AOF child, command-form base file | the same producers call `rewriteObject` per record; the child writes the AOF prologue and emits `SELECT` only on a db change |
 | BACKUP | through BGREWRITEAOF | |
 | `RedisModule_Fork`, Lua debugger fork | classic child, arena flipped | |
-| `RedisModule_ForkWithFlags` with `REDISMODULE_FORK_NO_KEYSPACE` | module child forked like the hybrid child: arena not flipped, its range reserved in the child, keyspace APIs refused there | for module children that work on module memory only, such as a search index GC; see section 7 |
+| `RedisModule_ForkWithFlags` with `REDISMODULE_FORK_NO_KEYSPACE` | module child forked like the hybrid child: arena not flipped, its range reserved in the child, keyspace APIs refused there | for module children that work on module memory only, such as a search index GC; see section 9 |
 | `CONFIG SET hybrid-snapshot` | flips the arena | refused while any child or hybrid save runs |
 
 Mutual exclusion is the existing one-child rule. A BGSAVE issued while a classic child runs is
 scheduled and starts, on the hybrid path, after the flip back.
 
-## 6. Interactions
+## 7. Interactions
 
 What happens when something else touches the keyspace or the child during a hybrid save.
 
@@ -387,8 +450,7 @@ What happens when something else touches the keyspace or the child during a hybr
 | DEBUG RELOAD, DEBUG LOADAOF, CLUSTER RESET HARD, `RedisModule_ResetDataset` | every db is handed to the save, which finishes with the fork-instant data | yes |
 | a replica's full-sync load | the replica's own running save is ended by its `killRDBChild` before the load | yes |
 | hybrid AOF rewrite and FLUSHALL | the rewrite finishes on the detached dbs; the FLUSHALL lands in the INCR file | yes, the classic save keeps its AOF child |
-| atomic slot migration's slot snapshot | start, success, failure and cancel run through replication's hooks into the migration's state machine (`asmSlotSnapshotAndStreamStart`, `asmSlotSnapshotSucceed`, `asmSlotSnapshotFailed`, `killRDBChild` on cancel), the same path a hybrid full sync takes; the slot set is fixed at the fork instant from the migrate task, like the trim set below | yes |
-| atomic slot migration's trim | keys of slots under a trim job at the fork instant are skipped and counted in the "keys skipped" log line, as the classic child skips them; the freeze leaves those slots' dicts out, so the save never holds one and the trim deletes from them as from any dict; a trim that starts during the save is not in that set: a background trim of slots the node no longer serves (migration cleanup, a failed import, TRIMSLOTS on a replica) is started (propagated, its slots refused and skipped like any trimmed slot) but moves nothing until the save has completed all of its slots, then runs as without a save (like a pending trim, not while client writes are paused or a module disables trimming), its histogram pass on BIO (INFO `cluster_slot_migration_bg_trim_save_wait`); SFLUSH (experimental) trims slots still served and cannot wait (reads would see the flushed keys): when the save holds any of its slots it runs as an active trim, deleting key by key on the main thread, time-sliced, through the save like any write; so a background trim never moves a dict the save holds | yes |
+| atomic slot migration: the slot snapshot, a trim during a save | section 8 | yes |
 | rehash and resize | dicts are paused before `hi` may pass their layout, and while the thread is on them; dicts beyond `hi` grow and shrink freely (the keys carry their epochs) | the classic save avoids resizing while a child exists |
 | active defrag | off while a child exists (classic rule); the arena's tcache is flushed once a second by cron | yes |
 | key expiry and eviction | active expiry and eviction continue; deletes go through the funnel; LRU/LFU updates on lookups are skipped while a child exists | yes |
@@ -400,7 +462,40 @@ What happens when something else touches the keyspace or the child during a hybr
 | hard mark exceeded | the hybrid save is aborted; a save to a file runs again as the classic child, a transfer to sockets fails | hybrid-specific |
 | `CONFIG SET hybrid-snapshot` | refused while a child or save runs | hybrid-specific |
 
-## 7. Module contract
+## 8. Atomic slot migration
+
+**The slot snapshot** is a hybrid save over the migrating slots only; the child writes the
+rdb-channel connection.
+
+- **Record form.** A third one: the stream is RESP. `FUNCTION RESTORE`, `SELECT`,
+  `CLUSTER SYNCSLOTS CONF SLOT-INFO` once per slot, `RESTORE ... ABSTTL` from a `DUMP` payload per
+  key, `CLUSTER SYNCSLOTS SNAPSHOT-EOF`, written by the same producers through
+  `slotSnapshotSaveKeyValuePair`.
+- **Scope.** Only the migrating slots' dicts are frozen and scanned (`hybsnapScanSetSlotFilter`);
+  writes to every other slot are plain writes. The slot set is fixed at the fork instant from the
+  migrate task.
+- **Cost.** The child never maps the arena, so the migration pays the fork-class page tables and
+  copy-on-write, as a hybrid BGSAVE does.
+- **Control.** Start, success, failure and cancel run through replication's hooks into the
+  migration's state machine (`asmSlotSnapshotAndStreamStart`, `asmSlotSnapshotSucceed`,
+  `asmSlotSnapshotFailed`, `killRDBChild` on cancel), the same path a hybrid full sync takes.
+
+**A trim during a save.** A background trim never moves a dict the save holds:
+
+- **Slots under a trim job at the fork instant.** Their keys are skipped and counted in the "keys
+  skipped" log line, as the classic child skips them. The freeze leaves those slots' dicts out, so
+  the save never holds one and the trim deletes from them as from any dict.
+- **A background trim that starts during the save** (slots the node no longer serves: migration
+  cleanup, a failed import, TRIMSLOTS on a replica). It is started (propagated, its slots refused
+  and skipped like any trimmed slot) but moves nothing until the save has completed all of its
+  dicts. Then it runs as without a save (like a pending trim, not while client writes are paused
+  or a module disables trimming), its histogram pass on BIO. INFO
+  `cluster_slot_migration_bg_trim_save_wait` reports it.
+- **SFLUSH** (experimental) trims slots still served and cannot wait: reads would see the flushed
+  keys. When the save holds any of its slots it runs as an active trim, deleting key by key on the
+  main thread, time-sliced, through the save like any write.
+
+## 9. Module contract
 
 Module code never runs on the scan thread: module values and every key with module key metadata
 are HYBSNAP_FORK, serialized by the child from the header copy through the type's `rdb_save` and the
@@ -461,7 +556,7 @@ module may have compliant save callbacks and a fork that does walk keys, and `Re
 takes no context, so the server cannot tell which module forked. Unknown flags fail with `EINVAL`;
 the single-child rule applies as for any fork.
 
-## 8. Observability
+## 10. Observability
 
 **Configuration**
 
@@ -471,7 +566,7 @@ the single-child rule applies as for any fork.
 | `save-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values, at most 1 GB; affects values placed from then on |
 | `hybrid-snapshot-max-retained-bytes` | 256mb | the hard mark over retained originals plus main-thread queued bytes; 0 unlimited |
 | `hybrid-snapshot-max-queued-bytes` | 100mb | the bound over the scan thread's two queues; 0 unbounded |
-| `hybrid-snapshot-epoch-prealloc` (hidden) | yes | which kvobjs get the 4-byte save epoch at creation outside a save (section 3, save epochs) |
+| `hybrid-snapshot-epoch-prealloc` (hidden) | yes | which kvobjs get the 4-byte save epoch at creation outside a save (section 4, save epochs) |
 
 **INFO memory**
 
@@ -509,7 +604,7 @@ the single-child rule applies as for any fork.
 | `snap_hybrid_blocked_by` | the module sending saves to the classic child, empty when none |
 
 **INFO cluster**: `cluster_slot_migration_bg_trim_save_wait`, background trims waiting for a save
-to complete its dicts (section 6).
+to complete its dicts (section 7).
 
 `rdb_last_cow_size` and `current_cow_size` keep their classic meaning: the child's copy-on-write,
 now on the forkable half only. `rdb_bgsave_in_progress`, `aof_rewrite_in_progress` and the done
@@ -530,7 +625,7 @@ MADV_DONTFORK`.
 **Unit tests**: `redis-server test hybrid_snapshot` (scan engine, placement, overlay, references),
 `tests/unit/hybrid_snapshot.tcl` (the harness race workload, every entry point, every interaction above).
 
-## 9. Glossary
+## 11. Glossary
 
 - **class**: HYBSNAP_NOFORK or HYBSNAP_FORK, a property of a key's value allocation (section 1).
 - **arena**: the HYBSNAP_NOFORK jemalloc arena, `MADV_DONTFORK`, never mapped in the hybrid child.
@@ -576,28 +671,3 @@ MADV_DONTFORK`.
 - **small channel** / **big channel**: the two pipes to the child; BUFFER messages on the first,
   KVOBJ, END and ABORT on the second. "Small" names the channel, not the class: a BUFFER may carry
   HYBSNAP_FORK headers the main thread emitted inline.
-
-## 10. Invariants
-
-1. The scan thread reads a fork-instant header or HYBSNAP_NOFORK value only while it is unchanged:
-   every keyspace write to a bucket pending save goes through the funnel, which emits or clones before the
-   dict changes.
-2. The thread reads chain pointers only below `hi` and after announcing them in `cur`; the main
-   thread writes chains only outside `[lo, hi)` and only inside a write section; a key's epoch is
-   written only at or beyond `hi`, before `hi` is raised over it; `hi` is raised, and an original
-   freed, only when the section closes, where no command is running, so a bucket a command found
-   ahead stays ahead and a kvobj it refers to stays allocated until the command returns.
-3. Every fork-instant key reaches the output exactly once: by the thread, by the main thread's
-   emit-ahead (key stamped, thread skips), or by the child from a header copy. A key deleted while its
-   bucket is inside the window stays in the dict, as an original, until the bucket is written back.
-4. The snapshot is the fork instant: a key's record is its state at the fork, under its
-   fork-instant db id, with its fork-instant TTL and field TTLs read from the value.
-5. Memory held by a save in the parent is bounded by the hard mark plus the queue bound, and is
-   released when the save ends; the previous dump is untouched by a failed or aborted save.
-6. The hybrid child never dereferences the arena; module APIs that would are refused.
-7. No state the save attached to a dict outlives the save: every reference, overlay and
-   pause is released before the store's guard comes off. The keys' epochs outlive it by design:
-   they are older than the next save's.
-8. The main thread never waits for the scan thread or the child; the scan thread waits for the
-   main thread only inside a write section once it reaches `hi` (for at most the rest of that
-   section) and once at the end, and for the child only at the queue bound.

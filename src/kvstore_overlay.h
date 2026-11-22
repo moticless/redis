@@ -7,102 +7,40 @@
  * GNU Affero General Public License v3 (AGPLv3).
  *
  *
- * WHAT IS THE KVSTORE OVERLAY?
- * ----------------------------
+ * THE KVSTORE OVERLAY
+ * -------------------
  * The contract between a store and the hybrid snapshot (hybrid_snapshot.h),
  * which reads the store's dicts on a background thread while the main thread
- * keeps writing, and its implementation (kvstore_overlay.c). The first part of
- * this header is the contract; the second, INTERNALS, is how it is built.
- *
- * While a scan runs, the snapshot's hooks are installed on the store
- * (kvstoreOverlaySetHooks):
+ * keeps writing. While a scan runs the snapshot's hooks are installed on the
+ * store (kvstoreOverlaySetHooks):
  *   guard    every access to a dict without an overlay asks it first; it may
- *            attach one. The snapshot attaches an overlay only to a dict it froze
- *            (holds as of the fork instant): "frozen dict" below is such a dict.
- *   prepare  before every structural write to a frozen dict: in place, or
- *            DEFER when the scan thread may be reading the bucket.
- *   overlay  on DEFER the bucket is "overlayed": its chain is duplicated, every
- *            key through 'clone' (so the caller's in-place mutation lands on
- *            the clone), and the write goes to the duplicate; the dict's own
- *            chain stays as the thread reads it.
- * Reads, sizes and enumeration see the logical keyspace (each overlayed
- * bucket's chain in place of the dict's) and never overlay anything. A store
- * without hooks pays one load per access.
+ *            attach one (only to a dict the snapshot froze).
+ *   prepare  before every structural write to such a dict: in place, or DEFER
+ *            (with the bucket's scan position) when the scan thread may be
+ *            reading the bucket.
+ * On DEFER the bucket is "overlayed": its chain is duplicated, every key
+ * through 'clone', and this and later writes go to the duplicate; the dict's
+ * own chain stays as the thread reads it. Reads, sizes and enumeration see the
+ * logical keyspace. kvstoreOverlayWriteBack(below) installs the duplicates of
+ * the buckets whose position is below 'below' and releases their originals
+ * through 'free_orig'; kvstoreOverlayRelease() writes back what is left of a
+ * dict and removes its overlay. A dict that leaves its store while it has an
+ * overlay takes it along. A store without hooks pays one load per access.
  *
- * DEFER also reports the bucket's scan position (positions only grow along
- * the scan). On the owner thread kvstoreOverlayWriteBack(below) writes back every
- * bucket whose position is below 'below' (the snapshot no longer reads it),
- * and kvstoreOverlayRelease() writes back what is left of a dict and removes
- * its overlay once its scan is complete.
- *
- * The overlay hangs off the dict's metadata (kvstoreDictMetaBase.ov). Dict
- * references (kvstore.h, kvstoreDictRetain) let a save keep reading a dict its
- * store let go of.
+ * The design (the overlayed buckets, their index by scan position, write-back,
+ * dict references): docs/hybrid-snapshot.md, section 4.
  *
  * WHO INCLUDES THIS
  * -----------------
- * The contract: the hybrid snapshot (hybrid_snapshot.c). The INTERNALS:
- * kvstore.c and kvstore_overlay.c only, each after #define
- * INCLUDE_KVSTORE_OVERLAY_H (any other includer does not see them); they are
- * not an API. kvstore.c keeps the public entry points and decides, per access,
- * whether the overlay steps in (its inline kvsoRead/kvsoWrite/kvsoAttached
- * helpers, one load on the common path); kvstore_overlay.c holds the overlay
- * halves of those entry points and the overlayed buckets themselves. The store
- * struct is private to kvstore.c and the overlay struct is private to
- * kvstore_overlay.c: the two files meet only through the INTERNALS prototypes.
- * The save's own per-dict state (the pause) is hybrid_snapshot.c's,
- * in the dict's extension slot next to the overlay, and is not seen here.
- *
- * THE OVERLAYED BUCKETS
- * ----------------------
- * An overlayed bucket is named by (table, index) and holds:
- *
- *   chain   the bucket's logical chain: detached entries (ordinary dict entry
- *           nodes, so a position in it is a dictEntryLink for the callers)
- *           holding the clones of the original keys, in order, and the adds.
- *   origs   the dict's own chain at that slot, untouched: the originals.
- *
- * The dict's slot and chain are not written while the bucket is overlayed:
- * the scan thread reads them exactly as at the fork instant. Only the main thread
- * touches the overlay.
- *
- * The buckets are indexed by their place in the scan. One index serves the
- * save (kvstoreOverlayIndexInit): a ring of slots, a power of two, keyed by
- * the bucket's dense index: the dict's base, which the snapshot assigns when
- * it pauses the dict's layout (kvstoreOverlayIndexBase, the next run of
- * indices in scan order), plus the bucket's offset among the buckets the scan
- * reads (table 0 from rehashidx, then table 1; stable while paused). So the
- * buckets the scan reads one after the other take slots one after the other,
- * and the buckets alive at once (those the scan is on, within a couple of
- * windows: the snapshot writes back the passed ones before it lets the
- * scan further) fit the ring with room to spare. A slot chains the buckets
- * that share it, so a collision costs a compare, never an answer. Lookup is
- * one slot, one load, one compare. Each overlay also keeps the list of its
- * buckets, for its release and enumeration; a bitmap of the slots in use
- * keeps the write-back to the buckets there are.
- *
- * LIFECYCLE
- * ---------
- * attach   kvstoreOverlayAttach, when the guard decides (above): the
- *          overlay copies the store's hooks. An overlay without overlayed
- *          buckets is only the carrier of the hooks.
- * write    on DEFER the bucket is overlayed on its first write (every key of
- *          the chain through 'clone') and the write lands in the duplicate;
- *          later writes to it go there directly. Rehash and auto-resize are
- *          held while any bucket of the dict is overlayed, except that the
- *          store's dictType may let the dict grow a new table 1
- *          (pausedExpandAllowed): table 0 keeps its buckets, a key added to
- *          one before stays there (kvstoreOverlayKeyBucket). Logical key
- *          counts are kept as it goes.
- * write-back
- *          of a bucket: the duplicate becomes the slot's
- *          chain, the originals are released through 'free_orig' and the
- *          original chain's nodes are freed. Rehash and auto-resize resume
- *          with a dict's last overlayed bucket.
- * release  kvstoreOverlayRelease writes back what is left and the overlay goes.
- * detach   a dict that leaves its store while frozen (freed, emptied, moved)
- *          takes its overlay along; its buckets are written back like any others and the
- *          save releases the overlay later wherever the dict is.
+ * The contract: the hybrid snapshot (hybrid_snapshot.c). The INTERNALS part
+ * below: kvstore.c and kvstore_overlay.c only, each after #define
+ * INCLUDE_KVSTORE_OVERLAY_H; it is not an API. kvstore.c keeps the public entry
+ * points and decides, per access, whether the overlay steps in (its inline
+ * kvsoRead/kvsoWrite/kvsoAttached helpers, one load on the common path);
+ * kvstore_overlay.c holds the overlay halves of those entry points and the
+ * overlayed buckets. The store struct is private to kvstore.c and the overlay
+ * struct to kvstore_overlay.c. The save's own per-dict state (the pause) is
+ * hybrid_snapshot.c's, in the dict's extension slot next to the overlay.
  */
 
 #ifndef KVSTORE_OVERLAY_H
