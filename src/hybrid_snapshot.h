@@ -78,12 +78,13 @@
  *      is released; the child exits after END and hybsnapOnChildEnd joins the
  *      thread.
  *
- *   6. Abort. Retained-bytes hard mark, FLUSHALL or a killed child: the
- *      thread is joined, every overlay written back, the previous dump kept.
+ *   6. Abort. Hard mark, FLUSHALL or a killed child: the thread is joined,
+ *      every overlay written back, the previous dump kept. After a hard-mark
+ *      abort a save to a file runs once more as the classic child.
  *
  * Memory during a save: the fork-instant originals replaced or deleted while
- * still pending (`hybrid-snapshot-max-retained-bytes`, the save aborts above
- * it) and the records queued for the child (`hybrid-snapshot-max-queued-bytes`,
+ * still pending (`hybrid-snapshot-max-retained-bytes`, the hard mark: the
+ * hybrid save aborts above it) and the records queued for the child (`hybrid-snapshot-max-queued-bytes`,
  * the thread waits above it); INFO memory and persistence report both.
  * Always: up to 4 bytes per key for the save epoch (kvobjGetEpoch,
  * `hybrid-snapshot-epoch-prealloc`).
@@ -109,7 +110,7 @@
  * content, the databases fit the scan positions (HYBSNAP_POS_ORD_BITS) and
  * every module has opted in (REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT); else
  * the caller runs the classic child, as it always does for functions-only
- * transfers. An atomic slot migration's slot snapshot is a hybrid save over the
+ * transfers and for the one save that follows a hard-mark abort. An atomic slot migration's slot snapshot is a hybrid save over the
  * migrating slots only, with RESTORE commands from DUMP payloads as records.
  *
  * RELATED FILES

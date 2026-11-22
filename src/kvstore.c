@@ -564,10 +564,11 @@ int kvstoreExpand(kvstore *kvs, uint64_t newsize, int try_expand, kvstoreExpandS
         if (skip_cb && skip_cb(i)) continue;
         dict *d = createDictIfNeeded(kvs, i);
         if (!d) continue;
-        /* Frozen by a snapshot (its pause): the layout must not change. The
-         * pause and the overlay are attached together, so this is kvsoAttached()
-         * without the guard call (expand runs at load and full sync, on fresh
-         * stores after the save's detach, so it never meets one in practice). */
+        /* Paused by a snapshot (the scan is on the dict or about to reach it,
+         * or one of its buckets is overlayed): the layout must not change.
+         * Read here without the guard call (expand runs at load and full sync,
+         * on fresh stores after the save's detach, so it never meets one in
+         * practice). */
         if (d->pauseAutoResize > 0) continue;
 
         int result = try_expand ? dictTryExpand(d, newsize) : dictExpand(d, newsize);

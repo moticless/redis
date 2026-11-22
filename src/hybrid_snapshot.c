@@ -55,7 +55,7 @@ typedef enum hybsnapDictState {
 
 /* The window size W (buckets per write section); per-dict word: save generation and dict state. */
 #define HYBSNAP_WINDOW_BUCKETS_DEFAULT 2048
-#define HYBSNAP_WINDOW_BUCKETS_MAX 65536   /* overlay windows are W rounded up to a power of two: an array of that many buckets each */
+#define HYBSNAP_WINDOW_BUCKETS_MAX 65536   /* the overlay index is a ring of 4W entries: 2 MB at this size */
 #ifndef HYBSNAP_SCAN_PREFETCH2
 #define HYBSNAP_SCAN_PREFETCH2 8
 #endif
@@ -393,7 +393,7 @@ static void hybsnapScanProgress(hybsnapScanCtx *ctx, long *dicts_total, long *di
 
 /* ---- Window and write sections --------------------------------- */
 
-/* Every guard or funnel hook (main thread, or a module thread holding the GIL): the first opens the section and caps the thread, later ones may raise the cap. */
+/* Every guard or funnel hook (main thread, or a module thread holding the GIL): the first opens the section and caps the thread, later ones find it open (hi does not move inside a section). */
 static void hybsnapSectionOpen(void);
 /* The window size W, buckets per write section (DEBUG SNAP-WINDOW-BUCKETS; tests). */
 static void hybsnapSetWindowBuckets(unsigned long n);
@@ -2781,7 +2781,8 @@ static void hybsnapFallbackStart(void) {
     hybsnap_fallback = HYBSNAP_FALLBACK_NONE;   /* if the start failed before it took the request */
 }
 
-/* Main thread, serverCron: act on a pending hard-mark abort. */
+/* Main thread, serverCron: start a pending classic fallback, write back the
+ * buckets the thread has passed, abort at the hard mark. */
 void hybsnapSaveCron(void) {
     if (hybsnap_fallback_start && !hybsnap_save && !hasActiveChildProcess() && !backupIsInProgress())
         hybsnapFallbackStart();

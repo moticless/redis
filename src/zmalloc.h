@@ -181,13 +181,14 @@ void zfree_with_flags(void *ptr, int flags);
 /* ---- Hybrid arena: see "HYBRID ARENA" at the top of this file. ---- */
 #if defined(USE_JEMALLOC) && defined(__linux__) && (UINTPTR_MAX > 0xffffffffUL)
 #define HAVE_HYBRID_ARENA 1
-/* Three globals exported for the two inline hot-path checks below only (one
- * load and one compare per free, one load per placement); no other code reads
+/* Three globals exported for the two inline hot-path checks below only (per
+ * free one load and one compare while there is no arena, two of each when one
+ * exists; one load per placement); no other code reads
  * them. Cold callers use zmalloc_hybrid_arena_range(). */
 extern char *zmalloc_hybrid_arena_lo;    /* [lo, hi) reserved range; both NULL when unavailable. */
 extern char *zmalloc_hybrid_arena_hi;
 extern int zmalloc_hybrid_arena_active;  /* 1 while NEW HYBSNAP_NOFORK requests go to the arena (hybrid-snapshot on) */
-/* hi is NULL while there is no arena: one load and one compare decide. */
+/* hi is NULL while there is no arena: the first compare decides. */
 static inline int zmalloc_in_hybrid_arena(const void *p) {
     return (const char *)p < zmalloc_hybrid_arena_hi && (const char *)p >= zmalloc_hybrid_arena_lo;
 }
