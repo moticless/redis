@@ -112,7 +112,8 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         rv_wait_started
         r debug set-active-expire 1
         # no keyspace command from here on: only INFO polling
-        wait_for_condition 600 100 {
+        # (the save takes about 60 seconds when the whole suite runs in parallel)
+        wait_for_condition 3000 100 {
             [s rdb_bgsave_in_progress] == 0 && [s snap_save_in_progress] == 0
         } else { fail "save did not finish" }
         set stall_ms [s snap_save_scan_stall_ms]
