@@ -2588,13 +2588,13 @@ struct redisServer {
     /* Zip structure config, see redis.conf for more information  */
     int hybrid_snapshot;              /* Hybrid snapshot: hybrid arena + background scan (hybrid_snapshot.c). Runtime switch. */
     int hybrid_snapshot_epoch_prealloc; /* Hybrid snapshot: every kvobj gets a save epoch at creation (else only where it is free). Hidden. */
-    long long stat_hybsnap_saves;      /* Hybrid saves started (INFO snap_saves). */
+    long long stat_hybsnap_saves;      /* Hybrid saves started (INFO hybrid_snapshot_saves). */
     long long stat_hybsnap_inplace_writes;  /* Writes to already-scanned keys served in place (no clone). */
-    size_t save_small_max_bytes;    /* Max value size for HYBSNAP_NOFORK class (hybrid_snapshot.c). */
+    size_t hybrid_snapshot_small_max_bytes;    /* Max value size for HYBSNAP_NOFORK class (hybrid_snapshot.c). */
     size_t hybrid_snapshot_max_retained_bytes; /* Hybrid save aborts when the overlay retains more than this (0 = no limit). */
     size_t hybrid_snapshot_max_queued_bytes;   /* Scan thread waits for the child past this much queued output (0 = no bound). */
-    long long stat_hybsnap_hard_mark_aborts;    /* Hybrid saves aborted at the retained-bytes hard mark. */
-    long long stat_hybsnap_hard_mark_fallbacks; /* Classic saves run in place of a hybrid save aborted at the hard mark. */
+    long long stat_hybhybrid_snapshot_retained_limit_aborts;    /* Hybrid saves aborted at the retained-bytes retained limit. */
+    long long stat_hybhybrid_snapshot_retained_limit_fallbacks; /* Classic saves run in place of a hybrid save aborted at the retained limit. */
     size_t hash_max_listpack_entries;
     size_t hash_max_listpack_value;
     /* Hash template config */

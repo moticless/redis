@@ -52,7 +52,7 @@ echo "== lookups after inserts, save=$(insave) at start: $(probe) (save=$(insave
 $C info persistence | grep -E "snap_save_(overlay|main_keys|inplace)" | tr -d '\r' | tr '\n' ' '; echo
 # wait for the save to end and the dict to finish growing, then look again
 for i in $(seq 1200); do [ "$(insave)" = 0 ] && break; sleep 0.5; done
-echo "== save done: $(( ($(date +%s%N) - T0) / 1000000 ))ms, $($C info persistence | grep -E '^(rdb_last_bgsave_status|snap_last_save_inplace_writes)' | tr -d '\r' | tr '\n' ' ')"
+echo "== save done: $(( ($(date +%s%N) - T0) / 1000000 ))ms, $($C info persistence | grep -E '^(rdb_last_bgsave_status|hybrid_snapshot_last_save_inplace_writes)' | tr -d '\r' | tr '\n' ' ')"
 # the cron starts the resize the save held back: let it, then time the rehash
 sleep 1
 R0=$(date +%s%N); rehashed

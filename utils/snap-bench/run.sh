@@ -2,8 +2,8 @@
 # Start each binary with identical flags (pinned to cores 0-7), run bench.py (snapload.py traffic), stop it.
 #   run.sh <csv> [rates] [datasets] [scale] [reps]
 # CFGS env: space-separated subset of "base up up-1ch up-nocomp hybrid hybrid-off hybrid-nocomp hybrid-q16 hybrid-q2 hybrid-1ch hybrid-before hybrid2 hybrid2-b hybrid3 valkey-fork valkey-forkless yinon-fork yinon-hybrid yinon-forkless"
-# Parity: small-value cap pinned to 4096 B on both POCs (ours save-small-max-bytes, theirs forkless-string-max);
-# retained-memory budgets left at each POC's default (ours 256 MB hard mark, theirs unlimited) and recorded in the CSV.
+# Parity: small-value cap pinned to 4096 B on both POCs (ours hybrid-snapshot-small-max-bytes, theirs forkless-string-max);
+# retained-memory budgets left at each POC's default (ours 256 MB retained limit, theirs unlimited) and recorded in the CSV.
 cd "$(dirname "$0")"
 CSV=${1:-res.csv}; RATES=${2:-0,20000}; DATASETS=${3:-small,mixed,big}; SCALE=${4:-1.0}; REPS=${5:-1}
 PORT=7600; D=${BENCH_DIR:-/dev/shm/snap-bench-runs}; mkdir -p "$D"   # tmpfs: save time must not measure disk writeback

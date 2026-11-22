@@ -1,10 +1,10 @@
 start_server {tags {"snapshot"} overrides {hybrid-snapshot yes}} {
-    test {save-small-max-bytes: default value and CONFIG SET with units} {
-        assert_equal 4096 [lindex [r config get save-small-max-bytes] 1]
-        r config set save-small-max-bytes 8kb
-        assert_equal 8192 [lindex [r config get save-small-max-bytes] 1]
-        r config set save-small-max-bytes 4096
-        assert_equal 4096 [lindex [r config get save-small-max-bytes] 1]
+    test {hybrid-snapshot-small-max-bytes: default value and CONFIG SET with units} {
+        assert_equal 4096 [lindex [r config get hybrid-snapshot-small-max-bytes] 1]
+        r config set hybrid-snapshot-small-max-bytes 8kb
+        assert_equal 8192 [lindex [r config get hybrid-snapshot-small-max-bytes] 1]
+        r config set hybrid-snapshot-small-max-bytes 4096
+        assert_equal 4096 [lindex [r config get hybrid-snapshot-small-max-bytes] 1]
     }
 
     test {INFO memory exposes hybrid arena stats} {
@@ -13,12 +13,12 @@ start_server {tags {"snapshot"} overrides {hybrid-snapshot yes}} {
         assert_match {*allocator_active_hybrid_arena:*} $info
         assert_match {*allocator_resident_hybrid_arena:*} $info
         assert_match {*allocator_frag_bytes_hybrid_arena:*} $info
-        assert_match {*snap_hybrid_arena_available:*} $info
+        assert_match {*hybrid_snapshot_arena_available:*} $info
         # On Linux + jemalloc the arena must be available, and once it holds
         # keys its resident figure is a real number (the per-arena stats read
         # jemalloc's stats.arenas.<i>.resident).
         if {[string match {*jemalloc*} [s mem_allocator]] && $::tcl_platform(os) eq "Linux"} {
-            assert_equal 1 [s snap_hybrid_arena_available]
+            assert_equal 1 [s hybrid_snapshot_arena_available]
             r debug populate 1000 resident 100
             after 1100   ;# the figures are sampled by cron, once a second
             assert {[s allocator_resident_hybrid_arena] > 0}
@@ -54,13 +54,13 @@ start_server {tags {"snapshot"} overrides {hybrid-snapshot yes}} {
 }
 
 proc snap_placement {{db ""}} {
-    if {$db eq ""} { return [dict create {*}[r debug snap-placement]] }
-    return [dict create {*}[r debug snap-placement $db]]
+    if {$db eq ""} { return [dict create {*}[r debug hybrid-snapshot placement]] }
+    return [dict create {*}[r debug hybrid-snapshot placement $db]]
 }
 
 # The hybrid save path runs with or without the hybrid arena (sanitizer
 # builds use libc and have no arena); placement checks only make sense with it.
-proc snap_arena_available {} { expr {[s snap_hybrid_arena_available] == 1} }
+proc snap_arena_available {} { expr {[s hybrid_snapshot_arena_available] == 1} }
 proc snap_arena_test {name body} {
     if {[snap_arena_available]} { uplevel 1 [list test $name $body] }
 }
@@ -69,13 +69,13 @@ proc snap_assert_placement_clean {} {
     set st [snap_placement]
     if {[dict get $st violations] || [dict get $st headers_outside] ||
         [dict get $st drift_nofork_outside] || [dict get $st drift_fork_inside]} {
-        fail "placement: $st; drifting keys: [r debug snap-drift]"
+        fail "placement: $st; drifting keys: [r debug hybrid-snapshot drift]"
     }
 }
 
 start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save "" repl-diskless-sync no}} {
     if {1} {
-        r config set save-small-max-bytes 4096
+        r config set hybrid-snapshot-small-max-bytes 4096
 
         proc populate_all_types {} {
             r flushall
@@ -202,7 +202,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
 
         proc wait_hybrid_snapshot_done {} {
             wait_for_condition 300 100 {
-                [s rdb_bgsave_in_progress] == 0 && [s snap_save_in_progress] == 0
+                [s rdb_bgsave_in_progress] == 0 && [s hybrid_snapshot_save_in_progress] == 0
             } else { fail "hybrid snapshot did not finish" }
         }
 
@@ -227,14 +227,14 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             populate_fillers 3000
             r config set rdb-key-save-delay 100000   ;# 100 ms per key: 3000 keys would take 5 minutes
             r bgsave
-            wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
-            assert {[s snap_save_dicts_total] >= 1}
+            wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
+            assert {[s hybrid_snapshot_save_dicts_total] >= 1}
             set t0 [clock milliseconds]
             r config set rdb-key-save-delay 0
             wait_hybrid_snapshot_done
             assert {[clock milliseconds] - $t0 < 5000}
             assert_equal ok [s rdb_last_bgsave_status]
-            assert {[s snap_save_in_progress] == 0}
+            assert {[s hybrid_snapshot_save_in_progress] == 0}
         }
 
         proc snap_main_table_size {} {
@@ -260,11 +260,11 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             r config set rdb-key-save-delay $delay
             r bgsave
             wait_for_condition 50 50 {[s rdb_bgsave_in_progress] == 1} else { fail "save not started" }
-            if {[s snap_save_in_progress]} {
+            if {[s hybrid_snapshot_save_in_progress]} {
                 # the layout is held once the thread is on the dict: wait for its
                 # first dispatched key, which a slow start (sanitizer builds) can
                 # otherwise delay past the adds
-                wait_for_condition 100 50 {[s snap_save_keys_nofork] + [s snap_save_keys_fork] >= 1} else { fail "scan thread did not reach the dict" }
+                wait_for_condition 100 50 {[s hybrid_snapshot_save_keys_nofork] + [s hybrid_snapshot_save_keys_fork] >= 1} else { fail "scan thread did not reach the dict" }
             }
             return $size0
         }
@@ -272,7 +272,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
         snap_arena_test {Hybrid snapshot: a held keyspace dict keeps table 0 during a save and grows into a table 1 at 1:1, rehashing afterwards} {
             # a small window: inside it written buckets are overlayed, and the
             # dict grows only while none is
-            r debug snap-window-buckets 16
+            r debug hybrid-snapshot window-buckets 16
             set size0 [snap_start_held_save 2000 3000]   ;# 2000 keys x 3 ms: about 6 s
             assert_equal 2048 $size0
             # far more adds than an expand needs, but short of the 4:1 that
@@ -281,7 +281,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             # new table 1 while the thread keeps reading table 0
             for {set i 0} {$i < 6000} {incr i} { r set grow:$i x }
             lassign [snap_main_tables] s0 k0 s1 k1
-            assert_equal 1 [s snap_save_in_progress]
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
             assert_equal $size0 $s0
             assert {$s1 ne "" && $s1 > $size0}
             assert {$k1 >= 1000}   ;# the adds after the expand went to table 1
@@ -294,7 +294,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
                 fail "table did not finish resizing after the save"
             }
             assert_equal 8000 [r dbsize]
-            r debug snap-window-buckets 2048
+            r debug hybrid-snapshot window-buckets 2048
             r flushall
         }
 
@@ -311,7 +311,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
         }
 
         snap_arena_test {Hybrid snapshot: a held dict that grows a table 1 under adds, updates, deletes and renames saves the fork instant and keeps the live keyspace exact} {
-            r debug snap-window-buckets 16
+            r debug hybrid-snapshot window-buckets 16
             r flushall
             # 2048 buckets: about 950 adds before 1:1, some into overlayed
             # buckets, which keep them across the expand
@@ -321,8 +321,8 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             set ref [debug_digest]
             r config set rdb-key-save-delay 4000   ;# 1100 keys x 4 ms: about 4.4 s
             r bgsave
-            wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
-            wait_for_condition 100 50 {[s snap_save_keys_nofork] + [s snap_save_keys_fork] >= 1} else { fail "scan thread did not reach the dict" }
+            wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
+            wait_for_condition 100 50 {[s hybrid_snapshot_save_keys_nofork] + [s hybrid_snapshot_save_keys_fork] >= 1} else { fail "scan thread did not reach the dict" }
             set rd [redis_deferring_client]
             $rd select 9
             set n 1
@@ -345,7 +345,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             for {set f 1} {$f < 1100} {incr f 7} { $rd append filler:$f z; incr n }
             for {set i 0} {$i < $n} {incr i} { catch {$rd read} }
             $rd close
-            assert_equal 1 [s snap_save_in_progress]
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
             assert_match {*rehashing target*} [r debug htstats 9]
             snap_assert_grow_keys 6000 xy
             r config set rdb-key-save-delay 0
@@ -354,14 +354,14 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             snap_assert_grow_keys 6000 xy   ;# after the write-back of the overlayed buckets
             r debug reload nosave
             assert_equal $ref [debug_digest]
-            r debug snap-window-buckets 2048
+            r debug hybrid-snapshot window-buckets 2048
             r flushall
         }
 
         test {Classic save: DICT_RESIZE_AVOID still holds while a fork child maps the tables} {
             r config set hybrid-snapshot no
             set size0 [snap_start_held_save 2000 3000]   ;# a classic child: 2000 keys x 3 ms
-            assert_equal 0 [s snap_save_in_progress]
+            assert_equal 0 [s hybrid_snapshot_save_in_progress]
             for {set i 0} {$i < 6000} {incr i} { r set grow:$i x }
             assert_equal 1 [s rdb_bgsave_in_progress]
             # 8000 keys in 2048 buckets is short of 4:1: no expand with a child
@@ -381,7 +381,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             # loaded CI box (the delay is reset to 0 once they are done)
             r config set rdb-key-save-delay 5000
             r bgsave
-            wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+            wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
             # mutate keys pending save of every kind while the scan runs
             r set str:small changed
             r del str:raw
@@ -423,7 +423,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             assert_equal v3 [r hget hash:lp f3]
             assert_equal back [r get filler:1]
             assert_equal 0 [r exists filler:2]
-            assert_equal 1 [s snap_save_in_progress]
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
             r config set rdb-key-save-delay 0
             wait_hybrid_snapshot_done
             assert_equal ok [s rdb_last_bgsave_status]
@@ -467,7 +467,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
                 set digest [debug_digest]
                 r config set rdb-key-save-delay 300
                 r bgsave
-                wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+                wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
                 for {set i 0} {$i < 500} {incr i} { r get filler:$i; r hget hash:lp f1; r lindex list:ql 0 }
                 r set str:small changed
                 r incr str:int
@@ -494,7 +494,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             }
             r config set rdb-key-save-delay 300
             r bgsave
-            wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+            wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
             for {set i 0} {$i < 1000} {incr i} { r set filler:$i [string repeat g 70] }
             for {set i 1000} {$i < 1500} {incr i} { r del filler:$i }
             after 300
@@ -512,10 +512,10 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             populate_fillers 3000
             r config set rdb-key-save-delay 300
             r bgsave
-            wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+            wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
             r flushall
             assert_equal 0 [r dbsize]
-            assert_equal 0 [s snap_save_in_progress]
+            assert_equal 0 [s hybrid_snapshot_save_in_progress]
             wait_hybrid_snapshot_done
             r config set rdb-key-save-delay 0
             r set after 1
@@ -538,9 +538,9 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             set digest_b [debug_digest]         ;# the fork instant
             r config set rdb-key-save-delay 300
             r bgsave
-            wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+            wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
             r debug reload nosave               ;# empties every db (handed to the save) and loads dump A
-            assert_equal 1 [s snap_save_in_progress]
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
             assert_equal $digest_a [debug_digest]
             r config set rdb-key-save-delay 0
             wait_hybrid_snapshot_done
@@ -558,9 +558,9 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             set digest [debug_digest]
             r config set rdb-key-save-delay 300
             r bgsave
-            wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+            wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
             r debug loadaof                     ;# empties every db (handed to the save) and replays the AOF
-            assert_equal 1 [s snap_save_in_progress]
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
             assert_equal $digest [debug_digest]
             r config set rdb-key-save-delay 0
             wait_hybrid_snapshot_done
@@ -578,13 +578,13 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
                 set digest [debug_digest]
                 r config set rdb-key-save-delay 300
                 r bgsave
-                wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+                wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
                 set mem_full [s used_memory]
                 r flushdb {*}$async
                 # the live db is empty for everyone right away; the save goes on
                 # over the detached fork-instant keyspace
                 assert_equal 0 [r dbsize]
-                assert_equal 1 [s snap_save_in_progress]
+                assert_equal 1 [s hybrid_snapshot_save_in_progress]
                 r set after:flush 1
                 assert_equal 1 [r dbsize]
                 r config set rdb-key-save-delay 0
@@ -610,9 +610,9 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             set digest [debug_digest]
             r config set rdb-key-save-delay 300
             r bgsave
-            wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+            wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
             r swapdb 9 10
-            assert_equal 1 [s snap_save_in_progress]
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
             assert_equal 100 [r dbsize]            ;# db 9 now holds the former db 10
             r set swapped:probe 1                  ;# a write through the swapped db reaches the right kvstore
             r select 10
@@ -669,12 +669,12 @@ set ::snap_module [file normalize tests/modules/datatype.so]
 proc snap_hybrid_supported {} { return 1 }
 
 proc snap_wait_save_started {} {
-    wait_for_condition 100 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+    wait_for_condition 100 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
 }
 
 proc snap_wait_bgsave_done {} {
     wait_for_condition 300 100 {
-        [s rdb_bgsave_in_progress] == 0 && [s snap_save_in_progress] == 0
+        [s rdb_bgsave_in_progress] == 0 && [s hybrid_snapshot_save_in_progress] == 0
     } else { fail "bgsave did not finish" }
 }
 
@@ -907,7 +907,7 @@ proc snap_race_iteration {ops multidb module {policy ""}} {
     for {set n 0} {$n < $ops} {incr n} {
         incr okops [snap_random_op $multidb $module]
         if {$racing} { incr raced }
-        if {$n % 50 == 49 && $racing} { set racing [s snap_save_in_progress] }
+        if {$n % 50 == 49 && $racing} { set racing [s hybrid_snapshot_save_in_progress] }
     }
     set t1 [clock milliseconds]
     if {$::verbose} {
@@ -1086,7 +1086,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 set ref [debug_digest]
                 r bgsave
                 snap_wait_save_started
-                for {set b 0} {$b < 300 && [s snap_save_in_progress]} {incr b} {
+                for {set b 0} {$b < 300 && [s hybrid_snapshot_save_in_progress]} {incr b} {
                     if {$b % 2} {
                         set args {}
                         for {set q 0} {$q < 200} {incr q} {
@@ -1127,25 +1127,25 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r flushall
             populate_fillers 3000
             set ref [debug_digest]
-            set saves0 [s snap_saves]
+            set saves0 [s hybrid_snapshot_saves]
             r config set rdb-key-save-delay 2000
             r bgsave
             snap_wait_save_started
-            wait_for_condition 100 50 {[s snap_save_keys_nofork] > 1500} else { fail "scan did not reach half" }
+            wait_for_condition 100 50 {[s hybrid_snapshot_save_keys_nofork] > 1500} else { fail "scan did not reach half" }
             for {set i 0} {$i < 3000} {incr i} { r set filler:$i [string repeat h 60] }
             # Under a loaded machine the writes may outlast the scan: the live
             # counter is reset when the save ends, the last-save one keeps it.
-            set still_running [s snap_save_in_progress]
-            set inplace [expr {$still_running ? [s snap_save_inplace_writes] : [s snap_last_save_inplace_writes]}]
+            set still_running [s hybrid_snapshot_save_in_progress]
+            set inplace [expr {$still_running ? [s hybrid_snapshot_save_inplace_writes] : [s hybrid_snapshot_last_save_inplace_writes]}]
             assert {$inplace > 500}
             assert {$inplace < 3000}
             # the scanned half was written in place, only the rest is retained
-            if {$still_running} { assert {[s snap_save_retained_bytes] > 0} }
+            if {$still_running} { assert {[s hybrid_snapshot_save_retained_bytes] > 0} }
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
-            assert_equal [expr {$saves0 + 1}] [s snap_saves]
-            assert {[s snap_last_save_inplace_writes] >= $inplace}
+            assert_equal [expr {$saves0 + 1}] [s hybrid_snapshot_saves]
+            assert {[s hybrid_snapshot_last_save_inplace_writes] >= $inplace}
             assert_equal [string repeat h 60] [r get filler:0]
             r debug reload nosave
             assert_equal $ref [debug_digest]
@@ -1159,7 +1159,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             set size [snap_main_table_size]
             # two windows over the whole table: the first half is read while
             # the writes below run, the second half is ahead of the walker
-            r debug snap-window-buckets [expr {$size / 2}]
+            r debug hybrid-snapshot window-buckets [expr {$size / 2}]
             set ref [debug_digest]
             r config set rdb-key-save-delay 1000   ;# 1 ms x 5000 keys: about 5 s per window
             r bgsave
@@ -1170,34 +1170,34 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             # keeps the other 2500 or so unwritten keys to walk, so the save
             # outlives the write-back by seconds
             for {set i 0} {$i < 5000} {incr i} { r set sd:$i [string repeat d 40] }
-            assert_equal 1 [s snap_save_in_progress]
-            assert {[s snap_save_overlay_pending] > 0}
-            assert {[s snap_save_main_keys] > 0}
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
+            assert {[s hybrid_snapshot_save_overlay_pending] > 0}
+            assert {[s hybrid_snapshot_save_main_keys] > 0}
             # the overlay's counters: buckets overlayed, keys cloned by them
             # (at least one per bucket), most buckets at once (the pending ones
             # are a lower bound), and the rehash held while any was overlayed
-            set ob [s snap_save_overlay_buckets]
+            set ob [s hybrid_snapshot_save_overlay_buckets]
             assert {$ob > 0}
-            assert {[s snap_save_overlay_clones] >= $ob}
-            assert {[s snap_save_overlay_peak_buckets] >= [s snap_save_overlay_pending]}
-            assert {[s snap_save_overlay_peak_buckets] <= $ob}
-            assert {[s snap_save_overlay_paused_ms] >= 0}
+            assert {[s hybrid_snapshot_save_overlay_clones] >= $ob}
+            assert {[s hybrid_snapshot_save_overlay_peak_buckets] >= [s hybrid_snapshot_save_overlay_pending]}
+            assert {[s hybrid_snapshot_save_overlay_peak_buckets] <= $ob}
+            assert {[s hybrid_snapshot_save_overlay_paused_ms] >= 0}
             # once the walker moves to the second window the overlayed buckets
             # are written back (at the end of a write section or within a cron
             # tick), while the save is still running
-            wait_for_condition 400 50 {[s snap_save_overlay_pending] == 0} else { fail "overlayed buckets were not written back" }
-            assert_equal 1 [s snap_save_in_progress]
-            assert_equal 0 [s snap_save_retained_bytes]
+            wait_for_condition 400 50 {[s hybrid_snapshot_save_overlay_pending] == 0} else { fail "overlayed buckets were not written back" }
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
+            assert_equal 0 [s hybrid_snapshot_save_retained_bytes]
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
             assert_equal [string repeat d 40] [r get sd:0]
             # the counters describe the save that just ended until the next one starts
-            assert {[s snap_save_overlay_buckets] >= $ob}
-            assert {[s snap_save_overlay_peak_buckets] > 0}
+            assert {[s hybrid_snapshot_save_overlay_buckets] >= $ob}
+            assert {[s hybrid_snapshot_save_overlay_peak_buckets] > 0}
             r debug reload nosave
             assert_equal $ref [debug_digest]
-            r debug snap-window-buckets 2048
+            r debug hybrid-snapshot window-buckets 2048
             snap_assert_placement_clean
         }
 
@@ -1218,11 +1218,11 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 return 1
             } 0
             set script_ms [expr {[clock milliseconds] - $t0}]
-            set stall_ms [s snap_save_scan_stall_ms]
+            set stall_ms [s hybrid_snapshot_save_scan_stall_ms]
             if {$::verbose} { puts "long script: $script_ms ms, scan stalled $stall_ms ms" }
             assert {$script_ms >= 200}
-            assert_equal 1 [s snap_save_in_progress]
-            assert {[s snap_save_scan_stalls] >= 1}
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
+            assert {[s hybrid_snapshot_save_scan_stalls] >= 1}
             assert {$stall_ms <= $script_ms}
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
@@ -1302,7 +1302,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             snap_wait_save_started
             r flushall async
             assert_equal 0 [r dbsize]
-            assert_equal 0 [s snap_save_in_progress]
+            assert_equal 0 [s hybrid_snapshot_save_in_progress]
             snap_wait_bgsave_done
             r config set rdb-key-save-delay 0
             r set after 1
@@ -1313,7 +1313,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert_equal 1 [r dbsize]
         }
 
-        test {Hybrid snapshot harness: passing the retained-bytes hard mark aborts the hybrid save, a classic save replaces it, clients never wait} {
+        test {Hybrid snapshot harness: passing the retained-bytes retained limit aborts the hybrid save, a classic save replaces it, clients never wait} {
             snap_populate_race 0 1
             # A mark the emit-ahead records of the first window cross whatever
             # the client's speed (sanitizer builds run the writes 10x slower
@@ -1324,9 +1324,9 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r config set rdb-key-save-delay 5000
             r config set latency-monitor-threshold 50
             r latency reset
-            set aborts0 [s snap_hard_mark_aborts]
-            set fallbacks0 [s snap_hard_mark_fallbacks]
-            set saves0 [s snap_saves]
+            set aborts0 [s hybrid_snapshot_retained_limit_aborts]
+            set fallbacks0 [s hybrid_snapshot_retained_limit_fallbacks]
+            set saves0 [s hybrid_snapshot_saves]
             r bgsave
             snap_wait_save_started
             # overwrite a few thousand small keys ahead of the slow scan thread:
@@ -1335,7 +1335,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             for {set i 0} {$i < 3000} {incr i} { r set filler:$i [string repeat g 60] }
             set aborted 0
             for {set n 0} {$n < 200 && !$aborted} {incr n} {
-                if {[s snap_hard_mark_aborts] > $aborts0} { set aborted 1 } else { after 50 }
+                if {[s hybrid_snapshot_retained_limit_aborts] > $aborts0} { set aborted 1 } else { after 50 }
             }
             # restore before asserting: a failed assertion must not leave the
             # tiny mark and the delay behind for the next tests
@@ -1344,14 +1344,14 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r config set rdb-key-save-delay 0
             assert_equal 1 $aborted
             # the same save runs again as the classic child and is the one reported
-            wait_for_condition 100 50 {[s snap_hard_mark_fallbacks] == $fallbacks0 + 1} else { fail "no classic save replaced the aborted one" }
+            wait_for_condition 100 50 {[s hybrid_snapshot_retained_limit_fallbacks] == $fallbacks0 + 1} else { fail "no classic save replaced the aborted one" }
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
-            assert_equal [expr {$saves0 + 1}] [s snap_saves]
-            assert_equal [expr {$aborts0 + 1}] [s snap_hard_mark_aborts]
-            verify_log_message 0 "*aborted at the hard mark, this one runs as the classic fork child*" 0
-            assert {[s snap_last_save_retained_peak] > 8192}
-            assert_equal 0 [s snap_save_retained_bytes]
+            assert_equal [expr {$saves0 + 1}] [s hybrid_snapshot_saves]
+            assert_equal [expr {$aborts0 + 1}] [s hybrid_snapshot_retained_limit_aborts]
+            verify_log_message 0 "*aborted at the retained limit, this one runs as the classic fork child*" 0
+            assert {[s hybrid_snapshot_last_save_retained_peak] > 8192}
+            assert_equal 0 [s hybrid_snapshot_save_retained_bytes]
             verify_log_message 0 "*hybrid-snapshot-max-retained-bytes*" 0
             assert_equal {} [r latency history command]
             assert_equal [string repeat g 60] [r get filler:2999]
@@ -1369,7 +1369,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r debug populate 200000 ea 60
             set ref [debug_digest]
             r config set rdb-key-save-delay 40   ;# 200k keys x 40 us: about 8 s
-            set aborts0 [s snap_hard_mark_aborts]
+            set aborts0 [s hybrid_snapshot_retained_limit_aborts]
             r bgsave
             snap_wait_save_started
             # 100k overwrites spread over the dataset, almost all ahead of the
@@ -1379,15 +1379,15 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             for {set i 0} {$i < 100000} {incr i} { $rd set ea:[expr {($i * 7919) % 200000}] [string repeat y 60] }
             for {set i 0} {$i < 100000} {incr i} { $rd read }
             $rd close
-            assert {[s snap_save_main_keys] > 50000}
-            assert_equal 1 [s snap_save_in_progress]
+            assert {[s hybrid_snapshot_save_main_keys] > 50000}
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
             # with the writes over, the queue empties within a few windows:
             # before the fix the figure stayed at the whole emitted volume
-            # (about 7 MB here, 268 MB in run 34) and tripped the hard mark
-            wait_for_condition 100 50 {[s snap_save_queued_bytes] < 1000000} else {
-                fail "queued bytes stuck at [s snap_save_queued_bytes] after the writes stopped"
+            # (about 7 MB here, 268 MB in run 34) and tripped the retained limit
+            wait_for_condition 100 50 {[s hybrid_snapshot_save_queued_bytes] < 1000000} else {
+                fail "queued bytes stuck at [s hybrid_snapshot_save_queued_bytes] after the writes stopped"
             }
-            assert_equal $aborts0 [s snap_hard_mark_aborts]
+            assert_equal $aborts0 [s hybrid_snapshot_retained_limit_aborts]
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
@@ -1419,7 +1419,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             # 256 KB bound; the pipe itself holds 1 MB before the queue grows
             r config set hybrid-snapshot-max-queued-bytes 262144
             r config set rdb-key-save-delay 20
-            set aborts0 [s snap_hard_mark_aborts]
+            set aborts0 [s hybrid_snapshot_retained_limit_aborts]
             r bgsave
             snap_wait_save_started
             set child [get_child_pid 0]
@@ -1430,20 +1430,20 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             set reached 0
             for {set n 0} {$n < 200 && !$reached} {incr n} {
                 after 50
-                if {[s snap_save_queued_bytes] >= 262144} { set reached 1 }
+                if {[s hybrid_snapshot_save_queued_bytes] >= 262144} { set reached 1 }
             }
             # the scan thread now waits for the child instead of growing the queue
             set max_queued 0; set pings 0; set still_running 1; set max_used 0
             for {set n 0} {$n < 10} {incr n} {
                 after 50
-                set q [s snap_save_queued_bytes]
+                set q [s hybrid_snapshot_save_queued_bytes]
                 if {$q > $max_queued} { set max_queued $q }
                 set u [s used_memory]
                 if {$u > $max_used} { set max_used $u }
-                if {[s snap_save_in_progress] != 1} { set still_running 0 }
+                if {[s hybrid_snapshot_save_in_progress] != 1} { set still_running 0 }
                 if {[r ping] eq "PONG"} { incr pings }
             }
-            set aborts1 [s snap_hard_mark_aborts]
+            set aborts1 [s hybrid_snapshot_retained_limit_aborts]
             exec kill -CONT $child
             r config set rdb-key-save-delay 0
             assert_equal 1 $reached
@@ -1456,8 +1456,8 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert_equal $aborts0 $aborts1
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
-            assert {[s snap_last_save_queued_peak] >= 262144}
-            assert_equal 0 [s snap_save_queued_bytes]
+            assert {[s hybrid_snapshot_last_save_queued_peak] >= 262144}
+            assert_equal 0 [s hybrid_snapshot_save_queued_bytes]
             r config set hybrid-snapshot-max-queued-bytes 100mb
             r config set rdbcompression yes
             r debug reload nosave
@@ -1487,8 +1487,8 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert_equal ok [s rdb_last_bgsave_status]
             r config set hybrid-snapshot-max-queued-bytes 100mb
             # more than the 1 MB pipe was pending at some point: the scan thread ran ahead of the child
-            assert {[s snap_last_save_queued_peak] > 1048576}
-            assert_equal 0 [s snap_save_queued_bytes]
+            assert {[s hybrid_snapshot_last_save_queued_peak] > 1048576}
+            assert_equal 0 [s hybrid_snapshot_save_queued_bytes]
             r config set rdbcompression yes
             r debug reload nosave
             assert_equal $ref [debug_digest]
@@ -1528,11 +1528,11 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             set hy_set [snap_cow_run 50000 60 50 set]
             # HYBSNAP_FORK dataset: 20000 values just over a lowered threshold, then
             # an EXPIRE storm touches every header but no value
-            r config set save-small-max-bytes 256
+            r config set hybrid-snapshot-small-max-bytes 256
             set hy_base_big [snap_cow_run 20000 1000 50 none]
             set hy_exp [snap_cow_run 20000 1000 50 expire]
             assert {[dict get [snap_placement] class_fork] >= 20000}
-            r config set save-small-max-bytes 4096
+            r config set hybrid-snapshot-small-max-bytes 4096
             start_server {overrides {hybrid-snapshot no save ""}} {
                 set st_base_small [snap_cow_run 50000 60 50 none]
                 set st_set [snap_cow_run 50000 60 50 set]
@@ -1562,10 +1562,10 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             snap_wait_save_started
             set child [get_child_pid 0]
             exec kill -STOP $child
-            wait_for_condition 300 50 {[s snap_save_queued_bytes] >= 1000000} else { exec kill -CONT $child; fail "queue did not fill" }   ;# 15 s: rdb-key-save-delay sleeps stretch under a loaded suite
+            wait_for_condition 300 50 {[s hybrid_snapshot_save_queued_bytes] >= 1000000} else { exec kill -CONT $child; fail "queue did not fill" }   ;# 15 s: rdb-key-save-delay sleeps stretch under a loaded suite
             # maxmemory a little above what the dataset and the server need:
             # the queue alone would put used_memory past it
-            set queued [s snap_save_queued_bytes]
+            set queued [s hybrid_snapshot_save_queued_bytes]
             r config set maxmemory [expr {[s used_memory] - $queued + 300000}]
             for {set i 0} {$i < 20} {incr i} { r ping }
             set evicted [expr {[s evicted_keys] - $ev0}]
@@ -1608,15 +1608,15 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 # or, inside the window, overlayed
                 for {set i 0} {$i < 2000} {incr i 10} { r append ea:$i x }
                 for {set i 0} {$i < 200} {incr i 2} { r hset eh:$i g x }
-                assert_equal 1 [s snap_save_in_progress]
+                assert_equal 1 [s hybrid_snapshot_save_in_progress]
                 # (two written keys may share one overlayed bucket: the hash
                 # seed is random and the window covers a few percent of the table)
-                set handled [expr {[s snap_save_main_keys] + [s snap_save_overlay_buckets]}]
+                set handled [expr {[s hybrid_snapshot_save_main_keys] + [s hybrid_snapshot_save_overlay_buckets]}]
                 assert {$handled <= 300 && $handled >= 295}
                 if {$prealloc} {
-                    assert_equal 0 [s snap_save_epoch_reallocs]
+                    assert_equal 0 [s hybrid_snapshot_save_epoch_reallocs]
                 } else {
-                    assert {[s snap_save_epoch_reallocs] > 0}
+                    assert {[s hybrid_snapshot_save_epoch_reallocs] > 0}
                 }
                 # the TTLs follow a key given an epoch in a new allocation
                 assert {[r pttl ea:0] > 0}
@@ -1659,8 +1659,8 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             for {set i 0} {$i < 5000} {incr i 5} { r append xa:$i x }
             for {set i 0} {$i < 300} {incr i} { r hset xh:$i g x }
             for {set i 0} {$i < 20} {incr i} { r hset xhb:$i f0 y }
-            assert_equal 1 [s snap_save_in_progress]
-            assert {[s snap_save_epoch_reallocs] > 0}
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
+            assert {[s hybrid_snapshot_save_epoch_reallocs] > 0}
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
@@ -1712,8 +1712,8 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                         }
                     }
                 }
-                assert_equal 1 [s snap_save_in_progress]
-                assert {[s snap_save_main_keys] >= 120}
+                assert_equal 1 [s hybrid_snapshot_save_in_progress]
+                assert {[s hybrid_snapshot_save_main_keys] >= 120}
                 r config set rdb-key-save-delay 0
                 snap_wait_bgsave_done
                 assert_equal ok [s rdb_last_bgsave_status]
@@ -1736,7 +1736,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 for {set i [expr {$k * 100}]} {$i < $k * 100 + 100} {incr i 5} { r append ep:$i x }
                 for {set j 0} {$j < 20} {incr j} { r set new$k:$j v$k }
                 r del ep:[expr {$k * 100 + 1}]   ;# a pending key deleted
-                assert {[s snap_save_main_keys] >= 4}   ;# of 20: those inside the window (W of the table's buckets) are overlayed instead
+                assert {[s hybrid_snapshot_save_main_keys] >= 4}   ;# of 20: those inside the window (W of the table's buckets) are overlayed instead
                 if {$k % 3 == 2} {
                     r config set rdb-key-save-delay 0
                     snap_wait_bgsave_done
@@ -1760,7 +1760,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 r append ep:[expr {$k * 100}] y
                 r append new$k:0 y
             }
-            assert {[s snap_save_main_keys] >= 10}
+            assert {[s hybrid_snapshot_save_main_keys] >= 10}
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
@@ -1792,7 +1792,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 r config set rdb-key-save-delay 1000   ;# about 20 s for db 9
                 r bgsave
                 snap_wait_save_started
-                wait_for_condition 100 50 {[s snap_save_keys_nofork] + [s snap_save_keys_fork] >= 5} else { fail "the walker did not pass db 2" }
+                wait_for_condition 100 50 {[s hybrid_snapshot_save_keys_nofork] + [s hybrid_snapshot_save_keys_fork] >= 5} else { fail "the walker did not pass db 2" }
                 set size2 [snap_db_table_size 2]
                 set size12 [snap_db_table_size 12]
                 # a pending seed stamped before its dict rehashes: the stamp moves with it
@@ -1809,7 +1809,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 r select 2
                 r append done:0 x   ;# behind the walker: a plain write
                 r select 9
-                assert_equal 1 [s snap_save_in_progress]
+                assert_equal 1 [s hybrid_snapshot_save_in_progress]
                 foreach {db size} [list 2 $size2 12 $size12] {
                     assert_morethan $grown($db) $size
                     assert_lessthan $shrunk($db) $grown($db)
@@ -1846,9 +1846,9 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                     for {set i 0} {$i < 40000} {incr i 7} { $rd append dr:$i x; incr n }
                     for {set i 0} {$i < 2000} {incr i 7} { $rd hset dh:$i f x; incr n }
                     for {set i 0} {$i < $n} {incr i} { $rd read }
-                    assert_equal 1 [s snap_save_in_progress]
-                    assert {[s snap_save_main_keys] >= $n / 2}   ;# the rest is inside the window: overlayed
-                    if {$prealloc eq "no"} { assert {[s snap_save_epoch_reallocs] > 0} }
+                    assert_equal 1 [s hybrid_snapshot_save_in_progress]
+                    assert {[s hybrid_snapshot_save_main_keys] >= $n / 2}   ;# the rest is inside the window: overlayed
+                    if {$prealloc eq "no"} { assert {[s hybrid_snapshot_save_epoch_reallocs] > 0} }
                     r config set rdb-key-save-delay 0
                     snap_wait_bgsave_done
                     assert_equal ok [s rdb_last_bgsave_status]
@@ -1890,7 +1890,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                     for {set i 0} {$i < 40000} {incr i 4} { $rd append dr:$i y; $rd set dnew:$i v; incr n 2 }
                     for {set i 0} {$i < $n} {incr i} { $rd read }
                     $rd close
-                    assert_equal 1 [s snap_save_in_progress]
+                    assert_equal 1 [s hybrid_snapshot_save_in_progress]
                     assert_equal $hits1 [s active_defrag_hits]   ;# paused while the save runs
                     r config set rdb-key-save-delay 0
                     snap_wait_bgsave_done
@@ -1955,7 +1955,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             snap_populate_race 0 $module
             r config set appendonly yes
             waitForBgrewriteaof r   ;# the rewrite that turning it on starts
-            set saves0 [s snap_saves]
+            set saves0 [s hybrid_snapshot_saves]
             r config set rdb-key-save-delay 400
             r bgrewriteaof
             snap_wait_save_started
@@ -1963,7 +1963,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r config set rdb-key-save-delay 0
             waitForBgrewriteaof r
             assert_equal ok [s aof_last_bgrewrite_status]
-            assert_equal [expr {$saves0 + 1}] [s snap_saves]
+            assert_equal [expr {$saves0 + 1}] [s hybrid_snapshot_saves]
             after 600
             wait_for_condition 50 100 {[r dbsize] == [llength [r keys *]]} else { fail "expired keys linger" }
             set live [debug_digest]
@@ -1975,7 +1975,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r bgrewriteaof
             snap_wait_save_started
             exec kill -9 [get_child_pid 0]
-            wait_for_condition 300 100 {[s aof_rewrite_in_progress] == 0 && [s snap_save_in_progress] == 0} else { fail "rewrite did not end" }
+            wait_for_condition 300 100 {[s aof_rewrite_in_progress] == 0 && [s hybrid_snapshot_save_in_progress] == 0} else { fail "rewrite did not end" }
             assert_equal err [s aof_last_bgrewrite_status]
             r config set rdb-key-save-delay 0
             set live [debug_digest]
@@ -2069,7 +2069,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 set old [snap_addr_of ar:$i]
                 r del ar:$i
                 r set nw:$i [string repeat y 40]
-                if {[snap_addr_of nw:$i] eq $old && [s snap_save_in_progress] == 1} { set reused 1 }
+                if {[snap_addr_of nw:$i] eq $old && [s hybrid_snapshot_save_in_progress] == 1} { set reused 1 }
             }
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
@@ -2151,7 +2151,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             snap_wait_save_started
             set child [get_child_pid 0]
             exec kill -STOP $child
-            wait_for_condition 300 50 {[s snap_save_queued_bytes] >= 1000000} else { exec kill -CONT $child; fail "queue did not fill" }   ;# 15 s: rdb-key-save-delay sleeps stretch under a loaded suite
+            wait_for_condition 300 50 {[s hybrid_snapshot_save_queued_bytes] >= 1000000} else { exec kill -CONT $child; fail "queue did not fill" }   ;# 15 s: rdb-key-save-delay sleeps stretch under a loaded suite
             after 200   ;# the scan thread is in its bound wait now
             set t0 [clock milliseconds]
             r flushall
@@ -2196,7 +2196,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 snap_wait_save_started
                 set child [get_child_pid 0]
                 exec kill -STOP $child
-                wait_for_condition 300 50 {[s snap_save_queued_bytes] >= 1000000} else { exec kill -CONT $child; fail "queue did not fill" }   ;# 15 s: rdb-key-save-delay sleeps stretch under a loaded suite
+                wait_for_condition 300 50 {[s hybrid_snapshot_save_queued_bytes] >= 1000000} else { exec kill -CONT $child; fail "queue did not fill" }   ;# 15 s: rdb-key-save-delay sleeps stretch under a loaded suite
                 after 200
                 # The stopped child holds this connection's socket open (a fork
                 # child inherits the client sockets), so a reply would never
@@ -2221,7 +2221,7 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             r config set rdb-key-save-delay 400
             r bgsave
             snap_wait_save_started
-            assert {[s snap_save_dicts_total] > 1}
+            assert {[s hybrid_snapshot_save_dicts_total] > 1}
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
@@ -2251,7 +2251,7 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             r append "$tag:seed0" x
             # and back down: the dict shrinks while the save holds it
             for {set i 0} {$i < 600} {incr i} { r del "$tag:$i" }
-            assert_equal 1 [s snap_save_in_progress]
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
@@ -2276,11 +2276,11 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             r bgsave
             snap_wait_save_started
             for {set i 0} {$i < 300} {incr i} { r set "$tag:$i" v }
-            assert_equal 1 [s snap_save_in_progress]
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
-            assert_equal 0 [s snap_detached_dicts]
+            assert_equal 0 [s hybrid_snapshot_detached_dicts]
             r debug reload nosave
             assert_equal $digest [debug_digest]   ;# the 30k, none of the 300
             assert_equal 0 [r exists "$tag:0"]
@@ -2320,22 +2320,22 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             set task_id [R 1 CLUSTER MIGRATION IMPORT 8192 16383]
             wait_for_condition 1000 10 {
                 [regexp {state send-(bulk-and-)?stream} [R 0 CLUSTER MIGRATION STATUS ID $task_id]] &&
-                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] snap_save_in_progress] == 0
+                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] hybrid_snapshot_save_in_progress] == 0
             } else { fail "the migration did not reach the streaming phase: [R 0 CLUSTER MIGRATION STATUS ID $task_id]" }
             # ... start a slow hybrid save there, then let the migration hand off and trim.
             R 0 config set rdb-key-save-delay 2000   ;# about 6 s for 3000 keys
             R 0 bgsave
-            wait_for_condition 100 50 {[status [Rn 0] snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+            wait_for_condition 100 50 {[status [Rn 0] hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
             R 0 debug keysizes-hist-assert 1   ;# recount the histograms after every command
             R 0 debug asm-failpoint "" ""
             wait_for_asm_done
-            assert_equal 1 [status [Rn 0] snap_save_in_progress]   ;# the migration ended under the save
+            assert_equal 1 [status [Rn 0] hybrid_snapshot_save_in_progress]   ;# the migration ended under the save
             set moved [R 1 dbsize]
             assert {$moved > 0 && $moved < $nkeys}
             # The trim waits: the migrated keys are still here, not served, not counted.
             wait_for_log_messages 0 {"*Background trim for slots * waits for a hybrid save that still reads them*"} 0 100 50
             assert_equal 1 [CI 0 cluster_slot_migration_bg_trim_save_wait]
-            assert {[status [Rn 0] snap_save_dicts_done] < [status [Rn 0] snap_save_dicts_total]}
+            assert {[status [Rn 0] hybrid_snapshot_save_dicts_done] < [status [Rn 0] hybrid_snapshot_save_dicts_total]}
             assert_equal $nkeys [snap_raw_keys 0]
             assert_equal [expr {$nkeys - $moved}] [R 0 dbsize]
             # A write pause holds the trim once the save lets go, as it holds a
@@ -2343,7 +2343,7 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             R 0 client pause 60000 write
             R 0 config set rdb-key-save-delay 0
             wait_for_condition 300 100 {
-                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] snap_save_in_progress] == 0
+                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] hybrid_snapshot_save_in_progress] == 0
             } else { fail "hybrid snapshot did not finish" }
             assert_equal ok [status [Rn 0] rdb_last_bgsave_status]
             wait_for_log_messages 0 {"*Background trims a hybrid save let go of are blocked since pause action is in effect*"} 0 100 50
@@ -2355,7 +2355,7 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             wait_for_condition 100 50 {
                 [CI 0 cluster_slot_migration_bg_trim_save_wait] == 0 && [snap_raw_keys 0] == $nkeys - $moved
             } else { fail "the deferred trim did not run" }
-            assert_equal 0 [status [Rn 0] snap_detached_dicts]
+            assert_equal 0 [status [Rn 0] hybrid_snapshot_detached_dicts]
             assert_equal [expr {$nkeys - $moved}] [R 0 dbsize]   ;# the histograms are recounted after it
             R 0 debug keysizes-hist-assert 0
             assert_equal 0 [count_log_message 0 "crashed by signal"]
@@ -2390,16 +2390,16 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             wait_for_condition 1000 10 {
                 [CI 0 cluster_slot_migration_active_tasks] == 0 &&
                 [CI 0 cluster_slot_migration_active_trim_running] == 1 &&
-                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] snap_save_in_progress] == 0
+                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] hybrid_snapshot_save_in_progress] == 0
             } else { fail "the trim did not start" }
             R 0 config set rdb-key-save-delay 1000
             R 0 bgsave
-            wait_for_condition 100 50 {[status [Rn 0] snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+            wait_for_condition 100 50 {[status [Rn 0] hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
             assert_equal 1 [CI 0 cluster_slot_migration_active_trim_running]   ;# the trim was under way at the freeze
-            assert_equal [dict size $kept_slots] [status [Rn 0] snap_save_dicts_total]
+            assert_equal [dict size $kept_slots] [status [Rn 0] hybrid_snapshot_save_dicts_total]
             R 0 config set rdb-key-save-delay 0
             wait_for_condition 300 100 {
-                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] snap_save_in_progress] == 0
+                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] hybrid_snapshot_save_in_progress] == 0
             } else { fail "hybrid snapshot did not finish" }
             assert_equal ok [status [Rn 0] rdb_last_bgsave_status]
             wait_for_log_messages 0 [list "*BGSAVE done, $kept keys saved, \[1-9\]* keys skipped*"] 0 100 50
@@ -2428,7 +2428,7 @@ start_cluster 2 1 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             assert_equal $nkeys [snap_raw_keys 2]
             R 2 config set rdb-key-save-delay 2000   ;# about 6 s for 3000 keys
             R 2 bgsave
-            wait_for_condition 100 50 {[status [Rn 2] snap_save_in_progress] == 1} else { fail "hybrid save on the replica not started" }
+            wait_for_condition 100 50 {[status [Rn 2] hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save on the replica not started" }
             R 2 debug keysizes-hist-assert 1
             R 1 cluster migration import 8192 16383
             wait_for_asm_done
@@ -2439,17 +2439,17 @@ start_cluster 2 1 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             # still deferred across the replica's beforeSleep (pending jobs are cancelled there)
             after 300
             assert_equal 1 [CI 2 cluster_slot_migration_bg_trim_save_wait]
-            assert_equal 1 [status [Rn 2] snap_save_in_progress]
+            assert_equal 1 [status [Rn 2] hybrid_snapshot_save_in_progress]
             assert_equal $nkeys [snap_raw_keys 2]
             R 2 config set rdb-key-save-delay 0
             wait_for_condition 300 100 {
-                [status [Rn 2] rdb_bgsave_in_progress] == 0 && [status [Rn 2] snap_save_in_progress] == 0
+                [status [Rn 2] rdb_bgsave_in_progress] == 0 && [status [Rn 2] hybrid_snapshot_save_in_progress] == 0
             } else { fail "hybrid snapshot on the replica did not finish" }
             assert_equal ok [status [Rn 2] rdb_last_bgsave_status]
             wait_for_condition 100 50 {
                 [CI 2 cluster_slot_migration_bg_trim_save_wait] == 0 && [snap_raw_keys 2] == $nkeys - $moved
             } else { fail "the replica's deferred trim did not run" }
-            assert_equal 0 [status [Rn 2] snap_detached_dicts]
+            assert_equal 0 [status [Rn 2] hybrid_snapshot_detached_dicts]
             R 2 debug keysizes-hist-assert 0
             set dump [file join [lindex [R 2 config get dir] 1] [lindex [R 2 config get dbfilename] 1]]
             set out [exec src/redis-check-rdb $dump]
@@ -2494,19 +2494,19 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             # the destination's own save: slow, it runs past the migration
             R 1 config set rdb-key-save-delay 1000000   ;# the walker stays on its first key
             R 1 bgsave
-            wait_for_condition 100 50 {[status [Rn 1] snap_save_in_progress] == 1} else { fail "destination save not started" }
+            wait_for_condition 100 50 {[status [Rn 1] hybrid_snapshot_save_in_progress] == 1} else { fail "destination save not started" }
             R 0 debug asm-failpoint migrate-main-channel handoff-prep   ;# writes stop before the handoff
             R 0 config set rdb-key-save-delay 2000   ;# about 7 s for the snapshot: every write below races it
             set task_id [R 1 CLUSTER MIGRATION IMPORT {*}$ranges]
-            wait_for_condition 200 10 {[s snap_save_in_progress] == 1} else { fail "the slot snapshot did not take the hybrid path" }
+            wait_for_condition 200 10 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "the slot snapshot did not take the hybrid path" }
             for {set n 0} {$n < 400} {incr n} { snap_random_op 0 0 }
-            set emitted [s snap_save_main_keys]
+            set emitted [s hybrid_snapshot_save_main_keys]
             # the counters above were read during the snapshot
-            if {![s snap_save_in_progress]} { fail "the slot snapshot ended under the writes: [R 0 CLUSTER MIGRATION STATUS ID $task_id]" }
+            if {![s hybrid_snapshot_save_in_progress]} { fail "the slot snapshot ended under the writes: [R 0 CLUSTER MIGRATION STATUS ID $task_id]" }
             assert_morethan $emitted 0
             R 0 config set rdb-key-save-delay 0
             wait_for_condition 1000 10 {
-                [regexp {state send-stream} [R 0 CLUSTER MIGRATION STATUS ID $task_id]] && [s snap_save_in_progress] == 0
+                [regexp {state send-stream} [R 0 CLUSTER MIGRATION STATUS ID $task_id]] && [s hybrid_snapshot_save_in_progress] == 0
             } else { fail "the migration did not reach the streaming phase: [R 0 CLUSTER MIGRATION STATUS ID $task_id]" }
             # DEBUG DIGEST counts an expired key until it is deleted: expire the
             # short-PX keys (snap_random_op) lazily on each side before its digest
@@ -2516,14 +2516,14 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             set refkeys [snap_key_digests 0]
             R 0 debug asm-failpoint "" ""
             wait_for_asm_done
-            assert_equal 1 [status [Rn 1] snap_save_in_progress]   ;# the import landed under it
+            assert_equal 1 [status [Rn 1] hybrid_snapshot_save_in_progress]   ;# the import landed under it
             for {set i 0} {$i < 2000} {incr i} { R 1 del $tag:$i }
             for {set i 0} {$i < 80} {incr i} { catch {R 1 exists exp:$i} }
             if {[R 1 debug digest] ne $ref} { snap_fail_with_diff $refkeys [snap_key_digests -1] "destination differs from the source" }
             assert_morethan [R 1 dbsize] 3000
             R 1 config set rdb-key-save-delay 0
             wait_for_condition 300 100 {
-                [status [Rn 1] rdb_bgsave_in_progress] == 0 && [status [Rn 1] snap_save_in_progress] == 0
+                [status [Rn 1] rdb_bgsave_in_progress] == 0 && [status [Rn 1] hybrid_snapshot_save_in_progress] == 0
             } else { fail "destination save did not finish" }
             assert_equal ok [status [Rn 1] rdb_last_bgsave_status]
             set dump [file join [lindex [R 1 config get dir] 1] [lindex [R 1 config get dbfilename] 1]]
@@ -2549,7 +2549,7 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip experimental"} override
             }
             R 0 config set rdb-key-save-delay 2000   ;# about 6 s for 3000 keys
             R 0 bgsave
-            wait_for_condition 100 50 {[status [Rn 0] snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+            wait_for_condition 100 50 {[status [Rn 0] hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
             R 0 debug keysizes-hist-assert 1
             # The scan goes up the slots: 8192-16383 is the part it reaches last.
             set rd [redis_deferring_client]
@@ -2557,17 +2557,17 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip experimental"} override
             wait_for_log_messages 0 {"*Active trim scheduled for slots: 8192-16383*"} 0 100 50
             assert_equal {{8192 16383}} [$rd read]
             $rd close
-            assert_equal 1 [status [Rn 0] snap_save_in_progress]   ;# the flush ended under the save
-            assert {[status [Rn 0] snap_save_dicts_done] < [status [Rn 0] snap_save_dicts_total]}
+            assert_equal 1 [status [Rn 0] hybrid_snapshot_save_in_progress]   ;# the flush ended under the save
+            assert {[status [Rn 0] hybrid_snapshot_save_dicts_done] < [status [Rn 0] hybrid_snapshot_save_dicts_total]}
             assert_equal 0 [count_log_message 0 "Background trim started"]
             assert_equal $kept [R 0 dbsize]
             assert_equal $kept [snap_raw_keys 0]
             R 0 config set rdb-key-save-delay 0
             wait_for_condition 300 100 {
-                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] snap_save_in_progress] == 0
+                [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] hybrid_snapshot_save_in_progress] == 0
             } else { fail "hybrid snapshot did not finish" }
             assert_equal ok [status [Rn 0] rdb_last_bgsave_status]
-            assert_equal 0 [status [Rn 0] snap_detached_dicts]
+            assert_equal 0 [status [Rn 0] hybrid_snapshot_detached_dicts]
             R 0 debug keysizes-hist-assert 0
             # The dump is the fork instant: every key, the flushed slots included.
             set dump [file join [lindex [R 0 config get dir] 1] [lindex [R 0 config get dbfilename] 1]]
@@ -2595,7 +2595,7 @@ set ::snap_fork_module [file normalize tests/modules/fork.so]
 
 proc snap_wait_forkable {want} {
     if {![snap_arena_available]} return
-    wait_for_condition 100 20 {[s snap_hybrid_arena_forkable] == $want} else {
+    wait_for_condition 100 20 {[s hybrid_snapshot_arena_forkable] == $want} else {
         fail "arena forkable flag did not become $want"
     }
 }
@@ -2632,7 +2632,7 @@ foreach rdb_channel {yes no} {
 
         test "Hybrid diskless sync (rdb-channel $rdb_channel): converges under write load, one full sync, hybrid path" {
             snap_sync_dataset
-            set saves0 [s snap_saves]
+            set saves0 [s hybrid_snapshot_saves]
             set load1 [start_write_load $master_host $master_port 20]
             set load2 [start_write_load $master_host $master_port 20]
             after 200
@@ -2645,7 +2645,7 @@ foreach rdb_channel {yes no} {
                 wait_for_ofs_sync $master [srv 0 client]
                 assert_equal [$master dbsize] [r dbsize]
                 assert_equal [$master debug digest] [r debug digest]
-                assert_equal [expr {$saves0 + 1}] [s -1 snap_saves]
+                assert_equal [expr {$saves0 + 1}] [s -1 hybrid_snapshot_saves]
                 assert_equal 1 [s -1 sync_full]
                 assert {[count_log_message -1 "Background RDB transfer started by pid"] >= 1}
                 assert {[count_log_message -1 "to $shape (hybrid"] >= 1}
@@ -2664,11 +2664,11 @@ foreach rdb_channel {yes no} {
                 populate 3000 old: 40
                 r config set rdb-key-save-delay 2000
                 r bgsave
-                wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started on the replica" }
+                wait_for_condition 50 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started on the replica" }
                 r replicaof $master_host $master_port
                 snap_wait_link_up
                 # the load emptied every db: the save was stopped first, as the classic save kills its child
-                assert_equal 0 [s snap_save_in_progress]
+                assert_equal 0 [s hybrid_snapshot_save_in_progress]
                 assert {[count_log_message 0 "Hybrid snapshot: scan aborted"] >= 1}
                 wait_for_ofs_sync $master [srv 0 client]
                 assert_equal [$master dbsize] [r dbsize]
@@ -2681,7 +2681,7 @@ foreach rdb_channel {yes no} {
 
         test "Hybrid diskless sync (rdb-channel $rdb_channel): two replicas share one child" {
             snap_sync_dataset
-            set saves0 [s snap_saves]
+            set saves0 [s hybrid_snapshot_saves]
             $master config set repl-diskless-sync-delay 2
             start_server {overrides {save ""}} {
                 start_server {overrides {save ""}} {
@@ -2693,7 +2693,7 @@ foreach rdb_channel {yes no} {
                     wait_for_ofs_sync $master [srv -1 client]
                     assert_equal [$master debug digest] [[srv 0 client] debug digest]
                     assert_equal [$master debug digest] [[srv -1 client] debug digest]
-                    assert_equal [expr {$saves0 + 1}] [s -2 snap_saves]
+                    assert_equal [expr {$saves0 + 1}] [s -2 hybrid_snapshot_saves]
                     assert_equal 2 [s -2 connected_slaves]
                     [srv 0 client] replicaof no one
                     [srv -1 client] replicaof no one
@@ -2704,11 +2704,11 @@ foreach rdb_channel {yes no} {
 
         test "Hybrid diskless sync (rdb-channel $rdb_channel): replica disconnect mid-transfer, the next sync works" {
             snap_sync_dataset
-            set saves0 [s snap_saves]
+            set saves0 [s hybrid_snapshot_saves]
             $master config set rdb-key-save-delay 200
             start_server {overrides {save ""}} {
                 r replicaof $master_host $master_port
-                wait_for_condition 100 50 {[s -1 snap_save_in_progress] == 1} else { fail "hybrid transfer did not start" }
+                wait_for_condition 100 50 {[s -1 hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid transfer did not start" }
                 # drop the replica's connections while the child is streaming
                 $master client kill type replica
                 wait_for_condition 200 100 {[s -1 rdb_bgsave_in_progress] == 0} else { fail "transfer did not end after the disconnect" }
@@ -2717,7 +2717,7 @@ foreach rdb_channel {yes no} {
                 snap_wait_link_up
                 wait_for_ofs_sync $master [srv 0 client]
                 assert_equal [$master debug digest] [r debug digest]
-                assert {[s -1 snap_saves] >= $saves0 + 2}
+                assert {[s -1 hybrid_snapshot_saves] >= $saves0 + 2}
                 r replicaof no one
             }
         }
@@ -2735,7 +2735,7 @@ foreach rdb_channel {yes no} {
                 start_server {overrides {save ""}} {
                     set replica_pid [srv 0 pid]
                     r replicaof $master_host $master_port
-                    wait_for_condition 100 50 {[s -1 snap_save_in_progress] == 1} else { fail "hybrid transfer did not start" }
+                    wait_for_condition 100 50 {[s -1 hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid transfer did not start" }
                     exec kill -STOP $replica_pid
                     # the master keeps serving while its child waits on the socket
                     set pings 0
@@ -2743,14 +2743,14 @@ foreach rdb_channel {yes no} {
                         after 100
                         if {[$master ping] eq "PONG"} { incr pings }
                     }
-                    # the transfer ends by repl-timeout (or the hard mark), never by a hung main thread
+                    # the transfer ends by repl-timeout (or the retained limit), never by a hung main thread
                     set ended [catch {wait_for_condition 300 100 {[s -1 rdb_bgsave_in_progress] == 0} else { error "still in progress after 30 s" }} err]
                     exec kill -CONT $replica_pid
                     $master config set rdb-key-save-delay 0
                     $master config set repl-timeout 10
                     assert_equal 20 $pings
                     if {$ended} { fail "transfer did not end while the replica was stopped: $err" }
-                    assert_equal 0 [s -1 snap_save_in_progress]
+                    assert_equal 0 [s -1 hybrid_snapshot_save_in_progress]
                     # the replica resyncs once it runs again
                     snap_wait_link_up
                     wait_for_ofs_sync $master [srv 0 client]
@@ -2768,24 +2768,24 @@ set ::snap_violate_module [file normalize tests/modules/hybridviolate.so]
 
 start_server {tags {"snapshot modules external:skip"} overrides {hybrid-snapshot yes save "" appendonly no}} {
     test {Hybrid snapshot modules: the bundled modules do not block the hybrid path} {
-        assert_equal {} [s snap_hybrid_blocked_by]
+        assert_equal {} [s hybrid_snapshot_blocked_by]
     }
 
     test {Hybrid snapshot modules: a module with a data type and no opt-in is named and sends saves to the fork child} {
         set loglines [count_log_lines 0]
         r module load $::snap_violate_module
-        assert_equal hybridviolate [s snap_hybrid_blocked_by]
+        assert_equal hybridviolate [s hybrid_snapshot_blocked_by]
         wait_for_log_messages 0 {"*has save callbacks but did not declare REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT*"} $loglines 50 10
         r flushall
         r hv.set hv:1 hello
         r set hv:probe 1
         populate 2000 k: 40
-        set saves0 [s snap_saves]
+        set saves0 [s hybrid_snapshot_saves]
         set loglines [count_log_lines 0]
         r bgsave
         waitForBgsave r
         assert_equal ok [s rdb_last_bgsave_status]
-        assert_equal $saves0 [s snap_saves]
+        assert_equal $saves0 [s hybrid_snapshot_saves]
         wait_for_log_messages 0 {"*falling back to the fork child, module 'hybridviolate'*"} $loglines 50 10
         # the classic child has the keyspace: the callback's probes succeeded there
         wait_for_log_messages 0 {"*hv_save: OpenKey=key Call=reply*"} $loglines 50 10
@@ -2796,13 +2796,13 @@ start_server {tags {"snapshot modules external:skip"} overrides {hybrid-snapshot
 
     test {Hybrid snapshot modules: once opted in the hybrid path runs and the child refuses keyspace calls} {
         r hv.optin 1
-        assert_equal {} [s snap_hybrid_blocked_by]
-        set saves0 [s snap_saves]
+        assert_equal {} [s hybrid_snapshot_blocked_by]
+        set saves0 [s hybrid_snapshot_saves]
         set loglines [count_log_lines 0]
         r bgsave
         snap_wait_bgsave_done
         assert_equal ok [s rdb_last_bgsave_status]
-        assert_equal [expr {$saves0 + 1}] [s snap_saves]
+        assert_equal [expr {$saves0 + 1}] [s hybrid_snapshot_saves]
         wait_for_log_messages 0 {"*called RedisModule_OpenKey inside the hybrid snapshot child*"} $loglines 50 10
         wait_for_log_messages 0 {"*called RedisModule_Call inside the hybrid snapshot child*"} $loglines 50 10
         wait_for_log_messages 0 {"*hv_save: OpenKey=NULL Call=NULL*"} $loglines 50 10
@@ -2813,9 +2813,9 @@ start_server {tags {"snapshot modules external:skip"} overrides {hybrid-snapshot
 
     test {Hybrid snapshot modules: withdrawing the opt-in blocks the hybrid path again} {
         r hv.optin 0
-        assert_equal hybridviolate [s snap_hybrid_blocked_by]
+        assert_equal hybridviolate [s hybrid_snapshot_blocked_by]
         r hv.optin 1
-        assert_equal {} [s snap_hybrid_blocked_by]
+        assert_equal {} [s hybrid_snapshot_blocked_by]
     }
 
     test {Hybrid snapshot modules: RM_SetLRU and RM_SetLFU on a READ handle write in place during a save} {
@@ -2857,22 +2857,22 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
     }
 
     test {Arena fork visibility: INFO exposes it and it is DONTFORK while the feature is on} {
-        assert_match {*snap_hybrid_arena_forkable:*} [r info memory]
-        if {[snap_arena_available]} { assert_equal 0 [s snap_hybrid_arena_forkable] }
+        assert_match {*hybrid_snapshot_arena_forkable:*} [r info memory]
+        if {[snap_arena_available]} { assert_equal 0 [s hybrid_snapshot_arena_forkable] }
     }
 
     test {BGREWRITEAOF with hybrid-snapshot on and the RDB preamble: the hybrid scan writes the base file, the arena stays DONTFORK, the AOF reloads} {
         snap_fallback_dataset
         set digest [debug_digest]
-        set saves0 [s snap_saves]
+        set saves0 [s hybrid_snapshot_saves]
         r config set rdb-key-save-delay 300
         r config set appendonly yes   ;# starts the rewrite
-        wait_for_condition 100 20 {[s snap_save_in_progress] == 1} else { fail "hybrid rewrite not started" }
-        if {[snap_arena_available]} { assert_equal 0 [s snap_hybrid_arena_forkable] }
+        wait_for_condition 100 20 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid rewrite not started" }
+        if {[snap_arena_available]} { assert_equal 0 [s hybrid_snapshot_arena_forkable] }
         r config set rdb-key-save-delay 0
         waitForBgrewriteaof r
         assert_equal ok [s aof_last_bgrewrite_status]
-        assert_equal [expr {$saves0 + 1}] [s snap_saves]
+        assert_equal [expr {$saves0 + 1}] [s hybrid_snapshot_saves]
         r debug loadaof
         assert_equal $digest [debug_digest]
         r config set appendonly no
@@ -2883,9 +2883,9 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
         set digest [debug_digest]
         r config set rdb-key-save-delay 300
         r config set appendonly yes   ;# starts the hybrid rewrite
-        wait_for_condition 100 20 {[s snap_save_in_progress] == 1} else { fail "hybrid rewrite not started" }
+        wait_for_condition 100 20 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid rewrite not started" }
         r config set appendonly no    ;# killAppendOnlyChild: no done handler runs on this path
-        assert_equal 0 [s snap_save_in_progress]
+        assert_equal 0 [s hybrid_snapshot_save_in_progress]
         assert_equal 0 [s aof_rewrite_in_progress]
         r config set rdb-key-save-delay 0
         r bgsave
@@ -2897,17 +2897,17 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
 
     test {FLUSHALL during a hybrid BGREWRITEAOF lets the rewrite finish on the detached dbs; the AOF then loads empty} {
         snap_fallback_dataset
-        set saves0 [s snap_saves]
+        set saves0 [s hybrid_snapshot_saves]
         r config set rdb-key-save-delay 300
         r config set appendonly yes   ;# starts the hybrid rewrite
-        wait_for_condition 100 20 {[s snap_save_in_progress] == 1} else { fail "hybrid rewrite not started" }
+        wait_for_condition 100 20 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid rewrite not started" }
         r flushall
         assert_equal 0 [r dbsize]
-        assert_equal 1 [s snap_save_in_progress]   ;# the rewrite goes on with the fork-instant dbs
+        assert_equal 1 [s hybrid_snapshot_save_in_progress]   ;# the rewrite goes on with the fork-instant dbs
         r config set rdb-key-save-delay 0
         waitForBgrewriteaof r
         assert_equal ok [s aof_last_bgrewrite_status]
-        assert_equal [expr {$saves0 + 1}] [s snap_saves]
+        assert_equal [expr {$saves0 + 1}] [s hybrid_snapshot_saves]
         r set after:flush 1
         r debug loadaof   ;# base (fork instant) + incr (FLUSHALL, SET)
         assert_equal 1 [r dbsize]
@@ -2919,15 +2919,15 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
         r config set aof-use-rdb-preamble no
         snap_fallback_dataset
         set digest [debug_digest]
-        set saves0 [s snap_saves]
+        set saves0 [s hybrid_snapshot_saves]
         r config set rdb-key-save-delay 300
         r config set appendonly yes   ;# starts the rewrite
         snap_wait_save_started
-        if {[snap_arena_available]} { assert_equal 0 [s snap_hybrid_arena_forkable] }
+        if {[snap_arena_available]} { assert_equal 0 [s hybrid_snapshot_arena_forkable] }
         r config set rdb-key-save-delay 0
         waitForBgrewriteaof r
         assert_equal ok [s aof_last_bgrewrite_status]
-        assert_equal [expr {$saves0 + 1}] [s snap_saves]
+        assert_equal [expr {$saves0 + 1}] [s hybrid_snapshot_saves]
         assert {[count_log_message 0 "streams the AOF base file"] >= 1}
         r debug loadaof
         assert_equal $digest [debug_digest]
@@ -2938,7 +2938,7 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
     test {Diskless full sync with hybrid-snapshot on: the hybrid child streams the replica, the arena is never mapped} {
         snap_fallback_dataset
         set digest [debug_digest]
-        set saves0 [s snap_saves]
+        set saves0 [s hybrid_snapshot_saves]
         start_server {overrides {hybrid-snapshot yes}} {
             r replicaof [srv -1 host] [srv -1 port]
             wait_for_condition 100 100 {
@@ -2948,9 +2948,9 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
                 [r dbsize] == [[srv -1 client] dbsize]
             } else { fail "replica did not receive all keys" }
             assert_equal $digest [debug_digest]
-            assert_equal [expr {$saves0 + 1}] [s -1 snap_saves]
+            assert_equal [expr {$saves0 + 1}] [s -1 hybrid_snapshot_saves]
             assert {[count_log_message -1 "Background RDB transfer started by pid"] >= 1}
-            if {[snap_arena_available]} { assert_equal 0 [s -1 snap_hybrid_arena_forkable] }
+            if {[snap_arena_available]} { assert_equal 0 [s -1 hybrid_snapshot_arena_forkable] }
             r replicaof no one
         }
     }
@@ -2974,7 +2974,7 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
         if {[snap_arena_available]} {
             # sampled through the child's life: never flipped for it
             for {set i 0} {$i < 10} {incr i} {
-                assert_equal 0 [s snap_hybrid_arena_forkable]
+                assert_equal 0 [s hybrid_snapshot_arena_forkable]
                 after 50
             }
         }
@@ -2996,7 +2996,7 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
         snap_wait_save_started
         assert_match {*scheduled*} [r bgrewriteaof]
         assert_equal 1 [s aof_rewrite_scheduled]
-        if {[snap_arena_available]} { assert_equal 0 [s snap_hybrid_arena_forkable] }
+        if {[snap_arena_available]} { assert_equal 0 [s hybrid_snapshot_arena_forkable] }
         r config set rdb-key-save-delay 0
         snap_wait_bgsave_done
         assert_equal ok [s rdb_last_bgsave_status]
@@ -3011,17 +3011,17 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
         snap_fallback_dataset
         r fork.create 0 1500000   ;# a module fork is a classic (fallback) child: the arena is made forkable for it; it exits after 1.5 s
         if {[snap_arena_available]} {
-            wait_for_condition 100 20 {[s snap_hybrid_arena_forkable] == 1} else { fail "arena not forkable for the module child" }
+            wait_for_condition 100 20 {[s hybrid_snapshot_arena_forkable] == 1} else { fail "arena not forkable for the module child" }
         }
-        set saves [s snap_saves]
+        set saves [s hybrid_snapshot_saves]
         assert_match {*scheduled*} [r bgsave schedule]
-        assert_equal 0 [s snap_save_in_progress]
-        if {[snap_arena_available]} { assert_equal 1 [s snap_hybrid_arena_forkable] }
+        assert_equal 0 [s hybrid_snapshot_save_in_progress]
+        if {[snap_arena_available]} { assert_equal 1 [s hybrid_snapshot_arena_forkable] }
         wait_for_condition 100 100 {[r fork.exitcode] != -1} else { fail "module fork did not exit" }
         wait_for_condition 200 50 {
-            [s snap_saves] == $saves + 1 && [s rdb_bgsave_in_progress] == 0 && [s snap_save_in_progress] == 0
+            [s hybrid_snapshot_saves] == $saves + 1 && [s rdb_bgsave_in_progress] == 0 && [s hybrid_snapshot_save_in_progress] == 0
         } else { fail "scheduled save did not run" }
-        assert_equal ok [s rdb_last_bgsave_status]   ;# snap_saves moved: the scheduled save took the hybrid path
+        assert_equal ok [s rdb_last_bgsave_status]   ;# hybrid_snapshot_saves moved: the scheduled save took the hybrid path
         snap_wait_forkable 0
     }
 
@@ -3040,12 +3040,12 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
         set digest [debug_digest]
         r config set hybrid-snapshot no
         snap_wait_forkable 1
-        set saves [s snap_saves]
+        set saves [s hybrid_snapshot_saves]
         r bgsave
         waitForBgsave r
         assert_equal ok [s rdb_last_bgsave_status]
-        assert_equal $saves [s snap_saves]          ;# classic path, not a hybrid save
-        assert_equal 0 [s snap_save_in_progress]
+        assert_equal $saves [s hybrid_snapshot_saves]          ;# classic path, not a hybrid save
+        assert_equal 0 [s hybrid_snapshot_save_in_progress]
         r debug reload
         assert_equal $digest [debug_digest]
         populate 500 off: 40                        ;# allocated outside the arena while off
@@ -3059,7 +3059,7 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
         r bgsave
         snap_wait_bgsave_done
         assert_equal ok [s rdb_last_bgsave_status]
-        assert_equal [expr {$saves + 1}] [s snap_saves]
+        assert_equal [expr {$saves + 1}] [s hybrid_snapshot_saves]
         r debug reload                              ;# re-creates every key: placement is clean again
         assert_equal $digest2 [debug_digest]
         snap_assert_placement_clean
@@ -3068,9 +3068,9 @@ start_server {tags {"snapshot fallback external:skip"} overrides {hybrid-snapsho
     test {Runtime switch: the arena is forkable from startup when the feature starts off} {
         start_server {overrides {hybrid-snapshot no save ""}} {
             if {[snap_arena_available]} {
-                assert_equal 1 [s snap_hybrid_arena_forkable]
+                assert_equal 1 [s hybrid_snapshot_arena_forkable]
                 r config set hybrid-snapshot yes
-                assert_equal 0 [s snap_hybrid_arena_forkable]
+                assert_equal 0 [s hybrid_snapshot_arena_forkable]
             }
             populate 100 k: 40
             set d [debug_digest]

@@ -6,12 +6,12 @@
 # (SANITIZER=address) or with -DDEBUG_ASSERTIONS.
 
 proc rv_wait_started {} {
-    wait_for_condition 100 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
+    wait_for_condition 100 50 {[s hybrid_snapshot_save_in_progress] == 1} else { fail "hybrid save not started" }
 }
 
 proc rv_wait_done {} {
     wait_for_condition 600 100 {
-        [s rdb_bgsave_in_progress] == 0 && [s aof_rewrite_in_progress] == 0 && [s snap_save_in_progress] == 0
+        [s rdb_bgsave_in_progress] == 0 && [s aof_rewrite_in_progress] == 0 && [s hybrid_snapshot_save_in_progress] == 0
     } else { fail "save did not finish" }
 }
 
@@ -28,7 +28,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         # is written ahead of the thread, then inside its window, then passed
         set rounds 70
         for {set i 0} {$i < $n} {incr i} { r set [format k%04d $i] [format init%04d $i] }
-        r debug snap-window-buckets 16
+        r debug hybrid-snapshot window-buckets 16
         r config set rdb-key-save-delay 5000
         set rd [redis_deferring_client]
         $rd multi
@@ -44,10 +44,10 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         $rd exec
         set res [$rd read]
         assert_equal [expr {$queued - 1}] [llength $res]
-        set clones [s snap_save_overlay_clones]
+        set clones [s hybrid_snapshot_save_overlay_clones]
         r config set rdb-key-save-delay 0
         rv_wait_done
-        r debug snap-window-buckets 2048
+        r debug hybrid-snapshot window-buckets 2048
         # the scenario was reached: buckets were overlayed during the EXEC
         puts "B1: $clones keys cloned inside the EXEC"
         assert {$clones > 0}
@@ -72,7 +72,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         rv_wait_started
         after 500
         for {set i 0} {$i < 1000} {incr i} { r set new:$i v }
-        set overlayed [s snap_save_overlay_pending]
+        set overlayed [s hybrid_snapshot_save_overlay_pending]
         set res [r scan 0 count 1500]
         set cur [lindex $res 0]
         set seen [lindex $res 1]
@@ -114,10 +114,10 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         # no keyspace command from here on: only INFO polling
         # (the save takes about 60 seconds when the whole suite runs in parallel)
         wait_for_condition 3000 100 {
-            [s rdb_bgsave_in_progress] == 0 && [s snap_save_in_progress] == 0
+            [s rdb_bgsave_in_progress] == 0 && [s hybrid_snapshot_save_in_progress] == 0
         } else { fail "save did not finish" }
-        set stall_ms [s snap_save_scan_stall_ms]
-        set stalls [s snap_save_scan_stalls]
+        set stall_ms [s hybrid_snapshot_save_scan_stall_ms]
+        set stalls [s hybrid_snapshot_save_scan_stalls]
         set cpu_ms [expr {[s expire_cycle_cpu_milliseconds] - $cpu0}]
         set expired [s expired_keys]
         r config set rdb-key-save-delay 0
@@ -136,7 +136,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set val [string repeat a 200]
         for {set i 0} {$i < $nkeys} {incr i} { r set key:$i $val }
         r config set rdb-key-save-delay 1000
-        r debug snap-window-buckets 16   ;# the table is small: keep most of it ahead of the thread
+        r debug hybrid-snapshot window-buckets 16   ;# the table is small: keep most of it ahead of the thread
         set s [socket [srv 0 host] [srv 0 port]]
         fconfigure $s -translation binary -blocking 1
         puts -nonewline $s "*3\r\n\$8\r\nREPLCONF\r\n\$15\r\nrdb-no-compress\r\n\$1\r\n1\r\n"
@@ -150,7 +150,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set emitted 0
         for {set i [expr {$nkeys - 1}]} {$i >= 0} {incr i -1} {
             r set key:$i other
-            if {$i % 50 == 0} { set e [s snap_save_main_keys]; if {$e > $emitted} { set emitted $e } }
+            if {$i % 50 == 0} { set e [s hybrid_snapshot_save_main_keys]; if {$e > $emitted} { set emitted $e } }
         }
         r config set rdb-key-save-delay 0
         fconfigure $s -blocking 0
@@ -169,7 +169,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         assert {$complete}
         close $s
         rv_wait_done
-        r debug snap-window-buckets 2048
+        r debug hybrid-snapshot window-buckets 2048
         r flushall
         # every fork-instant value is 200 'a': uncompressed, each appears literally in the stream
         set plain [regexp -all $val $data]
@@ -180,11 +180,11 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
 }
 
 start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot yes save "" appendonly yes auto-aof-rewrite-percentage 0}} {
-    # B3: the hard mark ends the child with SIGUSR1, which the AOF done handler
+    # B3: the retained limit ends the child with SIGUSR1, which the AOF done handler
     # whitelists, and nothing kept an automatic rewrite from starting again on
     # every cron tick. With B4's fallback the rewrite runs again once, as the
     # classic child.
-    test {B3: a hybrid AOF rewrite aborted at the hard mark runs again as a classic rewrite} {
+    test {B3: a hybrid AOF rewrite aborted at the retained limit runs again as a classic rewrite} {
         wait_for_condition 100 50 {[s aof_rewrite_in_progress] == 0} else { fail "initial rewrite did not finish" }
         r debug populate 3000 filler 60
         r config set hybrid-snapshot-max-retained-bytes 8192
@@ -193,19 +193,19 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         # 3 s), in a sanitizer build too. The classic rewrite that follows
         # sleeps it per key as well: 6 s at most, less once it is set to 0 below.
         r config set rdb-key-save-delay 2000
-        set aborts0 [s snap_hard_mark_aborts]
-        set fallbacks0 [s snap_hard_mark_fallbacks]
+        set aborts0 [s hybrid_snapshot_retained_limit_aborts]
+        set fallbacks0 [s hybrid_snapshot_retained_limit_fallbacks]
         set rewrites0 [s aof_rewrites]
         r bgrewriteaof
         rv_wait_started
         for {set i 0} {$i < 3000} {incr i} { r set filler:$i [string repeat g 60] }
-        wait_for_condition 200 50 {[s snap_hard_mark_aborts] > $aborts0} else { fail "no hard mark abort" }
+        wait_for_condition 200 50 {[s hybrid_snapshot_retained_limit_aborts] > $aborts0} else { fail "no retained limit abort" }
         r config set rdb-key-save-delay 0
-        wait_for_condition 100 50 {[s snap_hard_mark_fallbacks] == $fallbacks0 + 1} else { fail "no classic rewrite replaced the aborted one" }
+        wait_for_condition 100 50 {[s hybrid_snapshot_retained_limit_fallbacks] == $fallbacks0 + 1} else { fail "no classic rewrite replaced the aborted one" }
         rv_wait_done
-        set aborts [expr {[s snap_hard_mark_aborts] - $aborts0}]
+        set aborts [expr {[s hybrid_snapshot_retained_limit_aborts] - $aborts0}]
         set status [s aof_last_bgrewrite_status]
-        puts "B3: hard mark aborts $aborts, aof_last_bgrewrite_status $status, [expr {[s aof_rewrites] - $rewrites0}] rewrites started"
+        puts "B3: retained limit aborts $aborts, aof_last_bgrewrite_status $status, [expr {[s aof_rewrites] - $rewrites0}] rewrites started"
         r config set rdb-key-save-delay 500   ;# for the next test
         assert_equal 1 $aborts
         assert_equal ok $status
@@ -217,24 +217,24 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
     # The consequence was: nothing backs an automatic rewrite off, so under a
     # write load that crosses the mark it restarts on every cron tick. Now the
     # aborted rewrite is replaced by one classic rewrite.
-    test {B3: an automatic rewrite that keeps hitting the hard mark is not restarted on every cron tick} {
+    test {B3: an automatic rewrite that keeps hitting the retained limit is not restarted on every cron tick} {
         r config set auto-aof-rewrite-min-size 1
         r config set auto-aof-rewrite-percentage 1
-        set aborts0 [s snap_hard_mark_aborts]
-        set saves0 [s snap_saves]
+        set aborts0 [s hybrid_snapshot_retained_limit_aborts]
+        set saves0 [s hybrid_snapshot_saves]
         set t0 [clock milliseconds]
         set i 0
         while {[clock milliseconds] - $t0 < 5000} {
             r set filler:[expr {$i % 20000}] [string repeat h 60]
             incr i
         }
-        set aborts [expr {[s snap_hard_mark_aborts] - $aborts0}]
-        set saves [expr {[s snap_saves] - $saves0}]
+        set aborts [expr {[s hybrid_snapshot_retained_limit_aborts] - $aborts0}]
+        set saves [expr {[s hybrid_snapshot_saves] - $saves0}]
         r config set auto-aof-rewrite-percentage 0
         r config set hybrid-snapshot-max-retained-bytes 256mb
         r config set rdb-key-save-delay 0
         rv_wait_done
-        puts "B3: in 5 s of writes: $saves hybrid rewrites started, $aborts aborted at the hard mark"
+        puts "B3: in 5 s of writes: $saves hybrid rewrites started, $aborts aborted at the retained limit"
         assert {$saves <= 5}
     } {} {needs:debug}
 }
@@ -245,7 +245,7 @@ start_server {tags {"snapshot review modules external:skip"} overrides {hybrid-s
     # after it. A key with module metadata is serialized by the child, which
     # does not map the arena.
     # needs the arena: sanitizer and MALLOC=libc builds have none
-    if {[s snap_hybrid_arena_available] == 1} {
+    if {[s hybrid_snapshot_arena_available] == 1} {
         test {B7: a hash with module key metadata that gets a field TTL stays out of the arena and is saved} {
             r module load [file normalize tests/modules/test_keymeta.so]
             r debug enable-keymeta-runtime-registration 1
@@ -255,7 +255,7 @@ start_server {tags {"snapshot review modules external:skip"} overrides {hybrid-s
             r hexpire km:hash 100000 fields 1 f1
             assert_equal listpackex [r object encoding km:hash]
             r debug populate 1000
-            set st [dict create {*}[r debug snap-placement]]
+            set st [dict create {*}[r debug hybrid-snapshot placement]]
             puts "B7: placement $st"
             r bgsave
             rv_wait_done
@@ -274,7 +274,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
     # The scan thread fills its queue to hybrid-snapshot-max-queued-bytes and
     # waits there, so it no longer takes what the main thread emits ahead; that
     # only grows, and it counts toward hybrid-snapshot-max-retained-bytes. The
-    # hybrid save then aborts at the hard mark; the same save must run again
+    # hybrid save then aborts at the retained limit; the same save must run again
     # as the classic child, not be reported as failed. A stopped child stands in for a child inside a multi-GB value; the
     # two limits are scaled down (1 MB and 4 MB for 100 MB and 256 MB).
     test {B4: writes while the child is busy inside one value do not fail the save: a classic save replaces it} {
@@ -284,8 +284,8 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         r config set hybrid-snapshot-max-queued-bytes 1mb
         r config set hybrid-snapshot-max-retained-bytes 4mb
         r config set rdb-key-save-delay 20   ;# time to stop the child before the scan ends
-        set aborts0 [s snap_hard_mark_aborts]
-        set fallbacks0 [s snap_hard_mark_fallbacks]
+        set aborts0 [s hybrid_snapshot_retained_limit_aborts]
+        set fallbacks0 [s hybrid_snapshot_retained_limit_fallbacks]
         r bgsave
         rv_wait_started
         set child [get_child_pid 0]
@@ -294,10 +294,10 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set filled 0
         for {set n 0} {$n < 300 && !$filled} {incr n} {
             after 50
-            if {[s snap_save_queued_bytes] >= 1000000} { set filled 1 }
+            if {[s hybrid_snapshot_save_queued_bytes] >= 1000000} { set filled 1 }
         }
-        set queued0 [s snap_save_queued_bytes]
-        set main0 [s snap_save_main_keys]
+        set queued0 [s hybrid_snapshot_save_queued_bytes]
+        set main0 [s hybrid_snapshot_save_main_keys]
         # one write to each of 100k distinct keys, most of them not saved yet
         set rd [redis_deferring_client]
         set written 0; set refused 0
@@ -308,24 +308,24 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
             }
         }
         $rd close
-        set queued1 [s snap_save_queued_bytes]
-        set retained1 [s snap_save_retained_bytes]
-        set main1 [s snap_save_main_keys]
-        set running [s snap_save_in_progress]
+        set queued1 [s hybrid_snapshot_save_queued_bytes]
+        set retained1 [s hybrid_snapshot_save_retained_bytes]
+        set main1 [s hybrid_snapshot_save_main_keys]
+        set running [s hybrid_snapshot_save_in_progress]
         set digest [debug_digest]
         exec kill -CONT $child
         r config set rdb-key-save-delay 0
-        set aborts [expr {[s snap_hard_mark_aborts] - $aborts0}]
+        set aborts [expr {[s hybrid_snapshot_retained_limit_aborts] - $aborts0}]
         if {$aborts} {
-            wait_for_condition 100 50 {[s snap_hard_mark_fallbacks] == $fallbacks0 + 1} else { fail "no classic save replaced the aborted one" }
+            wait_for_condition 100 50 {[s hybrid_snapshot_retained_limit_fallbacks] == $fallbacks0 + 1} else { fail "no classic save replaced the aborted one" }
         }
         rv_wait_done
-        set fallbacks [expr {[s snap_hard_mark_fallbacks] - $fallbacks0}]
+        set fallbacks [expr {[s hybrid_snapshot_retained_limit_fallbacks] - $fallbacks0}]
         set status [s rdb_last_bgsave_status]
         r config set hybrid-snapshot-max-queued-bytes 100mb
         r config set hybrid-snapshot-max-retained-bytes 256mb
         r config set rdbcompression yes
-        puts "B4: queue filled $filled ($queued0 bytes); after $written writes ($refused refused): queued $queued1, retained $retained1, [expr {$main1 - $main0}] keys emitted by the main thread, save running $running; hard mark aborts $aborts, classic fallbacks $fallbacks, rdb_last_bgsave_status $status"
+        puts "B4: queue filled $filled ($queued0 bytes); after $written writes ($refused refused): queued $queued1, retained $retained1, [expr {$main1 - $main0}] keys emitted by the main thread, save running $running; retained limit aborts $aborts, classic fallbacks $fallbacks, rdb_last_bgsave_status $status"
         assert_equal 1 $filled
         assert_equal 0 $refused
         assert_equal $aborts $fallbacks
@@ -335,20 +335,20 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         assert_equal $digest [debug_digest]
     } {} {needs:debug}
 
-    # The hard mark is acted on from serverCron, which does not run inside a
+    # The retained limit is acted on from serverCron, which does not run inside a
     # script: one long script can retain and queue far more than the mark.
     # The abort follows the script, and the save runs again as the classic
     # child. The overshoot itself is by design (an abort writes buckets back
     # and frees originals, which must not happen inside a command).
-    test {A long script that passes the hard mark: the save is aborted after it and replaced by a classic save} {
+    test {A long script that passes the retained limit: the save is aborted after it and replaced by a classic save} {
         r flushall
         r debug populate 20000 ls 100
         # a mark that the originals the script's writes retain inside the scan
         # window cross whatever part of the window the thread has done
         r config set hybrid-snapshot-max-retained-bytes 4096
         r config set rdb-key-save-delay 200   ;# 4 s of scan; the classic child sleeps it per key too
-        set aborts0 [s snap_hard_mark_aborts]
-        set fallbacks0 [s snap_hard_mark_fallbacks]
+        set aborts0 [s hybrid_snapshot_retained_limit_aborts]
+        set fallbacks0 [s hybrid_snapshot_retained_limit_fallbacks]
         r bgsave
         rv_wait_started
         r eval {
@@ -356,12 +356,12 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
             return 1
         } 0
         set digest [debug_digest]
-        wait_for_condition 100 50 {[s snap_hard_mark_aborts] == $aborts0 + 1} else { fail "no hard mark abort after the script" }
+        wait_for_condition 100 50 {[s hybrid_snapshot_retained_limit_aborts] == $aborts0 + 1} else { fail "no retained limit abort after the script" }
         r config set rdb-key-save-delay 0
-        wait_for_condition 100 50 {[s snap_hard_mark_fallbacks] == $fallbacks0 + 1} else { fail "no classic save replaced the aborted one" }
+        wait_for_condition 100 50 {[s hybrid_snapshot_retained_limit_fallbacks] == $fallbacks0 + 1} else { fail "no classic save replaced the aborted one" }
         rv_wait_done
         set status [s rdb_last_bgsave_status]
-        set peak [s snap_last_save_retained_peak]
+        set peak [s hybrid_snapshot_last_save_retained_peak]
         r config set hybrid-snapshot-max-retained-bytes 256mb
         puts "long script: retained peak $peak (as seen by serverCron), mark 4096; rdb_last_bgsave_status $status"
         assert_equal ok $status

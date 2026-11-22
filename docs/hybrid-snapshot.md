@@ -23,7 +23,7 @@ The hybrid splits every key's **value** into one of two classes:
 
 | class | what | where it lives | who serializes it |
 |---|---|---|---|
-| HYBSNAP_NOFORK | every kvobj header; the keyspace and expires hash tables; single-allocation values up to `save-small-max-bytes` (default 4096): strings, listpack, intset, listpackEx | the hybrid arena, a jemalloc arena whose extents carry `MADV_DONTFORK`; the child never maps it | a scan thread in the parent, reading the live memory |
+| HYBSNAP_NOFORK | every kvobj header; the keyspace and expires hash tables; single-allocation values up to `hybrid-snapshot-small-max-bytes` (default 4096): strings, listpack, intset, listpackEx | the hybrid arena, a jemalloc arena whose extents carry `MADV_DONTFORK`; the child never maps it | a scan thread in the parent, reading the live memory |
 | HYBSNAP_FORK | multi-allocation encodings (hash table, skiplist, quicklist, stream), module types, template hashes, any eligible encoding above the cap, any key with module key metadata | the default arena, forkable | the fork child, from its copy-on-write snapshot, exactly as the classic save |
 
 Because headers and tables are in the arena, the child cannot walk the keyspace at all. It is a
@@ -33,7 +33,7 @@ child follows the value pointer into its own snapshot.
 
 The class boundary follows an existing one: Redis already switches a hash from a listpack to a
 hash table at a size threshold, and the listpack side is one allocation built to be copied. The
-cap is a knob (`save-small-max-bytes`); the encoding list is `hybsnapEncodingIsNoforkClass()`.
+cap is a knob (`hybrid-snapshot-small-max-bytes`); the encoding list is `hybsnapEncodingIsNoforkClass()`.
 
 **Placement.** The class is applied to the value allocation when a key is inserted (`kvobjSet`,
 `dbSetValue`), after an in-place growth of a string, and after an encoding conversion produced a
@@ -148,7 +148,7 @@ end of each dict.
      cron tick: a bucket the thread has passed (its scan position below `lo`) gets its duplicate
      chain installed in the dict and its originals released. Complete dicts the thread published
      as SCANNED: write back what is left, resume layout changes, mark DONE, drop the reference.
-     Abort at the hard mark (section 5).
+     Abort at the retained limit (section 5).
    - *Scan thread.* When a dict is fully read publish SCANNED. When all are read, set `lo` and
      `cur` past every position, wait once for an open write section to close (it may still be
      emitting), drain the queue a last time, send END with both channels' message counts.
@@ -202,7 +202,7 @@ replica version loads a hybrid dump.
    bucket is inside the window stays in the dict, as an original, until the bucket is written back.
 4. The snapshot is the fork instant: a key's record is its state at the fork, under its
    fork-instant db id, with its fork-instant TTL and field TTLs read from the value.
-5. Memory held by a save in the parent is bounded by the hard mark plus the queue bound, and is
+5. Memory held by a save in the parent is bounded by the retained limit plus the queue bound, and is
    released when the save ends; the previous dump is untouched by a failed or aborted save.
 6. The hybrid child never dereferences the arena; module APIs that would are refused.
 7. No state the save attached to a dict outlives the save: every reference, overlay and
@@ -240,7 +240,7 @@ Which kvobjs get an epoch at creation outside a save is `hybrid-snapshot-epoch-p
 default yes): every one while the feature is on, else only those with 4 free bytes in their
 allocation. A key written ahead without one gets it in place when its allocation has room, else in
 a copy that takes over the dict entry, `db->expires`, `db->subexpires` and the slot accounting; the
-old allocation is freed when the write section closes (`snap_save_epoch_reallocs`). A kvobj
+old allocation is freed when the write section closes (`hybrid_snapshot_save_epoch_reallocs`). A kvobj
 recreated by any flow (`kvobjSet`: overwrite, the expire slot, RENAME/MOVE/COPY/RESTORE, encoding
 changes) gets an epoch by the same rule, so a stamp the running save needs is never lost, and an
 older one is dropped unless the policy keeps it. Active defrag and in-place writes keep the 4
@@ -393,11 +393,11 @@ What a hybrid save holds beyond the dataset, and what bounds it:
 | the overlay index | parent | one ring of `4W` slots for the save (64 KB at the default `W` of 2048, 2 MB at the maximum) and its bitmap, plus the duplicated chains of the overlayed buckets; the passed buckets are written back before every raise of `hi` |
 | save epochs | parent, permanent | 4 bytes at the end of a kvobj: every kvobj created while the feature is on (`hybrid-snapshot-epoch-prealloc yes`), or only those with room for it and those written ahead of the thread or created during a save (`no`); a jemalloc size class step only when the 4 bytes cross one |
 
-The **hard mark**, `hybrid-snapshot-max-retained-bytes` (default 256 MB, 0 unlimited), covers the
+The **retained limit**, `hybrid-snapshot-max-retained-bytes` (default 256 MB, 0 unlimited), covers the
 retained originals plus the bytes the main thread has queued and the thread has not yet handed to
-its own queues. `hybsnapSaveCron` aborts the hybrid save when it is exceeded (`snap_hard_mark_aborts`).
+its own queues. `hybsnapSaveCron` aborts the hybrid save when it is exceeded (`hybrid_snapshot_retained_limit_aborts`).
 A save to a file (RDB or AOF base) is not reported as failed: the same save runs once more as the
-classic fork child (`snap_hard_mark_fallbacks`), which holds nothing in the parent and pays
+classic fork child (`hybrid_snapshot_retained_limit_fallbacks`), which holds nothing in the parent and pays
 copy-on-write instead; the save after it is hybrid again. A transfer to sockets ends, and its
 replicas sync again. The worst-case memory a save holds in the
 parent is the sum of the two bounds. The queues, the retained originals and the save's
@@ -415,7 +415,7 @@ value longer than `bound / scan rate` parks the thread for the remainder of that
 Every consumer of a fork-based snapshot goes through the same dispatch rule
 (`hybsnapSaveEligible`): `hybrid-snapshot` on, the request has keyspace content, every loaded
 module with save callbacks has opted in (section 9), and the previous save of this kind was not
-aborted at the hard mark (section 5: that one save runs classic). Otherwise the classic child runs and `redisFork` flips the arena to `MADV_DOFORK` for
+aborted at the retained limit (section 5: that one save runs classic). Otherwise the classic child runs and `redisFork` flips the arena to `MADV_DOFORK` for
 that child's lifetime, flipping it back when no child of any kind is left; such a child pays classic
 copy-on-write on the arena.
 
@@ -459,7 +459,7 @@ What happens when something else touches the keyspace or the child during a hybr
 | `PFCOUNT` cache write on a key pending save | re-enters through the write path | hybrid-specific |
 | SHUTDOWN | kills the child; the hybrid abort runs through `killRDBChild` | yes |
 | child killed or crashed | the done handler aborts the scan, joins the thread, releases every state; the previous dump is untouched; a child crash report skips the keyspace sections it cannot read | yes |
-| hard mark exceeded | the hybrid save is aborted; a save to a file runs again as the classic child, a transfer to sockets fails | hybrid-specific |
+| retained limit exceeded | the hybrid save is aborted; a save to a file runs again as the classic child, a transfer to sockets fails | hybrid-specific |
 | `CONFIG SET hybrid-snapshot` | refused while a child or save runs | hybrid-specific |
 
 ## 8. Atomic slot migration
@@ -536,7 +536,7 @@ violation of them.
 A module declares compliance with `REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT`. A module is relevant
 when it registers a data type, a key metadata class, or a PERSISTENCE or FORK_CHILD event handler;
 a relevant module without the bit sends every save to the classic child, with a warning at load and
-at save time, and `INFO persistence` names it in `snap_hybrid_blocked_by`. Modules with none of
+at save time, and `INFO persistence` names it in `hybrid_snapshot_blocked_by`. Modules with none of
 those callbacks need no declaration. In the hybrid child the forbidden APIs are refused rather than
 faulting (`RM_OpenKey` returns NULL, `RM_Call` fails with EPERM, and so on), logged once per API per
 child, so a violation by an opted-in module costs a message, not a crash. The bundled modules
@@ -563,8 +563,8 @@ the single-child rule applies as for any fork.
 | config | default | meaning |
 |---|---|---|
 | `hybrid-snapshot` | no | the switch; runtime, refused while a child or save runs |
-| `save-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values, at most 1 GB; affects values placed from then on |
-| `hybrid-snapshot-max-retained-bytes` | 256mb | the hard mark over retained originals plus main-thread queued bytes; 0 unlimited |
+| `hybrid-snapshot-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values, at most 1 GB; affects values placed from then on |
+| `hybrid-snapshot-max-retained-bytes` | 256mb | the retained limit over retained originals plus main-thread queued bytes; 0 unlimited |
 | `hybrid-snapshot-max-queued-bytes` | 100mb | the bound over the scan thread's two queues; 0 unbounded |
 | `hybrid-snapshot-epoch-prealloc` (hidden) | yes | which kvobjs get the 4-byte save epoch at creation outside a save (section 4, save epochs) |
 
@@ -573,35 +573,35 @@ the single-child rule applies as for any fork.
 | field | meaning |
 |---|---|
 | `allocator_allocated_hybrid_arena`, `allocator_active_hybrid_arena`, `allocator_resident_hybrid_arena`, `allocator_frag_bytes_hybrid_arena` | jemalloc statistics of the arena; forkable memory is the process total minus these |
-| `snap_hybrid_arena_available` | 1 when the arena exists |
-| `snap_hybrid_arena_forkable` | 1 while a classic child has it mapped |
-| `snap_hybrid_arena_va_reserved`, `snap_hybrid_arena_va_used` | the arena's address range and how much of it has been handed out |
+| `hybrid_snapshot_arena_available` | 1 when the arena exists |
+| `hybrid_snapshot_arena_forkable` | 1 while a classic child has it mapped |
+| `hybrid_snapshot_arena_va_reserved`, `hybrid_snapshot_arena_va_used` | the arena's address range and how much of it has been handed out |
 
 **INFO persistence**
 
 | field | meaning |
 |---|---|
-| `snap_save_in_progress` | a hybrid save is running |
-| `snap_save_dicts_total`, `snap_save_dicts_done` | fork-instant dicts to scan and completed |
-| `snap_save_keys_nofork`, `snap_save_keys_fork`, `snap_save_bytes_sent` | records produced by the scan thread so far, by class, and bytes sent to the child |
-| `snap_save_main_keys` | keys the main thread emitted ahead of the window |
-| `snap_save_scan_stamped_keys` | keys the scan thread skipped for their epoch (emitted ahead, or created after the fork instant) |
-| `snap_save_epoch_reallocs` | keys written ahead that got their epoch in a new allocation (no room in theirs) |
-| `snap_save_scan_stalls`, `snap_save_scan_stall_ms` | times the scan thread waited at `hi`, and the time it spent waiting, in the current or last save |
-| `snap_save_sections`, `snap_save_section_open_ms`, `snap_save_section_max_us` | write sections opened while the scan thread ran, the time they stayed open in total and the longest one, in the current or last save |
-| `snap_save_section_buckets`, `snap_save_section_crossed` | buckets the thread read while sections were open (of the `W` each one allows), and sections during which it moved to another table (not counted in the buckets) |
-| `snap_save_retained_bytes`, `snap_last_save_retained_peak` | fork-instant originals kept alive by overlayed buckets, now and at the last save's peak |
-| `snap_save_queued_bytes`, `snap_last_save_queued_peak` | bytes in the scan thread's queues and the main thread's queue, now and at the last save's peak |
-| `snap_save_overlay_pending` | overlayed buckets waiting for write-back |
-| `snap_save_overlay_buckets`, `snap_save_overlay_clones` | writes that overlayed a bucket (collisions with the window) and the keys cloned by them, since the current or last save started |
-| `snap_save_overlay_peak_buckets` | most buckets overlayed at once, over every dict |
-| `snap_save_overlay_paused_ms` | dict-time rehash and auto-resize were held by overlayed buckets (summed over dicts) |
-| `snap_detached_dicts` | across saves, dicts their store let go of before the save completed them |
-| `snap_save_inplace_writes`, `snap_last_save_inplace_writes`, `snap_inplace_writes_total` | writes served in place on scanned keys |
-| `snap_hard_mark_aborts` | saves aborted at the hard mark |
-| `snap_hard_mark_fallbacks` | classic saves run in place of a hybrid save aborted at the hard mark |
-| `snap_saves` | hybrid saves started |
-| `snap_hybrid_blocked_by` | the module sending saves to the classic child, empty when none |
+| `hybrid_snapshot_save_in_progress` | a hybrid save is running |
+| `hybrid_snapshot_save_dicts_total`, `hybrid_snapshot_save_dicts_done` | fork-instant dicts to scan and completed |
+| `hybrid_snapshot_save_keys_nofork`, `hybrid_snapshot_save_keys_fork`, `hybrid_snapshot_save_bytes_sent` | records produced by the scan thread so far, by class, and bytes sent to the child |
+| `hybrid_snapshot_save_main_keys` | keys the main thread emitted ahead of the window |
+| `hybrid_snapshot_save_scan_stamped_keys` | keys the scan thread skipped for their epoch (emitted ahead, or created after the fork instant) |
+| `hybrid_snapshot_save_epoch_reallocs` | keys written ahead that got their epoch in a new allocation (no room in theirs) |
+| `hybrid_snapshot_save_scan_stalls`, `hybrid_snapshot_save_scan_stall_ms` | times the scan thread waited at `hi`, and the time it spent waiting, in the current or last save |
+| `hybrid_snapshot_save_sections`, `hybrid_snapshot_save_section_open_ms`, `hybrid_snapshot_save_section_max_us` | write sections opened while the scan thread ran, the time they stayed open in total and the longest one, in the current or last save |
+| `hybrid_snapshot_save_section_buckets`, `hybrid_snapshot_save_section_crossed` | buckets the thread read while sections were open (of the `W` each one allows), and sections during which it moved to another table (not counted in the buckets) |
+| `hybrid_snapshot_save_retained_bytes`, `hybrid_snapshot_last_save_retained_peak` | fork-instant originals kept alive by overlayed buckets, now and at the last save's peak |
+| `hybrid_snapshot_save_queued_bytes`, `hybrid_snapshot_last_save_queued_peak` | bytes in the scan thread's queues and the main thread's queue, now and at the last save's peak |
+| `hybrid_snapshot_save_overlay_pending` | overlayed buckets waiting for write-back |
+| `hybrid_snapshot_save_overlay_buckets`, `hybrid_snapshot_save_overlay_clones` | writes that overlayed a bucket (collisions with the window) and the keys cloned by them, since the current or last save started |
+| `hybrid_snapshot_save_overlay_peak_buckets` | most buckets overlayed at once, over every dict |
+| `hybrid_snapshot_save_overlay_paused_ms` | dict-time rehash and auto-resize were held by overlayed buckets (summed over dicts) |
+| `hybrid_snapshot_detached_dicts` | across saves, dicts their store let go of before the save completed them |
+| `hybrid_snapshot_save_inplace_writes`, `hybrid_snapshot_last_save_inplace_writes`, `hybrid_snapshot_inplace_writes_total` | writes served in place on scanned keys |
+| `hybrid_snapshot_retained_limit_aborts` | saves aborted at the retained limit |
+| `hybrid_snapshot_retained_limit_fallbacks` | classic saves run in place of a hybrid save aborted at the retained limit |
+| `hybrid_snapshot_saves` | hybrid saves started |
+| `hybrid_snapshot_blocked_by` | the module sending saves to the classic child, empty when none |
 
 **INFO cluster**: `cluster_slot_migration_bg_trim_save_wait`, background trims waiting for a save
 to complete its dicts (section 7).
@@ -610,9 +610,9 @@ to complete its dicts (section 7).
 now on the forkable half only. `rdb_bgsave_in_progress`, `aof_rewrite_in_progress` and the done
 status fields are the classic ones.
 
-**DEBUG**: `SNAP-PLACEMENT [dbid]` (placement statistics of the keyspace, arena versus class),
-`SNAP-DRIFT [dbid]` (up to 50 keys whose placement disagrees with their class),
-`SNAP-WINDOW-BUCKETS [n]` (get or set the window size `W`, buckets per write section; tests).
+**DEBUG**: `HYBRID-SNAPSHOT PLACEMENT [dbid]` (placement statistics of the keyspace, arena versus class),
+`HYBRID-SNAPSHOT DRIFT [dbid]` (up to 50 keys whose placement disagrees with their class),
+`HYBRID-SNAPSHOT WINDOW-BUCKETS [n]` (get or set the window size `W`, buckets per write section; tests).
 
 **Log lines** worth knowing: `Hybrid background saving started by pid ... (scan thread streams to
 the child)`, `Hybrid AOF rewrite started ...`, `Hybrid snapshot done, N HYBSNAP_FORK keys serialized by
@@ -665,7 +665,7 @@ MADV_DONTFORK`.
   duplicate of its chain, indexed by its scan position, (clones, adds, no deleted keys) that the main
   thread uses in place of the dict's chain until the write-back.
 - **retained**: fork-instant originals kept alive by overlayed buckets; **queued**: records waiting
-  for the child. **hard mark**: `hybrid-snapshot-max-retained-bytes`, the limit over the retained
+  for the child. **retained limit**: `hybrid-snapshot-max-retained-bytes`, the limit over the retained
   originals plus the main thread's queue, past which the hybrid save is aborted; the **queue
   bound**, `hybrid-snapshot-max-queued-bytes`, only makes the scan thread wait.
 - **small channel** / **big channel**: the two pipes to the child; BUFFER messages on the first,

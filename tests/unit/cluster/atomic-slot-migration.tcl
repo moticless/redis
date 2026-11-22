@@ -3735,10 +3735,10 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
             # The save runs over the three non-empty migrating slots only, with
             # the arena unmapped in its child.
-            assert_equal 1 [status [Rn 0] snap_save_in_progress]
-            assert_equal 3 [status [Rn 0] snap_save_dicts_total]
-            if {[status [Rn 0] snap_hybrid_arena_available] == 1} {
-                assert_equal 0 [status [Rn 0] snap_hybrid_arena_forkable]
+            assert_equal 1 [status [Rn 0] hybrid_snapshot_save_in_progress]
+            assert_equal 3 [status [Rn 0] hybrid_snapshot_save_dicts_total]
+            if {[status [Rn 0] hybrid_snapshot_arena_available] == 1} {
+                assert_equal 0 [status [Rn 0] hybrid_snapshot_arena_forkable]
             }
 
             # Writes during the transfer: one to a migrating slot (through the
@@ -3757,18 +3757,18 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
             # The save ended clean.
             wait_for_condition 200 50 {
-                [status [Rn 0] snap_save_in_progress] == 0
+                [status [Rn 0] hybrid_snapshot_save_in_progress] == 0
             } else {
                 fail "hybrid save still running after the migration"
             }
-            assert_equal 0 [status [Rn 0] snap_save_retained_bytes]
-            assert_equal 0 [status [Rn 0] snap_save_overlay_pending]
+            assert_equal 0 [status [Rn 0] hybrid_snapshot_save_retained_bytes]
+            assert_equal 0 [status [Rn 0] hybrid_snapshot_save_overlay_pending]
         }
 
         test "Cancelling a migration mid slot snapshot ends the hybrid save cleanly" {
             R 0 set [slot_key 101 c] keep
             set task_id [setup_slot_migration_with_delay 0 1 0 2 2 500000]
-            assert_equal 1 [status [Rn 0] snap_save_in_progress]
+            assert_equal 1 [status [Rn 0] hybrid_snapshot_save_in_progress]
             set marker [slot_key 0 c]
             R 0 set $marker keep-migrating
 
@@ -3783,12 +3783,12 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
             }
             R 0 config set rdb-key-save-delay 0
             wait_for_condition 200 50 {
-                [status [Rn 0] snap_save_in_progress] == 0 && [status [Rn 0] rdb_bgsave_in_progress] == 0
+                [status [Rn 0] hybrid_snapshot_save_in_progress] == 0 && [status [Rn 0] rdb_bgsave_in_progress] == 0
             } else {
                 fail "hybrid save did not end after the cancel"
             }
-            assert_equal 0 [status [Rn 0] snap_save_retained_bytes]
-            assert_equal 0 [status [Rn 0] snap_save_overlay_pending]
+            assert_equal 0 [status [Rn 0] hybrid_snapshot_save_retained_bytes]
+            assert_equal 0 [status [Rn 0] hybrid_snapshot_save_overlay_pending]
 
             # The source's keyspace is intact: the migrating and the other slot.
             assert_equal keep-migrating [R 0 get $marker]

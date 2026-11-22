@@ -467,11 +467,11 @@ void debugCommand(client *c) {
 #endif
 "OBJECT <key>",
 "    Show low level info about `key` and associated value.",
-"SNAP-PLACEMENT [<dbid>]",
+"HYBRID-SNAPSHOT PLACEMENT [<dbid>]",
 "    Hybrid snapshot: placement statistics of the keyspace (arena vs class).",
-"SNAP-DRIFT [<dbid>]",
+"HYBRID-SNAPSHOT DRIFT [<dbid>]",
 "    Hybrid snapshot: list up to 50 keys whose value placement disagrees with its class.",
-"SNAP-WINDOW-BUCKETS [<n>]",
+"HYBRID-SNAPSHOT WINDOW-BUCKETS [<n>]",
 "    Hybrid snapshot: get or set the number of buckets per scan-thread window.",
 "DROP-CLUSTER-PACKET-FILTER <packet-type>",
 "    Drop all packets that match the filtered type. Set to -1 allow all packets.",
@@ -688,7 +688,7 @@ NULL
         server.cluster_drop_packet_filter = packet_type;
         addReply(c,shared.ok);
     } else if (hybsnapDebugCommand(c)) {
-        /* SNAP-PLACEMENT, SNAP-DRIFT, SNAP-WINDOW-BUCKETS: replied by hybrid_snapshot.c */
+        /* HYBRID-SNAPSHOT PLACEMENT | DRIFT | WINDOW-BUCKETS: replied by hybrid_snapshot.c */
     } else if (!strcasecmp(c->argv[1]->ptr,"object") && c->argc == 3) {
         kvobj *kv;
         char *strenc;

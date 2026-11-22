@@ -234,27 +234,27 @@ def save_mode(r):
     if "bgsave-default-method" in cfg: return "valkey-" + cfg["bgsave-default-method"]
     return "fork"
 
-IMPL_STATS = ["snap_last_save_retained_peak", "snap_last_save_queued_peak", "snap_hard_mark_aborts", "snap_save_main_keys",
-              "snap_save_main_buckets", "snap_save_scan_stamped_keys", "snap_save_epoch_reallocs",
-              "snap_save_overlay_buckets", "snap_save_overlay_clones", "snap_save_inplace_writes",
+IMPL_STATS = ["hybrid_snapshot_last_save_retained_peak", "hybrid_snapshot_last_save_queued_peak", "hybrid_snapshot_retained_limit_aborts", "hybrid_snapshot_save_main_keys",
+              "snap_save_main_buckets", "hybrid_snapshot_save_scan_stamped_keys", "hybrid_snapshot_save_epoch_reallocs",
+              "hybrid_snapshot_save_overlay_buckets", "hybrid_snapshot_save_overlay_clones", "hybrid_snapshot_save_inplace_writes",
               "forkless_retained_peak", "forkless_snapshot_peak", "forkless_limit_aborts", "forkless_copied_values",
               "forkless_retained_strings", "forkless_priority_keys", "forkless_copy_usec", "forkless_reader_wait_usec",
               "rdb_last_bgsave_type"]
 
 # Counters of the save in progress (0 once it ends): wait_save keeps the last value seen during the save.
-LIVE_STATS = ["snap_save_main_keys", "snap_save_main_buckets", "snap_save_scan_stamped_keys", "snap_save_epoch_reallocs",
-              "snap_save_overlay_buckets", "snap_save_overlay_clones", "snap_save_inplace_writes",
-              "snap_save_scan_stalls", "snap_save_scan_stall_ms", "snap_save_sections",
-              "snap_save_section_open_ms", "snap_save_section_max_us", "snap_save_section_buckets", "snap_save_section_crossed"]
+LIVE_STATS = ["hybrid_snapshot_save_main_keys", "snap_save_main_buckets", "hybrid_snapshot_save_scan_stamped_keys", "hybrid_snapshot_save_epoch_reallocs",
+              "hybrid_snapshot_save_overlay_buckets", "hybrid_snapshot_save_overlay_clones", "hybrid_snapshot_save_inplace_writes",
+              "hybrid_snapshot_save_scan_stalls", "hybrid_snapshot_save_scan_stall_ms", "hybrid_snapshot_save_sections",
+              "hybrid_snapshot_save_section_open_ms", "hybrid_snapshot_save_section_max_us", "hybrid_snapshot_save_section_buckets", "hybrid_snapshot_save_section_crossed"]
 LIVE_SEEN = {}
 
 def wait_save(r, poll=0.02):
     LIVE_SEEN.clear(); t0 = time.time()
     while True:
         p = r.info("persistence")
-        if not p.get("rdb_bgsave_in_progress") and not p.get("snap_save_in_progress", 0): return time.time()
+        if not p.get("rdb_bgsave_in_progress") and not p.get("hybrid_snapshot_save_in_progress", 0): return time.time()
         # When the scan thread finished its last slot (the child may still be busy after it).
-        if "scan_done_s" not in LIVE_SEEN and p.get("snap_save_dicts_total") and p.get("snap_save_dicts_done") == p.get("snap_save_dicts_total"):
+        if "scan_done_s" not in LIVE_SEEN and p.get("hybrid_snapshot_save_dicts_total") and p.get("hybrid_snapshot_save_dicts_done") == p.get("hybrid_snapshot_save_dicts_total"):
             LIVE_SEEN["scan_done_s"] = round(time.time() - t0, 2)
         for k in LIVE_STATS:
             if k in p: LIVE_SEEN[k] = max(LIVE_SEEN.get(k, 0), p[k])
@@ -419,7 +419,7 @@ def run_cell(a, dataset, rate, est_save):
         t_child = None; started = False
         while True:
             p = r.info("persistence")
-            busy = p.get("rdb_bgsave_in_progress") or p.get("snap_save_in_progress", 0) or p.get("rdb_current_bgsave_type") not in (None, "none", "", 0)
+            busy = p.get("rdb_bgsave_in_progress") or p.get("hybrid_snapshot_save_in_progress", 0) or p.get("rdb_current_bgsave_type") not in (None, "none", "", 0)
             if busy: started = True
             elif started and t_child is None: t_child = time.time()
             m = r.info("memory"); mem_master_cob.append(m.get("mem_clients_slaves", 0))
@@ -439,7 +439,7 @@ def run_cell(a, dataset, rate, est_save):
         seen = {"busy": False, "t_child": None}
         def on_poll():
             p = r.info("persistence")
-            busy = p.get("rdb_bgsave_in_progress") or p.get("snap_save_in_progress", 0) or p.get("slot_migration_fork_in_progress", 0)
+            busy = p.get("rdb_bgsave_in_progress") or p.get("hybrid_snapshot_save_in_progress", 0) or p.get("slot_migration_fork_in_progress", 0)
             if busy: seen["busy"] = True
             elif seen["busy"] and seen["t_child"] is None: seen["t_child"] = time.time()
         m = asm_migrate(a.asm_flavor, r, a.asm_node.r, lo, hi, on_poll=on_poll)
@@ -466,8 +466,8 @@ def run_cell(a, dataset, rate, est_save):
                cpu_main_s=round((cpu1[0] - cpu0[0]) / tick, 2),
                cpu_threads_s=round(((cpu1[1] - cpu0[1]) - (cpu1[0] - cpu0[0])) / tick, 2),
                cpu_child_s=round(sampler.child_cpu / tick, 2),
-               snap_retained_peak_mb=round(p1.get("snap_last_save_retained_peak", 0) / 2**20, 1) if "snap_last_save_retained_peak" in p1 else None,
-               snap_hard_mark_aborts=p1.get("snap_hard_mark_aborts"),
+               snap_retained_peak_mb=round(p1.get("hybrid_snapshot_last_save_retained_peak", 0) / 2**20, 1) if "hybrid_snapshot_last_save_retained_peak" in p1 else None,
+               hybrid_snapshot_retained_limit_aborts=p1.get("hybrid_snapshot_retained_limit_aborts"),
                impl_stats=" ".join([f"{k}={LIVE_SEEN.get(k, p1[k])}" for k in IMPL_STATS if k in p1] + [f"{k}={v}" for k, v in LIVE_SEEN.items() if k not in IMPL_STATS]))
     row.update(sync)
     if sync.get("asm_cow_mb") is not None: row["cow_mb"] = sync["asm_cow_mb"]
@@ -511,7 +511,7 @@ COLUMNS = ["name", "ts", "sha", "hybrid", "mode", "dataset", "rate", "hot", "sha
            "save_sec", "status", "fork_ms", "extra_mem_peak_mb", "parent_growth_peak_mb", "child_pd_peak_mb", "abs_peak_mb", "cow_mb",
            "used_mem_growth_mb", "cpu_main_s", "cpu_threads_s", "cpu_child_s", "ping_p50_ms", "ping_p99_ms", "ping_max_ms",
            "cmd_events_ge20ms", "ops", "load_avg_ms", "load_p99_ms", "load_p999_ms", "load_max_ms", "stall_s", "target_missed",
-           "blocked_peak", "cpu_mhz_min", "cpu_mhz_avg", "temp_c_start", "temp_c_max", "cooled_s", "snap_retained_peak_mb", "snap_hard_mark_aborts", "impl_stats", "latency_events", "load_err",
+           "blocked_peak", "cpu_mhz_min", "cpu_mhz_avg", "temp_c_start", "temp_c_max", "cooled_s", "snap_retained_peak_mb", "hybrid_snapshot_retained_limit_aborts", "impl_stats", "latency_events", "load_err",
            "transfer_sec", "master_cob_peak_mb", "replica_buf_peak_mb", "replica_mem_growth_mb", "sync_full", "replica_dbsize_equal", "sync_err",
            "asm_slots", "asm_write_pause_ms", "asm_back_sec", "asm_dbsize_restored", "asm_err", "load_redirects"]
 

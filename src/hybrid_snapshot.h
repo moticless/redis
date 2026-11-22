@@ -7,121 +7,36 @@
  * GNU Affero General Public License v3 (AGPLv3).
  *
  *
- * WHAT IS HYBRID SNAPSHOT
- * -----------------------
- * A classic save forks the whole process: every page table is mapped at
- * fork() and every page the parent then writes triggers CoW. A hybrid
- * save (`hybrid-snapshot`, switchable at runtime; BGSAVE, full sync, AOF
- * rewrite and slot migration) keeps most of the keyspace out of the child.
- * Small values held in one allocation (string, listpack, intset), the kvobj
- * headers and the kvstore itself live in a dedicated jemalloc arena marked
- * MADV_DONTFORK, which the child never maps.
+ * HYBRID SNAPSHOT
+ * ---------------
+ * A fork-based save (`hybrid-snapshot`; BGSAVE, full sync, AOF rewrite, slot
+ * migration) that keeps most of the keyspace out of the child. Small values
+ * held in one allocation, the kvobj headers and the kvstore live in a jemalloc
+ * arena marked MADV_DONTFORK (the hybrid arena). A scan thread of the parent
+ * reads the keyspace in a fixed bucket order, serializes the small (NOFORK)
+ * values itself and sends the child a header copy of each big (FORK) key; the
+ * child serializes those from its own fork-instant memory and writes the output.
  *
- * The work splits by value: a background thread of the parent walks the
- * kvstore, serializes the small values itself and forwards serialization to
- * the child. For each big value it sends the child a copy of the key's header
- * and the child serializes the value from its own fork-instant memory. Fork
- * cost and copy-on-write follow the big values only.
+ * The thread publishes lo (every bucket position below it is read) and never
+ * reads at or past hi, which the main thread caps W buckets past lo while a
+ * write section is open. The zone of the bucket a command writes decides how:
+ *   behind  below lo      in place.
+ *   inside  in [lo, hi)   to a private copy of the bucket (the overlay,
+ *                         kvstore_overlay.h), written back once lo passes it.
+ *   ahead   hi and above  the main thread emits the key first, stamps it with
+ *                         the save's epoch (the thread skips it), then in place.
+ * So every fork-instant key is written exactly once and the main thread never
+ * waits.
  *
- *
- * HYBRID SNAPSHOT FLOW
- * --------------------
- * Without copy-on-write the parent must keep what the thread has not read yet
- * unchanged while commands keep writing. One save, step by step:
- *
- *   1. Freeze (the fork instant). The main thread installs its hooks on the
- *      keyspace stores (kvstoreOverlaySetHooks), takes a reference to every
- *      dict, stamps it with the save's generation and bumps the save epoch.
- *      Nothing is copied.
- *
- *   2. Fork. The child maps the FORK (big) values only; the hybrid arena is
- *      MADV_DONTFORK.
- *
- *   3. Scan. The scan background thread reads buckets in a fixed order. Every
- *      bucket has a position (db, dict, table, bucket, packed as one integer);
- *      the thread publishes lo, every position below it is read, and never
- *      reads at or past a limit hi the main thread sets. NOFORK keys go out in
- *      64 KB buffers (small channel), FORK keys as header copies (big channel);
- *      the child drains the small one first.
- *
- *   4. Write during the scan. The main thread touches the keyspace only
- *      inside a write section: opened by the first access to a frozen dict in
- *      an event loop iteration (a command, the expire cycle, a module timer),
- *      closed just before the event loop sleeps (beforeSleep, not when it is
- *      re-entered from a command that yields) and when a module thread
- *      releases the GIL. Opening one caps hi about W buckets past lo (default
- *      2048, DEBUG SNAP-WINDOW-BUCKETS). hi does not move inside a section:
- *      whatever a command, an EXEC or a script found ahead of the thread stays
- *      ahead, and nothing is written back, until the section closes. Outside
- *      sections the thread runs free. The zone of the written bucket decides
- *      the write:
- *        behind  below lo      already read: ordinary in-place write.
- *        inside  in [lo, hi)   the thread may be reading it: the write goes to
- *                              a private copy of the bucket (overlay),
- *                              installed once lo passes it; the originals stay
- *                              for the thread (kvstore_overlay.h).
- *        ahead   hi and above  not read yet: the main thread emits the key
- *                              first (NOFORK: DUMP to buffer; FORK: header
- *                              copy), stamps it with this save's epoch and
- *                              writes in place. The thread skips a key that
- *                              carries this save's epoch (emitted ahead, or
- *                              created after the fork instant); an epoch left
- *                              by an earlier save is older and does not count.
- *      So every fork-instant key is written exactly once, as at a classic
- *      fork, and the main thread never waits. The thread waits when it
- *      reaches hi, for the rest of that event loop iteration (it forwards the
- *      main thread's records while it waits), and once at the end for an open
- *      section to close. Encoding and memory ordering: hybrid_snapshot.c,
- *      "Scan positions".
- *
- *   5. Complete. A dict the thread has read gets its overlay written back and
- *      is released; the child exits after END and hybsnapOnChildEnd joins the
- *      thread.
- *
- *   6. Abort. Hard mark, FLUSHALL or a killed child: the thread is joined,
- *      every overlay written back, the previous dump kept. After a hard-mark
- *      abort a save to a file runs once more as the classic child.
- *
- * Memory during a save: the fork-instant originals replaced or deleted while
- * still pending (`hybrid-snapshot-max-retained-bytes`, the hard mark: the
- * hybrid save aborts above it) and the records queued for the child (`hybrid-snapshot-max-queued-bytes`,
- * the thread waits above it); INFO memory and persistence report both.
- * Always: up to 4 bytes per key for the save epoch (kvobjGetEpoch,
- * `hybrid-snapshot-epoch-prealloc`).
- *
- * OTHER FORKS
- * -----------
- * A module fork, the Lua debugger or a classic child needs the keyspace, so
- * the arena is made forkable around it (hybsnapArenaBeforeFork,
- * hybsnapArenaChildExited); a module fork that declares
- * REDISMODULE_FORK_NO_KEYSPACE is forked like the hybrid child (redisFork()
- * with REDIS_FORK_NO_KEYSPACE).
- *
- * ENTRY POINTS
- * ------------
  * rdbSaveBackground(), rdbSaveToSlavesSockets() and
- * rewriteAppendOnlyFileBackground() each ask first:
+ * rewriteAppendOnlyFileBackground() ask hybsnapSaveEligible() and, on yes, call
+ * one of the hybsnapStart*() functions below; otherwise they run the classic
+ * child, for which the arena is made forkable.
  *
- *   if (hybsnapSaveEligible(kind, req)) return hybsnapStartSaveBackground(...);
- *                                     // or hybsnapStartSaveToSlavesSockets(),
- *                                     //    hybsnapStartRewriteAofBackground()
- *
- * The check answers yes when the switch is on, the request has keyspace
- * content, the databases fit the scan positions (HYBSNAP_POS_ORD_BITS) and
- * every module has opted in (REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT); else
- * the caller runs the classic child, as it always does for functions-only
- * transfers and for the one save that follows a hard-mark abort. An atomic slot migration's slot snapshot is a hybrid save over the
- * migrating slots only, with RESTORE commands from DUMP payloads as records.
- *
- * RELATED FILES
- * --------------
- * hybrid_snapshot.c   the implementation (its head lists its sections) and the
- *                     unit tests (redis-server test hybrid_snapshot)
- * kvstore_overlay.h   the overlay: its contract and design; kvstore_overlay.c
- *                     its implementation
- * zmalloc.c           the arena
- *
- * Functions here are prefixed "hybsnap".
+ * The design, with its invariants, memory bounds, interactions and module
+ * contract: docs/hybrid-snapshot.md. Implementation: hybrid_snapshot.c (its
+ * head lists its sections; unit tests: redis-server test hybrid_snapshot),
+ * kvstore_overlay.c (the overlay), zmalloc.c (the arena).
  */
 
 #ifndef __HYBRID_SNAPSHOT_H
@@ -221,7 +136,7 @@ typedef enum hybsnapSaveKind {
  * serves this request (the start functions below), 0 when the caller runs the
  * classic child. Call it only when the save is about to start: a classic
  * answer given because the last hybrid save of this kind was aborted at the
- * hard mark is given once, the save after it is hybrid again. */
+ * retained limit is given once, the save after it is hybrid again. */
 int hybsnapSaveEligible(hybsnapSaveKind kind, int req);
 
 /* Start a hybrid snapshot, verify before hybsnapSaveEligible() */
@@ -245,7 +160,7 @@ void hybsnapSaveAbort(void);
 /* The one child-end hook, for every child type, before the type's done handler. */
 void hybsnapOnChildEnd(int exitcode, int bysignal);
 
-/* serverCron: act on a pending hard-mark abort, start the classic save that replaces an aborted one. */
+/* serverCron: act on a pending retained-limit abort, start the classic save that replaces an aborted one. */
 void hybsnapSaveCron(void);
 
 /* Read paths: is 'kv' a fork-instant original the save has not serialized yet (opens the command's write section). */
@@ -261,7 +176,7 @@ int hybsnapKvobjIsWritable(redisDb *db, kvobj *kv);
 
 /* ---- Observability -------------------------------------------------------- */
 
-/* INFO memory / persistence fields, DEBUG SNAP-* (1 when handled), the INFO sections safe in the hybrid child (else NULL). */
+/* INFO memory / persistence fields, DEBUG HYBRID-SNAPSHOT (1 when handled), the INFO sections safe in the hybrid child (else NULL). */
 sds hybsnapInfoMemory(sds info);
 sds hybsnapInfoPersistence(sds info);
 int hybsnapDebugCommand(struct client *c);

@@ -1,9 +1,9 @@
 /*
  * hybrid_snapshot.c - Hybrid snapshot: the implementation.
  *
- * The design overview (value classes, one save end to end, the window
- * and write sections, memory, entry points) is the comment at the top of
- * hybrid_snapshot.h. This file keeps the implementation details next to
+ * The design (value classes, one save end to end, invariants, the window and
+ * write sections, memory, entry points) is docs/hybrid-snapshot.md; the comment
+ * at the top of hybrid_snapshot.h is its summary. This file keeps the implementation details next to
  * the code they describe; each section below opens with its own.
  *
  * Sections, in order:
@@ -106,7 +106,7 @@ typedef void (hybsnapScanDictDoneFn)(void *privdata, int store_idx, int didx, in
 typedef void (hybsnapScanThreadDoneFn)(void *privdata, int aborted);
 typedef struct hybsnapSave hybsnapSave;
 
-/* Keyspace placement statistics (DEBUG SNAP-PLACEMENT, SNAP-DRIFT). */
+/* Keyspace placement statistics (DEBUG HYBRID-SNAPSHOT PLACEMENT, DRIFT). */
 typedef struct hybsnapPlacementStats {
     int64_t keys;
     int64_t headers_in_arena;        /* every kvobj header should be here */
@@ -271,9 +271,9 @@ struct hybsnapSave {
     int has_rsi;
     int ae_registered;
     int aborted;               /* hybsnapSaveAbort() ran; waiting for the child to exit */
-    int hard_mark_hit;         /* retained bytes passed the configured maximum */
+    int retained_limit_hit;         /* retained bytes passed the configured maximum */
     redisAtomic int scan_failed;   /* the scan thread stopped the save for a failure of its own */
-    int failed;                /* a defined failure of ours (hard mark): report status err */
+    int failed;                /* a defined failure of ours (retained limit): report status err */
     size_t retained_bytes;     /* originals kept alive by the overlay (main thread) */
     size_t retained_peak;
     redisAtomic int key_save_delay;   /* rdb-key-save-delay, copied for the scan thread */
@@ -395,7 +395,7 @@ static void hybsnapScanProgress(hybsnapScanCtx *ctx, long *dicts_total, long *di
 
 /* Every guard or funnel hook (main thread, or a module thread holding the GIL): the first opens the section and caps the thread, later ones find it open (hi does not move inside a section). */
 static void hybsnapSectionOpen(void);
-/* The window size W, buckets per write section (DEBUG SNAP-WINDOW-BUCKETS; tests). */
+/* The window size W, buckets per write section (DEBUG hybrid-snapshot WINDOW-BUCKETS; tests). */
 static void hybsnapSetWindowBuckets(unsigned long n);
 static unsigned long hybsnapGetWindowBuckets(void);
 
@@ -483,7 +483,7 @@ void hybsnapArenaInit(void) {
 #endif
 }
 
-/* ---- Fork visibility of the arena (see hybrid_snapshot.h) ---------------------- */
+/* ---- Fork visibility of the arena (docs/hybrid-snapshot.md, section 6) ---------- */
 
 static int hybsnap_arena_fallback = 0;        /* flipped forkable for a non-hybrid child, flip back on reap */
 static int hybsnap_child_no_keyspace = 0;     /* Is this process is a child forked without hybrid arena */
@@ -666,12 +666,12 @@ static inline int hybsnapValueIsInline(int type, int encoding) {
 }
 
 /* Placement policy: HYBSNAP_NOFORK iff the encoding qualifies and the value's
- * allocation is at most save-small-max-bytes (INT/EMBSTR values have no
+ * allocation is at most hybrid-snapshot-small-max-bytes (INT/EMBSTR values have no
  * separate allocation and are always HYBSNAP_NOFORK). */
 static hybsnapValueClass hybsnapClassify(int type, int encoding, size_t alloc_bytes) {
     if (!hybsnapEncodingIsNoforkClass(type, encoding)) return HYBSNAP_FORK;
     if (hybsnapValueIsInline(type, encoding)) return HYBSNAP_NOFORK;
-    return alloc_bytes <= server.save_small_max_bytes ? HYBSNAP_NOFORK : HYBSNAP_FORK;
+    return alloc_bytes <= server.hybrid_snapshot_small_max_bytes ? HYBSNAP_NOFORK : HYBSNAP_FORK;
 }
 
 /* The single value allocation of a single-allocation value (the sds
@@ -987,7 +987,7 @@ void hybsnapValueDetachFromArena(robj *o) {
 }
 
 /* Reply with up to 'limit' keys whose value placement disagrees with its
- * class: "key type encoding drift" per entry (test aid, DEBUG SNAP-DRIFT). */
+ * class: "key type encoding drift" per entry (test aid, DEBUG hybrid-snapshot DRIFT). */
 static void hybsnapPlacementDriftReply(client *c, redisDb *db, int limit) {
     kvstoreIterator kvs_it;
     dictEntry *de;
@@ -1090,7 +1090,7 @@ static void hybsnapPlacementScan(redisDb *db, hybsnapPlacementStats *st) {
  * save layer plugs in through the dispatch, dict-done, window-done and
  * store-done callbacks.
  *
- * Reading contract: the window of hybrid_snapshot.h (behind lo in place,
+ * Reading contract: the three zones of hybrid_snapshot.h (behind lo in place,
  * [lo, hi) through the overlay, hi and beyond emit-ahead). Beyond it: a
  * dict's layout is paused before hi may pass it; a dict beyond hi may grow
  * and shrink (what was emitted ahead is in the keys' epochs). The thread reads the
@@ -1105,7 +1105,7 @@ static void hybsnapPlacementScan(redisDb *db, hybsnapPlacementStats *st) {
  */
 
 
-/* ---- Scan positions, the window and write sections (see hybrid_snapshot.h) ---- */
+/* ---- Scan positions, the window and write sections (docs/hybrid-snapshot.md, section 4) ---- */
 
 static unsigned long hybsnap_window_buckets = HYBSNAP_WINDOW_BUCKETS_DEFAULT;
 static void hybsnapSetWindowBuckets(unsigned long n) { hybsnap_window_buckets = n ? n : 1; }
@@ -1137,7 +1137,7 @@ static inline hybsnapDictState hybsnapDictStateOf(hybsnapScanCtx *ctx, dict *d);
  * room for the thread's batch and lookahead when W is tiny. */
 #define HYBSNAP_INDEX_MIN_SLOTS 1024
 
-/* The window (hybrid_snapshot.h). Here:
+/* The window (docs/hybrid-snapshot.md, section 4, "The window"). Here:
  * cur is the last position of the batch the thread reads next (its prefetch
  * lookahead included), lo is stored after every bucket. hi is capped by
  * hybsnapWindowCap at section open and does not move until the section
@@ -1268,7 +1268,7 @@ static uint64_t hybsnapScanReach(hybsnapScanCtx *ctx, uint64_t p, uint64_t last)
             else usleep(20);
             /* A long section (EXEC, a script, a busy event loop iteration)
              * keeps emitting ahead: forward what the main thread queued, about
-             * once a millisecond, so its queue does not grow to the hard mark
+             * once a millisecond, so its queue does not grow to the retained limit
              * while we wait here. */
             if (spins % 64 == 0 && ctx->window_done) ctx->window_done(ctx->privdata);
             hi = __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST);
@@ -1301,7 +1301,7 @@ static void hybsnapScanQuiesce(hybsnapScanCtx *ctx) {
     }
 }
 
-/* Write sections (hybrid_snapshot.h, "The window"). Opened by the first
+/* Write sections (docs/hybrid-snapshot.md, section 4, "The window"). Opened by the first
  * guard or funnel hook after the last close, reads included: caps the thread
  * (hybsnapWindowCap). hi does not move inside the section.
  * hybsnapSectionClose writes back the overlayed buckets the thread has passed
@@ -1523,7 +1523,7 @@ static void hybsnapScanSetOverlay(hybsnapScanCtx *ctx, const kvstoreOverlayHooks
 }
 
 static uint64_t hybsnap_scan_gen = 0;   /* generation of the last scan context created */
-static long hybsnap_stat_detached_dicts = 0;   /* table dicts freed by a save, across saves (INFO snap_detached_dicts) */
+static long hybsnap_stat_detached_dicts = 0;   /* table dicts freed by a save, across saves (INFO hybrid_snapshot_detached_dicts) */
 
 /* Create a scan over 'num_stores' kvstores (normally one per db: db->keys).
  * Nothing is frozen or started until hybsnapScanFreeze() and
@@ -1831,7 +1831,7 @@ static void hybsnapScanPublishScanned(hybsnapScanCtx *ctx, int s, int didx, dict
 
 static void *hybsnapScanThreadMain(void *arg) {
     hybsnapScanCtx *ctx = arg;
-    redis_set_thread_title("snap_scan");
+    redis_set_thread_title("hybsnap_scan");
     makeThreadKillable();
     /* Block SIGALRM so only the main thread receives the watchdog signal (as bio.c does). */
     sigset_t sigset;
@@ -2134,7 +2134,7 @@ int hybsnapSaveIsInProgress(void) {
 
 /* Bytes the overlay currently keeps alive for the running save (replaced or
  * deleted originals); the peak of the last completed save and the
- * hard-mark abort counter are reported next to it. */
+ * retained-limit abort counter are reported next to it. */
 static size_t hybsnapSaveRetainedBytes(void) { return hybsnap_save ? hybsnap_save->retained_bytes : 0; }
 static size_t hybsnapSaveLastRetainedPeak(void) { return hybsnap_last_retained_peak; }
 /* Fork-instant dicts their store let go of (freed, flushed, moved out by a
@@ -2192,10 +2192,10 @@ sds hybsnapInfoMemory(sds info) {
         "allocator_active_hybrid_arena:%zu\r\n", server.cron_malloc_stats.hybrid_arena_active,
         "allocator_resident_hybrid_arena:%zu\r\n", server.cron_malloc_stats.hybrid_arena_resident,
         "allocator_frag_bytes_hybrid_arena:%zu\r\n", server.cron_malloc_stats.hybrid_arena_frag_smallbins_bytes,
-        "snap_hybrid_arena_available:%d\r\n", hybsnapArenaExists(),
-        "snap_hybrid_arena_forkable:%d\r\n", hybsnapArenaIsForkable(),
-        "snap_hybrid_arena_va_reserved:%zu\r\n", hybsnapArenaVaReserved(),
-        "snap_hybrid_arena_va_used:%zu\r\n", hybsnapArenaVaUsed()));
+        "hybrid_snapshot_arena_available:%d\r\n", hybsnapArenaExists(),
+        "hybrid_snapshot_arena_forkable:%d\r\n", hybsnapArenaIsForkable(),
+        "hybrid_snapshot_arena_va_reserved:%zu\r\n", hybsnapArenaVaReserved(),
+        "hybrid_snapshot_arena_va_used:%zu\r\n", hybsnapArenaVaUsed()));
 }
 
 /* current_save_keys_processed during a hybrid save: the child sees only the
@@ -2219,39 +2219,39 @@ sds hybsnapInfoPersistence(sds info) {
     int64_t stalls, stall_us;
     hybsnapScanWindowStats(hybsnap_save ? hybsnap_save->scan : NULL, &stalls, &stall_us);
     return sdscatprintf(info, FMTARGS(
-        "snap_save_in_progress:%d\r\n", hybsnapSaveIsInProgress(),
-        "snap_save_dicts_total:%ld\r\n", dicts_total,
-        "snap_save_dicts_done:%ld\r\n", dicts_done,
-        "snap_save_keys_nofork:%" PRId64 "\r\n", keys_nofork,
-        "snap_save_keys_fork:%" PRId64 "\r\n", keys_fork,
-        "snap_save_bytes_sent:%" PRId64 "\r\n", bytes_sent,
-        "snap_save_retained_bytes:%zu\r\n", hybsnapSaveRetainedBytes(),
-        "snap_save_overlay_pending:%ld\r\n", hybsnapSaveOverlayPending(),
-        "snap_save_overlay_buckets:%lld\r\n", os.buckets,
-        "snap_save_overlay_clones:%lld\r\n", os.clones,
-        "snap_save_overlay_peak_buckets:%ld\r\n", os.peak,
-        "snap_save_overlay_paused_ms:%lld\r\n", os.paused_us / 1000,
-        "snap_save_scan_stalls:%" PRId64 "\r\n", stalls,
-        "snap_save_scan_stall_ms:%" PRId64 "\r\n", stall_us / 1000,
-        "snap_save_sections:%" PRId64 "\r\n", hybsnap_sec.sections,
-        "snap_save_section_open_ms:%" PRId64 "\r\n", hybsnap_sec.open_us / 1000,
-        "snap_save_section_max_us:%" PRId64 "\r\n", hybsnap_sec.max_us,
-        "snap_save_section_buckets:%" PRId64 "\r\n", hybsnap_sec.buckets,
-        "snap_save_section_crossed:%" PRId64 "\r\n", hybsnap_sec.crossed,
-        "snap_last_save_retained_peak:%zu\r\n", hybsnapSaveLastRetainedPeak(),
-        "snap_save_queued_bytes:%zu\r\n", hybsnapSaveQueuedBytes(),
-        "snap_last_save_queued_peak:%zu\r\n", hybsnapSaveLastQueuedPeak(),
-        "snap_detached_dicts:%ld\r\n", hybsnapSaveDetachedDicts(),
-        "snap_save_main_keys:%" PRId64 "\r\n", hybsnapSaveMainKeys(),
-        "snap_save_scan_stamped_keys:%" PRId64 "\r\n", hybsnapSaveKeysStamped(),
-        "snap_save_epoch_reallocs:%" PRId64 "\r\n", hybsnapSaveEpochReallocs(),
-        "snap_hard_mark_aborts:%lld\r\n", server.stat_hybsnap_hard_mark_aborts,
-        "snap_hard_mark_fallbacks:%lld\r\n", server.stat_hybsnap_hard_mark_fallbacks,
-        "snap_saves:%lld\r\n", server.stat_hybsnap_saves,
-        "snap_hybrid_blocked_by:%s\r\n", moduleHybridSnapshotBlockedBy(),
-        "snap_save_inplace_writes:%" PRId64 "\r\n", hybsnapSaveInplaceWrites(),
-        "snap_last_save_inplace_writes:%" PRId64 "\r\n", hybsnapSaveLastInplaceWrites(),
-        "snap_inplace_writes_total:%lld\r\n", server.stat_hybsnap_inplace_writes));
+        "hybrid_snapshot_save_in_progress:%d\r\n", hybsnapSaveIsInProgress(),
+        "hybrid_snapshot_save_dicts_total:%ld\r\n", dicts_total,
+        "hybrid_snapshot_save_dicts_done:%ld\r\n", dicts_done,
+        "hybrid_snapshot_save_keys_nofork:%" PRId64 "\r\n", keys_nofork,
+        "hybrid_snapshot_save_keys_fork:%" PRId64 "\r\n", keys_fork,
+        "hybrid_snapshot_save_bytes_sent:%" PRId64 "\r\n", bytes_sent,
+        "hybrid_snapshot_save_retained_bytes:%zu\r\n", hybsnapSaveRetainedBytes(),
+        "hybrid_snapshot_save_overlay_pending:%ld\r\n", hybsnapSaveOverlayPending(),
+        "hybrid_snapshot_save_overlay_buckets:%lld\r\n", os.buckets,
+        "hybrid_snapshot_save_overlay_clones:%lld\r\n", os.clones,
+        "hybrid_snapshot_save_overlay_peak_buckets:%ld\r\n", os.peak,
+        "hybrid_snapshot_save_overlay_paused_ms:%lld\r\n", os.paused_us / 1000,
+        "hybrid_snapshot_save_scan_stalls:%" PRId64 "\r\n", stalls,
+        "hybrid_snapshot_save_scan_stall_ms:%" PRId64 "\r\n", stall_us / 1000,
+        "hybrid_snapshot_save_sections:%" PRId64 "\r\n", hybsnap_sec.sections,
+        "hybrid_snapshot_save_section_open_ms:%" PRId64 "\r\n", hybsnap_sec.open_us / 1000,
+        "hybrid_snapshot_save_section_max_us:%" PRId64 "\r\n", hybsnap_sec.max_us,
+        "hybrid_snapshot_save_section_buckets:%" PRId64 "\r\n", hybsnap_sec.buckets,
+        "hybrid_snapshot_save_section_crossed:%" PRId64 "\r\n", hybsnap_sec.crossed,
+        "hybrid_snapshot_last_save_retained_peak:%zu\r\n", hybsnapSaveLastRetainedPeak(),
+        "hybrid_snapshot_save_queued_bytes:%zu\r\n", hybsnapSaveQueuedBytes(),
+        "hybrid_snapshot_last_save_queued_peak:%zu\r\n", hybsnapSaveLastQueuedPeak(),
+        "hybrid_snapshot_detached_dicts:%ld\r\n", hybsnapSaveDetachedDicts(),
+        "hybrid_snapshot_save_main_keys:%" PRId64 "\r\n", hybsnapSaveMainKeys(),
+        "hybrid_snapshot_save_scan_stamped_keys:%" PRId64 "\r\n", hybsnapSaveKeysStamped(),
+        "hybrid_snapshot_save_epoch_reallocs:%" PRId64 "\r\n", hybsnapSaveEpochReallocs(),
+        "hybrid_snapshot_retained_limit_aborts:%lld\r\n", server.stat_hybhybrid_snapshot_retained_limit_aborts,
+        "hybrid_snapshot_retained_limit_fallbacks:%lld\r\n", server.stat_hybhybrid_snapshot_retained_limit_fallbacks,
+        "hybrid_snapshot_saves:%lld\r\n", server.stat_hybsnap_saves,
+        "hybrid_snapshot_blocked_by:%s\r\n", moduleHybridSnapshotBlockedBy(),
+        "hybrid_snapshot_save_inplace_writes:%" PRId64 "\r\n", hybsnapSaveInplaceWrites(),
+        "hybrid_snapshot_last_save_inplace_writes:%" PRId64 "\r\n", hybsnapSaveLastInplaceWrites(),
+        "hybrid_snapshot_inplace_writes_total:%lld\r\n", server.stat_hybsnap_inplace_writes));
 }
 
 /* The INFO sections a crash report may generate inside a child forked without
@@ -2265,9 +2265,9 @@ const char *const *hybsnapCrashReportInfoSections(void) {
 }
 
 static redisDb *hybsnapDebugDbArg(client *c) {
-    if (c->argc == 2) return c->db;
+    if (c->argc == 3) return c->db;
     long long dbid;   /* getLongLongFromObjectOrReply */
-    if (getLongLongFromObjectOrReply(c, c->argv[2], &dbid, NULL) != C_OK) return NULL;
+    if (getLongLongFromObjectOrReply(c, c->argv[3], &dbid, NULL) != C_OK) return NULL;
     if (dbid < 0 || dbid >= server.dbnum) {
         addReplyError(c, "Out of range database");
         return NULL;
@@ -2275,11 +2275,16 @@ static redisDb *hybsnapDebugDbArg(client *c) {
     return &server.db[dbid];
 }
 
-/* DEBUG SNAP-PLACEMENT [dbid] | SNAP-DRIFT [dbid] | SNAP-WINDOW-BUCKETS [n].
- * Returns 1 when the subcommand was one of these (and replied), 0 otherwise. */
+/* DEBUG HYBRID-SNAPSHOT PLACEMENT [dbid] | DRIFT [dbid] | WINDOW-BUCKETS [n].
+ * Returns 1 when the command was DEBUG HYBRID-SNAPSHOT (and replied), 0 otherwise. */
 int hybsnapDebugCommand(client *c) {
-    const char *sub = c->argv[1]->ptr;
-    if (!strcasecmp(sub, "snap-placement") && (c->argc == 2 || c->argc == 3)) {
+    if (strcasecmp(c->argv[1]->ptr, "hybrid-snapshot")) return 0;
+    if (c->argc != 3 && c->argc != 4) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return 1;
+    }
+    const char *sub = c->argv[2]->ptr;
+    if (!strcasecmp(sub, "placement")) {
         redisDb *db = hybsnapDebugDbArg(c);
         if (!db) return 1;
         hybsnapPlacementStats st;
@@ -2298,15 +2303,15 @@ int hybsnapDebugCommand(client *c) {
         addReplyBulkCString(c, "violations"); addReplyLongLong(c, st.violations);
         return 1;
     }
-    if (!strcasecmp(sub, "snap-drift") && (c->argc == 2 || c->argc == 3)) {
+    if (!strcasecmp(sub, "drift")) {
         redisDb *db = hybsnapDebugDbArg(c);
         if (db) hybsnapPlacementDriftReply(c, db, 50);
         return 1;
     }
-    if (!strcasecmp(sub, "snap-window-buckets") && (c->argc == 2 || c->argc == 3)) {
-        if (c->argc == 3) {
+    if (!strcasecmp(sub, "window-buckets")) {
+        if (c->argc == 4) {
             long long n;   /* getLongLongFromObjectOrReply */
-            if (getLongLongFromObjectOrReply(c, c->argv[2], &n, NULL) != C_OK) return 1;
+            if (getLongLongFromObjectOrReply(c, c->argv[3], &n, NULL) != C_OK) return 1;
             if (n < 1 || n > HYBSNAP_WINDOW_BUCKETS_MAX) {
                 addReplyError(c, "Out of range");
                 return 1;
@@ -2316,7 +2321,8 @@ int hybsnapDebugCommand(client *c) {
         addReplyLongLong(c, (int64_t)hybsnapGetWindowBuckets());
         return 1;
     }
-    return 0;
+    addReplyErrorObject(c, shared.syntaxerr);
+    return 1;
 }
 
 /* ---- Bucket position and main-thread emission (emit-ahead) ---- */
@@ -2719,16 +2725,16 @@ static size_t hybsnapOriginalRetainedBytes(kvobj *orig, int value_shared) {
 }
 
 /* Main thread, from the overlay clone callback: account a retained original
- * and arm the hard-mark abort. The abort itself runs from hybsnapSaveCron():
+ * and arm the retained-limit abort. The abort itself runs from hybsnapSaveCron():
  * we are inside a keyspace write here and the overlay must stay intact. */
 static void hybsnapSaveRetainedAdd(kvobj *orig, int value_shared) {
     if (!hybsnap_save || hybsnap_save->aborted) return;
     hybsnapSave *sv = hybsnap_save;
     sv->retained_bytes += hybsnapOriginalRetainedBytes(orig, value_shared);
     if (sv->retained_bytes > sv->retained_peak) sv->retained_peak = sv->retained_bytes;
-    if (server.hybrid_snapshot_max_retained_bytes && !sv->hard_mark_hit &&
+    if (server.hybrid_snapshot_max_retained_bytes && !sv->retained_limit_hit &&
         sv->retained_bytes > server.hybrid_snapshot_max_retained_bytes) {
-        sv->hard_mark_hit = 1;
+        sv->retained_limit_hit = 1;
         serverLog(LL_WARNING, "Hybrid snapshot: overlay retains %zu bytes, past hybrid-snapshot-max-retained-bytes (%zu): aborting the save",
                   sv->retained_bytes, server.hybrid_snapshot_max_retained_bytes);
     }
@@ -2740,8 +2746,8 @@ static void hybsnapSaveRetainedSub(kvobj *orig, int value_shared) {
     hybsnap_save->retained_bytes = n > hybsnap_save->retained_bytes ? 0 : hybsnap_save->retained_bytes - n;
 }
 
-/* The hard-mark fallback. A hybrid save to a file (RDB or AOF base) that was
- * aborted at the hard mark is not a failed save: the same save runs once more
+/* The retained-limit fallback. A hybrid save to a file (RDB or AOF base) that was
+ * aborted at the retained limit is not a failed save: the same save runs once more
  * as the classic fork child, which holds nothing in the parent and so cannot
  * hit the mark (it pays copy-on-write instead, what the save cost before this
  * feature). hybsnapOnChildEnd() records the kind; the next save of that kind
@@ -2754,14 +2760,14 @@ static int hybsnap_fallback = HYBSNAP_FALLBACK_NONE;   /* hybsnapSaveKind whose 
 static int hybsnap_fallback_start = 0;                 /* and hybsnapSaveCron() starts it */
 
 /* hybsnapSaveEligible(): 1 when the last hybrid save of this kind was aborted
- * at the hard mark, so this one runs as the classic child. Consumes the
+ * at the retained limit, so this one runs as the classic child. Consumes the
  * request. */
 static int hybsnapTakeClassicFallback(hybsnapSaveKind kind) {
     if (hybsnap_fallback != (int)kind) return 0;
     hybsnap_fallback = HYBSNAP_FALLBACK_NONE;
     hybsnap_fallback_start = 0;
-    server.stat_hybsnap_hard_mark_fallbacks++;
-    serverLog(LL_NOTICE, "Hybrid snapshot: the last %s was aborted at the hard mark, this one runs as the classic fork child",
+    server.stat_hybhybrid_snapshot_retained_limit_fallbacks++;
+    serverLog(LL_NOTICE, "Hybrid snapshot: the last %s was aborted at the retained limit, this one runs as the classic fork child",
               kind == HYBSNAP_SAVE_AOF ? "AOF rewrite" : "BGSAVE");
     return 1;
 }
@@ -2782,7 +2788,7 @@ static void hybsnapFallbackStart(void) {
 }
 
 /* Main thread, serverCron: start a pending classic fallback, write back the
- * buckets the thread has passed, abort at the hard mark. */
+ * buckets the thread has passed, abort at the retained limit. */
 void hybsnapSaveCron(void) {
     if (hybsnap_fallback_start && !hybsnap_save && !hasActiveChildProcess() && !backupIsInProgress())
         hybsnapFallbackStart();
@@ -2803,16 +2809,16 @@ void hybsnapSaveCron(void) {
      * the scan thread's queue waits for the child instead of growing. */
     size_t all_queued = hybsnapSaveQueuedBytes();
     if (sv->retained_bytes + all_queued > sv->retained_peak) sv->retained_peak = sv->retained_bytes + all_queued;
-    if (server.hybrid_snapshot_max_retained_bytes && !sv->hard_mark_hit) {
+    if (server.hybrid_snapshot_max_retained_bytes && !sv->retained_limit_hit) {
         if (sv->retained_bytes + queued > server.hybrid_snapshot_max_retained_bytes) {
-            sv->hard_mark_hit = 1;
+            sv->retained_limit_hit = 1;
             serverLog(LL_WARNING, "Hybrid snapshot: %zu bytes retained plus %zu queued for the child, past hybrid-snapshot-max-retained-bytes (%zu): aborting the save",
                       sv->retained_bytes, queued, server.hybrid_snapshot_max_retained_bytes);
         }
     }
-    if (!sv->hard_mark_hit) return;
+    if (!sv->retained_limit_hit) return;
     hybsnap_save->failed = 1;
-    server.stat_hybsnap_hard_mark_aborts++;
+    server.stat_hybhybrid_snapshot_retained_limit_aborts++;
     killRDBChild();   /* -> hybsnapSaveAbort(): writes the overlays back; the done handler releases */
 }
 
@@ -2961,7 +2967,7 @@ static void hybsnapOutClear(hybsnapSave *sv) {
 /* Scan thread: queue a complete message (header + payload in 'm', owned by
  * the queue from here on) on its channel and push the pipes. Past the bound
  * the thread waits for the child rather than growing further; it never aborts
- * for that (the main-thread hard mark covers what the main thread retains and
+ * for that (the main-thread retained limit covers what the main thread retains and
  * queues). A broken pipe (child gone) aborts the scan. */
 static int hybsnapOutEnqueue(hybsnapSave *sv, sds m, uint32_t type) {
     size_t n = sdslen(m);
@@ -3727,7 +3733,7 @@ int hybsnapStartRewriteAofBackground(void) {
  * keyspace content (functions-only transfers keep the classic child) and every
  * relevant module has opted in (a blocking module is logged once); 0 when the
  * caller must run the classic child, which includes the one save that follows
- * a hybrid save of the same kind aborted at the hard mark. Not a pure query
+ * a hybrid save of the same kind aborted at the retained limit. Not a pure query
  * for that reason: the caller starts the save right after asking. */
 int hybsnapSaveEligible(hybsnapSaveKind kind, int req) {
     if (hybsnapTakeClassicFallback(kind)) return 0;
@@ -3919,7 +3925,7 @@ void hybsnapOnChildEnd(int exitcode, int bysignal) {
     if (sv->failed && !hybsnapToSockets(sv) && !(!bysignal && exitcode == 0)) {
         /* (A child that had finished cleanly when the mark was acted on left a
          * complete file: the done handler reports it, nothing to replace.)
-         * Our own defined failure (hard mark): the child was ended with the
+         * Our own defined failure (retained limit): the child was ended with the
          * whitelisted SIGUSR1, which the done handlers do not count as a
          * failure. Neither do we: the save runs again as the classic child
          * (see hybsnapSaveEligible). An automatic rewrite cannot loop
@@ -4630,7 +4636,7 @@ static void hybsnapScanTests(int accurate) {
 /* ---- Placement / range-aware allocator tests ---- */
 static void hybsnapPlacementTests(void) {
     if (!hybsnapArenaExists()) return;
-    server.save_small_max_bytes = 4096;
+    server.hybrid_snapshot_small_max_bytes = 4096;
 
     /* Generic allocator paths keep arena memory in the arena. */
     {

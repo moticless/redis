@@ -352,7 +352,7 @@ typedef uint64_t RedisModuleTimerID;
  * saves the module's data in a child process that has no keyspace mapped;
  * while a module that registers a data type, aux callbacks or such an event
  * handler is loaded without this flag, hybrid saves fall back to the stock
- * fork child (INFO snap_hybrid_blocked_by names it). In the hybrid child those
+ * fork child (INFO hybrid_snapshot_blocked_by names it). In the hybrid child those
  * APIs refuse (NULL / 0 / error) and log instead of faulting. The declaration
  * also covers: module-owned state keeps no pointer into Redis-owned key memory
  * (a RedisModule_StringDMA result, a RedisModuleKey) that a save callback
