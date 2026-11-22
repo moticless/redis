@@ -17,7 +17,8 @@
  * While a scan runs, the snapshot's hooks are installed on the store
  * (kvstoreOverlaySetHooks):
  *   guard    every access to a dict without an overlay asks it first; it may
- *            attach one. A dict with an overlay is "frozen".
+ *            attach one. The snapshot attaches an overlay only to a dict it froze
+ *            (holds as of the fork instant): "frozen dict" below is such a dict.
  *   prepare  before every structural write to a frozen dict: in place, or
  *            DEFER when the scan thread may be reading the bucket.
  *   overlay  on DEFER the bucket is "overlayed": its chain is duplicated, every
@@ -31,8 +32,8 @@
  * DEFER also reports the bucket's scan position (positions only grow along
  * the scan). On the owner thread kvstoreOverlayWriteBack(below) writes back every
  * bucket whose position is below 'below' (the snapshot no longer reads it),
- * and kvstoreOverlayRelease() writes back what is left of a dict and
- * unfreezes it once its scan is complete.
+ * and kvstoreOverlayRelease() writes back what is left of a dict and removes
+ * its overlay once its scan is complete.
  *
  * The overlay hangs off the dict's metadata (kvstoreDictMetaBase.ov). Dict
  * references (kvstore.h, kvstoreDictRetain) let a save keep reading a dict its
@@ -62,7 +63,7 @@
  *   origs   the dict's own chain at that slot, untouched: the originals.
  *
  * The dict's slot and chain are not written while the bucket is overlayed:
- * the scan thread reads them exactly as at the freeze. Only the main thread
+ * the scan thread reads them exactly as at the fork instant. Only the main thread
  * touches the overlay.
  *
  * The buckets are indexed by their place in the scan. One index serves the
@@ -73,12 +74,12 @@
  * reads (table 0 from rehashidx, then table 1; stable while paused). So the
  * buckets the scan reads one after the other take slots one after the other,
  * and the buckets alive at once (those the scan is on, within a couple of
- * credit windows: the snapshot writes back the passed ones before it lets the
+ * windows: the snapshot writes back the passed ones before it lets the
  * scan further) fit the ring with room to spare. A slot chains the buckets
  * that share it, so a collision costs a compare, never an answer. Lookup is
  * one slot, one load, one compare. Each overlay also keeps the list of its
  * buckets, for its release and enumeration; a bitmap of the slots in use
- * keeps the drain to the buckets there are.
+ * keeps the write-back to the buckets there are.
  *
  * LIFECYCLE
  * ---------
@@ -93,13 +94,14 @@
  *          (pausedExpandAllowed): table 0 keeps its buckets, a key added to
  *          one before stays there (kvstoreOverlayKeyBucket). Logical key
  *          counts are kept as it goes.
- * drain    the write-back of a bucket: the duplicate becomes the slot's
+ * write-back
+ *          of a bucket: the duplicate becomes the slot's
  *          chain, the originals are released through 'free_orig' and the
  *          original chain's nodes are freed. Rehash and auto-resize resume
  *          with a dict's last overlayed bucket.
- * release  kvstoreOverlayRelease drains what is left and the overlay goes.
+ * release  kvstoreOverlayRelease writes back what is left and the overlay goes.
  * detach   a dict that leaves its store while frozen (freed, emptied, moved)
- *          takes its overlay along; its buckets drain like any others and the
+ *          takes its overlay along; its buckets are written back like any others and the
  *          save releases the overlay later wherever the dict is.
  */
 
@@ -118,7 +120,7 @@ typedef void (kvstoreOverlayFreeOrigFn)(void *privdata, int didx, void *orig);
 /* Start of every main-thread write on a frozen dict, and of every access through an attached overlay (optional). */
 typedef void (kvstoreOverlayEnterFn)(void *privdata);
 /* Before a structural write of 'key': may the frozen chain be written in place; on DEFER, the bucket's scan position
- * (the drain writes it back once the scan is past it). Optional: absent = DEFER at position 0. */
+ * (the write-back happens once the scan is past it). Optional: absent = DEFER at position 0. */
 typedef enum kvstoreOverlayPrepareResult {
     KVSTORE_OVERLAY_DEFER   = 0,   /* the scan thread is reading the bucket: the write goes to the bucket's duplicate */
     KVSTORE_OVERLAY_INPLACE = 1,   /* the snapshot holds the bucket (or just emitted it): write in place */

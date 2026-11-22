@@ -1,7 +1,7 @@
 /*
  * hybrid_snapshot.c - Hybrid snapshot: the implementation.
  *
- * The design overview (value classes, one save end to end, the credit window
+ * The design overview (value classes, one save end to end, the window
  * and write sections, memory, entry points) is the comment at the top of
  * hybrid_snapshot.h. This file keeps the implementation details next to
  * the code they describe; each section below opens with its own.
@@ -10,7 +10,7 @@
  *   - fork visibility of the arena;
  *   - classification and placement;
  *   - clone-on-write for the keyspace overlay;
- *   - the scan engine: scan positions, the credit window and write sections,
+ *   - the scan engine: scan positions, the window and write sections,
  *     per-dict save state, save epochs, the thread;
  *   - the save: INFO/DEBUG, bucket position and emit-ahead, stores versus
  *     dbs, the outbound queue to the child;
@@ -43,7 +43,7 @@
 
 /* ---- Constants -------------------------------------------------------- */
 
-/* Slot (dict) states, monotonic; the save holds the slot until DONE. The
+/* Dict states, monotonic; the save holds the dict until DONE. The
  * order is relied on (st >= HYBSNAP_DICT_SCANNED: the thread is finished with
  * it); stored in the low byte of the dict's word (HYBSNAP_WORD). */
 typedef enum hybsnapDictState {
@@ -53,7 +53,7 @@ typedef enum hybsnapDictState {
     HYBSNAP_DICT_DONE     = 3,   /* Completed by the main thread: overlay written back, dict unfrozen. */
 } hybsnapDictState;
 
-/* The thread's credit W (buckets per write section); per-dict word: save generation and slot state. */
+/* The window size W (buckets per write section); per-dict word: save generation and dict state. */
 #define HYBSNAP_WINDOW_BUCKETS_DEFAULT 2048
 #define HYBSNAP_WINDOW_BUCKETS_MAX 65536   /* overlay windows are W rounded up to a power of two: an array of that many buckets each */
 #ifndef HYBSNAP_SCAN_PREFETCH2
@@ -98,11 +98,11 @@ typedef enum hybsnapDrainMode {
 /* ---- Types ------------------------------------------------------------ */
 
 typedef struct hybsnapScanCtx hybsnapScanCtx;
-/* Scan thread, once per fork-instant key of a slot; strictly read-only on the keyspace. */
+/* Scan thread, once per fork-instant key of a dict; strictly read-only on the keyspace. */
 typedef void (hybsnapScanDispatchFn)(void *privdata, int store_idx, int didx, kvobj *kv);
-/* Main thread, when a slot is complete, before its dict is unfrozen ('aborted': not fully scanned). */
+/* Main thread, when a dict is complete, before it is unfrozen ('aborted': not fully scanned). */
 typedef void (hybsnapScanDictDoneFn)(void *privdata, int store_idx, int didx, int aborted);
-/* Scan thread, after the last slot or on abort, before the scan is published as finished. */
+/* Scan thread, after the last dict or on abort, before the scan is published as finished. */
 typedef void (hybsnapScanThreadDoneFn)(void *privdata, int aborted);
 typedef struct hybsnapSave hybsnapSave;
 
@@ -159,8 +159,8 @@ struct hybsnapScanCtx {
     hybsnapScanStore *store;           /* num_stores entries, one per db. */
     int num_stores;
     long detached_dicts;            /* Table dicts their store let go of before the save completed them (freed here). Main thread. */
-    redisAtomic int64_t cur_slot;   /* The slot the thread is scanning (claimed, not yet SCANNED), HYBSNAP_SCAN_ENC, -1 none: the abort sweep completes it. */
-    int ended;                      /* Main thread: every store completed; the save holds no slot any more. */
+    redisAtomic int64_t cur_dict;   /* The dict the thread is scanning (claimed, not yet SCANNED), HYBSNAP_SCAN_ENC, -1 none: the abort sweep completes it. */
+    int ended;                      /* Main thread: every store completed; the save holds no dict any more. */
     uint64_t gen;                   /* this save's generation (never 0): stamps every dict it touches (kvstoreDictMetaBase.ext_word) */
     uint32_t epoch;                 /* this save's epoch (set at freeze): a key whose epoch is at least this was serialized
                                        by the main thread or born after the fork instant, and the thread skips it */
@@ -198,7 +198,7 @@ struct hybsnapScanCtx {
     int has_ov;
     void **ov_priv;                 /* Per store. */
     int frozen_all;                 /* hybsnapScanFreeze() done. */
-    unsigned long window_buckets;   /* copied from hybsnap_window_buckets at create: the thread's credit W */
+    unsigned long window_buckets;   /* copied from hybsnap_window_buckets at create: the window size W */
     uint64_t index_next;            /* overlay index: the dense index the next dict paused gets (hybsnapScanPauseLayout) */
     uint64_t pos_end;               /* the position past every dict: the thread's lo and cur at the end */
     uint64_t hi;                    /* main thread: its own last store of hybsnap_hi */
@@ -206,9 +206,9 @@ struct hybsnapScanCtx {
     redisAtomic int64_t stall_us; /* thread: time spent waiting */
     redisAtomic int64_t keys_stamped;      /* keys the thread skipped (epoch: already emitted, or newer than the fork instant) */
     /* Optional hooks, set by the owner before start. */
-    hybsnapScanThreadDoneFn *thread_done;   /* scan thread, after the last slot or on abort, before the scan is published as finished */
+    hybsnapScanThreadDoneFn *thread_done;   /* scan thread, after the last dict or on abort, before the scan is published as finished */
     void (*window_done)(void *privdata);   /* after every window, and before thread_done */
-    void (*store_done)(void *privdata, int s);   /* main thread, when a store's last slot completed */
+    void (*store_done)(void *privdata, int s);   /* main thread, when a store's last dict completed */
     void (*free_retained)(dict *d);   /* main thread: frees a dict the save is the last to hold (the server's: on BIO); NULL frees it inline */
 };
 
@@ -373,29 +373,29 @@ static void hybsnapScanSetSlotRanges(hybsnapScanCtx *ctx, const slotRangeArray *
 /* Main thread: freeze every store (the fork instant), then, after the fork, spawn the thread; C_OK / C_ERR. */
 static void hybsnapScanFreeze(hybsnapScanCtx *ctx);
 static int hybsnapScanStartThread(hybsnapScanCtx *ctx);
-/* Main thread: complete the slots the thread finished since the last call; returns how many. */
+/* Main thread: complete the dicts the thread finished since the last call; returns how many. */
 static int hybsnapScanHandleCompletions(hybsnapScanCtx *ctx);
-/* Readable when a slot completes or the thread exits (-1 if none); register the handler on it with ctx as client data. */
+/* Readable when a dict completes or the thread exits (-1 if none); register the handler on it with ctx as client data. */
 static int hybsnapScanReadEventFd(hybsnapScanCtx *ctx);
 static void hybsnapScanAeHandler(struct aeEventLoop *el, int fd, void *privdata, int mask);
-/* 1 once the thread has exited (all slots scanned, or aborted). */
+/* 1 once the thread has exited (all dicts scanned, or aborted). */
 static int hybsnapScanIsFinished(hybsnapScanCtx *ctx);
-/* Main thread: stop and join the thread, complete every slot. */
+/* Main thread: stop and join the thread, complete every dict. */
 static void hybsnapScanAbort(hybsnapScanCtx *ctx);
-/* Main thread: join if needed and free the ctx; every slot must be DONE. */
+/* Main thread: join if needed and free the ctx; every dict must be DONE. */
 static void hybsnapScanRelease(hybsnapScanCtx *ctx);
-/* The scan was aborted; complete every slot of every store (main thread). */
+/* The scan was aborted; complete every dict of every store (main thread). */
 static inline int hybsnapScanAborted(hybsnapScanCtx *ctx);
 static void hybsnapScanFinishAll(hybsnapScanCtx *ctx);
 /* Progress counters for INFO and tests. */
 static void hybsnapScanProgress(hybsnapScanCtx *ctx, long *dicts_total, long *dicts_scanned,
                       long *dicts_done, int64_t *keys_dispatched);
 
-/* ---- Credit window and write sections --------------------------------- */
+/* ---- Window and write sections --------------------------------- */
 
 /* Every guard or funnel hook (main thread, or a module thread holding the GIL): the first opens the section and caps the thread, later ones may raise the cap. */
 static void hybsnapSectionOpen(void);
-/* The thread's credit W, buckets per write section (DEBUG SNAP-WINDOW-BUCKETS; tests). */
+/* The window size W, buckets per write section (DEBUG SNAP-WINDOW-BUCKETS; tests). */
 static void hybsnapSetWindowBuckets(unsigned long n);
 static unsigned long hybsnapGetWindowBuckets(void);
 
@@ -434,7 +434,7 @@ static void hybsnapOutRecycle(hybsnapSave *sv, sds m);
 /* ---- Observability ---------------------------------------------------- */
 
 static size_t hybsnapScanTableBytes(hybsnapScanCtx *ctx);
-/* The running save: slots and keys. */
+/* The running save: dicts and keys. */
 static void hybsnapSaveProgress(long *dicts_total, long *dicts_done, int64_t *keys_nofork,
                       int64_t *keys_fork, int64_t *bytes_sent);
 /* Retained originals (replaced or deleted) and overlayed buckets; the peak over the last save. */
@@ -852,7 +852,7 @@ static kvobj *hybsnapKvobjCloneHeader(kvobj *orig) {
  * arena block; HYBSNAP_NOFORK values (single allocation in the arena) are
  * deep-copied, everything else is shared with the original. db->expires and
  * db->subexpires are pointed at the clone. hybsnapOverlayFreeOriginal releases a
- * fork-instant original after the drain. */
+ * fork-instant original after the write-back. */
 static void *hybsnapOverlayCloneKey(void *privdata, int didx, void *orig_) {
     /* The db owning the store right now (NULL once FLUSHDB detached it: no
      * expires/subexpires to keep in step, and no writes reach it anyway). */
@@ -913,7 +913,7 @@ static void *hybsnapOverlayCloneKey(void *privdata, int didx, void *orig_) {
 
     /* The clone takes over the original's per-slot accounting (later in-place
      * updates and the delete of the clone are counted against the slot, the
-     * original is released unaccounted when the overlay is drained) and the
+     * original is released unaccounted when the overlay is written back) and the
      * expiry structures: they are not part of the scanned snapshot, and every
      * later TTL operation must act on the clone. */
     if (db) hybsnapKeyRepoint(db, didx, orig, kv);
@@ -1081,31 +1081,31 @@ static void hybsnapPlacementScan(redisDb *db, hybsnapPlacementStats *st) {
 }
 
 /* ============================================================================
- * Per-slot background scan
+ * Per-dict background scan
  * ============================================================================
  *
- * The scan walks every kvstore dict ("slot") of every store in sequence on a
+ * The scan walks every kvstore dict of every store in sequence on a
  * dedicated thread and hands each fork-instant kvobj to a dispatch callback.
  * It is generic: nothing here knows about the save object (hybsnapSave); the
- * save layer plugs in through the dispatch, slot-done, window-done and
+ * save layer plugs in through the dispatch, dict-done, window-done and
  * store-done callbacks.
  *
- * Reading contract: the credit window of hybrid_snapshot.h (behind lo in place,
+ * Reading contract: the window of hybrid_snapshot.h (behind lo in place,
  * [lo, hi) through the overlay, hi and beyond emit-ahead). Beyond it: a
  * dict's layout is paused before hi may pass it; a dict beyond hi may grow
  * and shrink (what was emitted ahead is in the keys' epochs). The thread reads the
  * chains with atomic loads (dictWalkBucketRange) and never writes to a dict.
  *
- * Publication: slot states are atomics written with release semantics by the
+ * Publication: dict states are atomics written with release semantics by the
  * thread (SCANNING, SCANNED) and by the main thread (PENDING, DONE), and read
- * with acquire semantics. Completed slots are handed to the main thread over
+ * with acquire semantics. Completed dicts are handed to the main thread over
  * a single-producer/single-consumer ring (no locks, no allocation on the
  * thread) plus an eventNotifier so the event loop wakes up; the main thread
- * completes a slot by writing back its overlayed buckets and releasing its state.
+ * completes a dict by writing back its overlayed buckets and releasing its state.
  */
 
 
-/* ---- Scan positions, the credit window and write sections (see hybrid_snapshot.h) ---- */
+/* ---- Scan positions, the window and write sections (see hybrid_snapshot.h) ---- */
 
 static unsigned long hybsnap_window_buckets = HYBSNAP_WINDOW_BUCKETS_DEFAULT;
 static void hybsnapSetWindowBuckets(unsigned long n) { hybsnap_window_buckets = n ? n : 1; }
@@ -1132,12 +1132,12 @@ static inline hybsnapDictState hybsnapDictStateOf(hybsnapScanCtx *ctx, dict *d);
 #define HYBSNAP_SCAN_LOOKAHEAD (HYBSNAP_SCAN_PREFETCH > HYBSNAP_SCAN_PREFETCH2 ? HYBSNAP_SCAN_PREFETCH : HYBSNAP_SCAN_PREFETCH2)   /* announced past the batch for the prefetches */
 #define HYBSNAP_ADVANCE_DICTS 64              /* dicts one window may open */
 /* The overlay index (kvstore_overlay.h) is sized for the buckets alive at
- * once: those inside the credit window and the ones the thread passed since
+ * once: those inside the window and the ones the thread passed since
  * the last write-back, which comes at every section open and close. Four W, and
  * room for the thread's batch and lookahead when W is tiny. */
 #define HYBSNAP_INDEX_MIN_SLOTS 1024
 
-/* The credit window (hybrid_snapshot.h). Here:
+/* The window (hybrid_snapshot.h). Here:
  * cur is the last position of the batch the thread reads next (its prefetch
  * lookahead included), lo is stored after every bucket. hi is capped by
  * hybsnapWindowCap at section open and does not move until the section
@@ -1172,7 +1172,7 @@ static inline uint64_t hybsnapPosLoLoad(void) { return __atomic_load_n(&hybsnap_
  * were opened while the thread ran, how long they stayed open, and how far the
  * thread got inside them (lo's advance from the open to the close, counted
  * when both are in the same table; 'crossed' counts the others). With the
- * thread's stalls this says how much of its credit W a section uses. */
+ * thread's stalls this says how much of its window W a section uses. */
 static struct {
     int64_t sections, open_us, max_us, buckets, crossed;
     monotime t_open;       /* of the open section */
@@ -1301,7 +1301,7 @@ static void hybsnapScanQuiesce(hybsnapScanCtx *ctx) {
     }
 }
 
-/* Write sections (hybrid_snapshot.h, "The credit window"). Opened by the first
+/* Write sections (hybrid_snapshot.h, "The window"). Opened by the first
  * guard or funnel hook after the last close, reads included: caps the thread
  * (hybsnapWindowCap). hi does not move inside the section.
  * hybsnapSectionClose writes back the overlayed buckets the thread has passed
@@ -1456,7 +1456,7 @@ static inline void hybsnapWordStore(dict *d, uint64_t w) { __atomic_store_n(&hyb
 
 /* The save's table of fork-instant dicts (filled at freeze, one reference
  * each). Entries are cleared at completion, on the main thread, after the
- * thread published SCANNED for the slot or was joined. */
+ * thread published SCANNED for the dict or was joined. */
 static inline dict *hybsnapTableDict(hybsnapScanCtx *ctx, int s, int didx) {
     return ctx->store[s].dicts ? __atomic_load_n(&ctx->store[s].dicts[didx], __ATOMIC_RELAXED) : NULL;
 }
@@ -1495,7 +1495,7 @@ static size_t hybsnapScanTableBytes(hybsnapScanCtx *ctx) {
 
 /* Attach the keyspace overlay (kvstore_overlay.h) to the scan: a dict gets an
  * overlay the first time the guard attaches it; its overlayed buckets are written back on
- * the main thread once the thread has passed them and it is released when its slot
+ * the main thread once the thread has passed them and it is released when the dict
  * completes. Only the overlay callbacks of 'hooks' (clone, free_orig, enter,
  * prepare) are taken; the guard and layout hooks are the scan's
  * own. Every hook of store s receives the store's hybsnapGuardPriv, whose 'user'
@@ -1528,11 +1528,11 @@ static long hybsnap_stat_detached_dicts = 0;   /* table dicts freed by a save, a
 /* Create a scan over 'num_stores' kvstores (normally one per db: db->keys).
  * Nothing is frozen or started until hybsnapScanFreeze() and
  * hybsnapScanStartThread(). 'dispatch' runs on the
- * scan thread once for every fork-instant key of a slot and must be strictly
+ * scan thread once for every fork-instant key of a dict and must be strictly
  * read-only on the keyspace (it may read the kvobj and, for HYBSNAP_NOFORK
  * values, the value, never write to any dict or object). 'dict_done' runs on
- * the main thread when a slot is complete, BEFORE its dict is unfrozen and
- * its state becomes DONE ('aborted' = 1 when the slot was not fully scanned);
+ * the main thread when a dict is complete, BEFORE it is unfrozen and
+ * its state becomes DONE ('aborted' = 1 when the dict was not fully scanned);
  * the dict's overlayed buckets are written back and its save state released right after. */
 static hybsnapScanCtx *hybsnapScanCreate(kvstore **stores, int num_stores,
                             hybsnapScanDispatchFn *dispatch,
@@ -1559,7 +1559,7 @@ static hybsnapScanCtx *hybsnapScanCreate(kvstore **stores, int num_stores,
     while (slots < 4 * ctx->window_buckets) slots <<= 1;
     kvstoreOverlayIndexInit(slots);
     ctx->gen = ++hybsnap_scan_gen;
-    atomicSet(ctx->cur_slot, -1);
+    atomicSet(ctx->cur_dict, -1);
     ctx->dispatch = dispatch;
     ctx->dict_done = dict_done;
     ctx->privdata = privdata;
@@ -1578,7 +1578,7 @@ static hybsnapDictLayout *hybsnapScanDictLayout(hybsnapScanCtx *ctx, dict *d) {
     return sn;
 }
 
-/* Main thread: hold the dict's layout (table sizes, rehashidx) until its slot
+/* Main thread: hold the dict's layout (table sizes, rehashidx) until the dict
  * completes. Done before the thread may read the layout (hybsnapWindowAdvance,
  * hybsnapWindowCap) and on any access while it is on the dict (guard). Works for
  * a dict that left its store: no overlay is attached here. 'ord' is the
@@ -1647,7 +1647,7 @@ static struct kvstoreDictOverlay *hybsnapOverlayGuard(void *privdata, kvstore *k
     int s = g->s;
     dict *d = kvstoreGetDict(kvs, didx);
     /* Not the save's dict (created or swapped into the slot since the fork
-     * instant, or the save is done with the slot): nothing of the fork
+     * instant, or the save is done with the dict): nothing of the fork
      * instant in it, a plain access. */
     if (!d || d != hybsnapTableDict(ctx, s, didx)) return NULL;
     if (hybsnapDictStateOf(ctx, d) >= HYBSNAP_DICT_SCANNED) return NULL;   /* the thread is finished with it */
@@ -1669,7 +1669,7 @@ static struct kvstoreDictOverlay *hybsnapOverlayGuard(void *privdata, kvstore *k
  * its word stamped PENDING, its pointer in the save's table). The thread walks
  * that table, never the live slot table, so the store may free, empty or move
  * these dicts meanwhile: it detaches them and the save releases them when
- * their slot completes. A dict empty now, or allocated later, holds nothing of
+ * they complete. A dict empty now, or allocated later, holds nothing of
  * the fork instant: the guard leaves it alone (an empty store is never scanned
  * nor guarded). */
 static void hybsnapScanFreezeStore(hybsnapScanCtx *ctx, int s) {
@@ -1821,7 +1821,7 @@ static int hybsnapScanWalkDict(hybsnapScanCtx *ctx, int s, int didx, dict *d, un
 
 static void hybsnapScanPublishScanned(hybsnapScanCtx *ctx, int s, int didx, dict *d) {
     hybsnapWordStore(d, HYBSNAP_WORD(ctx->gen, HYBSNAP_DICT_SCANNED));
-    atomicSet(ctx->cur_slot, -1);
+    atomicSet(ctx->cur_dict, -1);
     long wr;
     atomicGet(ctx->ring_wr, wr);
     ctx->ring[wr] = HYBSNAP_SCAN_ENC(s, didx);
@@ -1854,9 +1854,9 @@ static void *hybsnapScanThreadMain(void *arg) {
              * thread on the dict sees SCANNING and pauses it, as does any
              * access of the dict from then on (guard). */
             hybsnapScanClaim(ctx, d);
-            atomicSet(ctx->cur_slot, (int64_t)HYBSNAP_SCAN_ENC(s, didx));
+            atomicSet(ctx->cur_dict, (int64_t)HYBSNAP_SCAN_ENC(s, didx));
             if (hybsnapScanWalkDict(ctx, s, didx, d, &since_done))
-                break;   /* Aborted: leave the slot SCANNING; hybsnapScanAbort() completes it. */
+                break;   /* Aborted: leave the dict SCANNING; hybsnapScanAbort() completes it. */
             hybsnapScanPublishScanned(ctx, s, didx, d);
             if (since_done && ctx->window_done) {
                 since_done = 0;
@@ -1932,10 +1932,10 @@ static void hybsnapScanStateRelease(dict *d) {
     kvstoreOverlayRelease(d);
 }
 
-/* Main thread: finish one slot (release the overlay, resume
- * the layout, slot-done hook, publish DONE). */
+/* Main thread: finish one dict (release the overlay, resume
+ * the layout, dict-done hook, publish DONE). */
 static void hybsnapScanCompleteDict(hybsnapScanCtx *ctx, int s, int didx, int aborted) {
-    /* The thread no longer reads this slot: whatever buckets are still
+    /* The thread no longer reads this dict: whatever buckets are still
      * overlayed (normally none: they are written back as the window moves) go back to
      * the dict, the dict is unfrozen, and the save's reference goes: a dict
      * its store let go of meanwhile (freed, emptied, moved and released) is
@@ -1944,7 +1944,7 @@ static void hybsnapScanCompleteDict(hybsnapScanCtx *ctx, int s, int didx, int ab
     serverAssert(d != NULL);
     /* DONE first: the release below writes the overlay back and then asks the
      * store whether the dict may be freed, through the public kvstore entry
-     * points, i.e. through the guard. An aborted slot is still SCANNING at
+     * points, i.e. through the guard. An aborted dict is still SCANNING at
      * this point, and the guard would attach a fresh overlay and state to a
      * table dict in that state, which this completion would then leave
      * behind for the dict's eventual free to trip over (seen with the slot
@@ -1962,9 +1962,9 @@ static void hybsnapScanCompleteDict(hybsnapScanCtx *ctx, int s, int didx, int ab
     if (ctx->store[s].nrefs == 0) hybsnapScanStoreDone(ctx, s);
 }
 
-/* Main thread. Handles slots the thread finished since the last call: for
+/* Main thread. Handles dicts the thread finished since the last call: for
  * each, calls dict_done, unfreezes the dict and publishes DONE. Returns the
- * number of slots completed. Also to be called once after
+ * number of dicts completed. Also to be called once after
  * hybsnapScanIsFinished() to drain the tail. */
 static int hybsnapScanHandleCompletions(hybsnapScanCtx *ctx) {
     int n = 0;
@@ -1981,12 +1981,12 @@ static int hybsnapScanHandleCompletions(hybsnapScanCtx *ctx) {
 /* Main thread, the thread joined or never started: complete what the save
  * still holds as aborted (the dict the thread was reading, then every
  * remaining entry of the save's table: a pointer per slot), then every
- * store. Every slot is DONE after this. */
+ * store. Every dict is DONE after this. */
 static void hybsnapScanFinishAll(hybsnapScanCtx *ctx) {
     int64_t cur;
-    atomicGet(ctx->cur_slot, cur);
+    atomicGet(ctx->cur_dict, cur);
     if (cur >= 0) {
-        atomicSet(ctx->cur_slot, -1);
+        atomicSet(ctx->cur_dict, -1);
         hybsnapScanCompleteDict(ctx, HYBSNAP_SCAN_DEC_STORE((uint64_t)cur), HYBSNAP_SCAN_DEC_DIDX((uint64_t)cur), 1);
     }
     for (int s = 0; s < ctx->num_stores; s++) {
@@ -2014,8 +2014,8 @@ static void hybsnapScanJoin(hybsnapScanCtx *ctx) {
 }
 
 /* Main thread. Asks the thread to stop (it stops within one cursor step),
- * joins it, drains fully-scanned slots normally and completes every other
- * slot with aborted=1, unfreezing all dicts. */
+ * joins it, completes fully-scanned dicts normally and every other
+ * dict with aborted=1, unfreezing all dicts. */
 static void hybsnapScanAbort(hybsnapScanCtx *ctx) {
     if (!ctx->started) {
         /* Frozen but no thread (fork failure path): unfreeze everything. */
@@ -2024,7 +2024,7 @@ static void hybsnapScanAbort(hybsnapScanCtx *ctx) {
     }
     atomicSetWithSync(ctx->abort, 1);
     hybsnapScanJoin(ctx);
-    /* Fully scanned slots complete normally. */
+    /* Fully scanned dicts complete normally. */
     hybsnapScanHandleCompletions(ctx);
     /* Everything else was interrupted. */
     hybsnapScanFinishAll(ctx);
@@ -2032,20 +2032,20 @@ static void hybsnapScanAbort(hybsnapScanCtx *ctx) {
 
 /* Main thread. Joins the thread if still running (does not abort it: call
  * hybsnapScanAbort() first if the scan may be in progress) and frees the ctx.
- * Every slot must be DONE by then unless the ctx was never started. */
+ * Every dict must be DONE by then unless the ctx was never started. */
 static void hybsnapScanRelease(hybsnapScanCtx *ctx) {
     if (ctx == NULL) return;
     hybsnapScanJoin(ctx);
     if (ctx->started)
         hybsnapScanWindowStats(ctx, &hybsnap_last_window.stalls, &hybsnap_last_window.stall_us);
     if (ctx->started) {
-        /* Drain the tail, then complete the slots the thread left unfinished (it
-         * stopped early on a broken channel) so no slot stays frozen. */
+        /* Drain the tail, then complete the dicts the thread left unfinished (it
+         * stopped early on a broken channel) so no dict stays frozen. */
         hybsnapScanHandleCompletions(ctx);
         hybsnapScanFinishAll(ctx);
     }
     for (int s = 0; s < ctx->num_stores; s++)
-        serverAssert(!ctx->store[s].frozen);   /* every slot completed: the guard is already off */
+        serverAssert(!ctx->store[s].frozen);   /* every dict completed: the guard is already off */
     kvstoreOverlayIndexFree();                 /* ... and every overlay released */
     for (int s = 0; s < ctx->num_stores; s++) zfree(ctx->store[s].dicts);
     if (ctx->frozen_all) hybsnapEpochEnd();
@@ -2055,7 +2055,7 @@ static void hybsnapScanRelease(hybsnapScanCtx *ctx) {
     zfree(ctx);
 }
 
-/* Readable fd that becomes ready whenever a slot completes or the thread
+/* Readable fd that becomes ready whenever a dict completes or the thread
  * exits; register hybsnapScanAeHandler() on it with AE_READABLE and 'ctx' as
  * client data. -1 if unavailable. */
 static int hybsnapScanReadEventFd(hybsnapScanCtx *ctx) {
@@ -2069,7 +2069,7 @@ static void hybsnapScanAeHandler(struct aeEventLoop *el, int fd, void *privdata,
     UNUSED(mask);
     hybsnapScanCtx *ctx = privdata;
     /* Inside a command that lets the event loop run (a busy script,
-     * RM_Yield): completing a slot writes back its overlayed buckets and frees
+     * RM_Yield): completing a dict writes back its overlayed buckets and frees
      * their originals, which that command may still refer to (a queued argv,
      * an open key). The notifier is left unread, so this fires again from the
      * event loop proper, where no command is running. */
@@ -2557,8 +2557,8 @@ static kvstoreOverlayPrepareResult hybsnapOverlayPrepare(void *privdata, int did
  * link: write back the overlayed buckets the scan thread has passed, i.e.
  * those at positions below lo. Called at a section's open (before the cap),
  * at its close and from cron, so the buckets alive at once stay within the
- * credit window and what the thread passed since; a no-op until lo has moved
- * since the last drain. */
+ * window and what the thread passed since; a no-op until lo has moved
+ * since the last write-back. */
 static uint64_t hybsnap_written_back_lo = 0;
 static void hybsnapSectionWriteBack(void) {
     hybsnapSave *sv = hybsnap_save;
@@ -2626,7 +2626,7 @@ static void hybsnapSaveFreeFlushed(hybsnapSave *sv, int s) {
     emptyDbDataAsync(f->keys, f->expires, f->subexpires, f->stream_idmp_keys, f->blessed, NULL, NULL);
 }
 
-/* Scan callback: every slot of store s is DONE (completed or aborted). */
+/* Scan callback: every dict of store s is DONE (completed or aborted). */
 static void hybsnapSaveStoreDone(void *privdata, int s) {
     hybsnapSave *sv = privdata;
     hybsnapSaveFreeFlushed(sv, s);
@@ -2636,7 +2636,7 @@ static void hybsnapSaveStoreDone(void *privdata, int s) {
  * yet, so it must not be mutated in place? True when its bucket is ahead of the
  * thread and it does not carry this save's epoch, or when the thread may be
  * reading the bucket; never for a clone in an overlayed bucket. Per object,
- * unlike the slot state PENDING.
+ * unlike the dict state PENDING.
  *
  * Opens the command's write section, so the answer holds until the command
  * ends: a 0 stays 0, a 1 can only turn stale in the safe direction. A read path
@@ -2787,7 +2787,7 @@ void hybsnapSaveCron(void) {
         hybsnapFallbackStart();
     if (!hybsnap_save || hybsnap_save->aborted) return;
     hybsnapSave *sv = hybsnap_save;
-    /* Writes may have stopped since the thread passed a bucket: drain from
+    /* Writes may have stopped since the thread passed a bucket: write back from
      * here too, so an overlayed bucket never outlives that by more than a tick. */
     if (hybsnapSaveOverlayPending()) {
         hybsnapSectionOpen();
@@ -2812,7 +2812,7 @@ void hybsnapSaveCron(void) {
     if (!sv->hard_mark_hit) return;
     hybsnap_save->failed = 1;
     server.stat_hybsnap_hard_mark_aborts++;
-    killRDBChild();   /* -> hybsnapSaveAbort(): drains the overlays; the done handler releases */
+    killRDBChild();   /* -> hybsnapSaveAbort(): writes the overlays back; the done handler releases */
 }
 
 static void hybsnapSaveProgress(long *dicts_total, long *dicts_done, int64_t *keys_nofork,
@@ -3071,7 +3071,7 @@ static void hybsnapSaveDispatch(void *priv, int s, int didx, kvobj *kv) {
 }
 
 
-/* Scan thread: after the last slot (or on abort). */
+/* Scan thread: after the last dict (or on abort). */
 static void hybsnapSaveThreadDone(void *priv, int aborted) {
     hybsnapSave *sv = priv;
     if (aborted) {
@@ -3898,7 +3898,7 @@ void hybsnapSaveAbort(void) {
         aeDeleteFileEvent(server.el, hybsnapScanReadEventFd(sv->scan), AE_READABLE);
         sv->ae_registered = 0;
     }
-    serverLog(LL_NOTICE, "Hybrid snapshot: scan aborted, keyspace overlay drained.");
+    serverLog(LL_NOTICE, "Hybrid snapshot: scan aborted, keyspace overlay written back.");
 }
 
 /* The one child-end hook: called once for every child that ended, whatever
@@ -4391,7 +4391,7 @@ static void hybsnapScanTests(int accurate) {
     test_cond("abort: all dicts unfrozen", hybsnapTestAllUnfrozen(stores));
     hybsnapScanRelease(ctx);
 
-    /* ---- Credit: inside a section the thread reads only its window ---- */
+    /* ---- Window: inside a section the thread reads only its window ---- */
     memset(st->seen, 0, sizeof(st->seen));
     memset(st->done_calls, 0, sizeof(st->done_calls));
     memset(st->done_aborted, 0, sizeof(st->done_aborted));
@@ -4403,21 +4403,21 @@ static void hybsnapScanTests(int accurate) {
     ctx = hybsnapScanCreate(stores, HYBSNAP_TEST_STORES, hybsnapTestDispatch, hybsnapTestDictDone, st);
     st->ctx = ctx;
     hybsnapSectionOpen();
-    test_cond("credit: start with a write section open", hybsnapScanStart(ctx) == C_OK);
+    test_cond("window: start with a write section open", hybsnapScanStart(ctx) == C_OK);
     int64_t stalls = 0;
     for (int i = 0; i < 2000 && stalls == 0; i++) { usleep(1000); atomicGet(ctx->stalls, stalls); }
     long first;
     atomicGet(st->dispatched, first);
     usleep(20000);
     atomicGet(st->dispatched, dispatched);
-    test_cond("credit: the thread read its window and waits at hi (64 buckets: d0, then part of d2)",
+    test_cond("window: the thread read its window and waits at hi (64 buckets: d0, then part of d2)",
               stalls == 1 && first > 0 && dispatched == first && first < total_keys && !hybsnapScanIsFinished(ctx));
     uint64_t hi_open = ctx->hi;
     hybsnapSectionOpen();   /* a later hook of the same section: hi stays */
     usleep(20000);
     long same;
     atomicGet(st->dispatched, same);
-    test_cond("credit: a later hook of the same section does not raise hi",
+    test_cond("window: a later hook of the same section does not raise hi",
               ctx->hi == hi_open && __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST) == hi_open && same == first);
     hybsnapSectionClose();   /* no limit outside sections */
     while (!hybsnapScanIsFinished(ctx)) usleep(100);
@@ -4425,7 +4425,7 @@ static void hybsnapScanTests(int accurate) {
     atomicGet(st->dispatched, dispatched);
     atomicGet(st->bad, bad);
     atomicGet(ctx->stalls, stalls);
-    test_cond("credit: after the section closed the thread ran to the end, every key once, no further wait",
+    test_cond("window: after the section closed the thread ran to the end, every key once, no further wait",
               dispatched == total_keys && bad == 0 && stalls == 1);
     hybsnapScanRelease(ctx);
     hybsnapSetWindowBuckets(saved_w);
@@ -4859,7 +4859,7 @@ static void hybsnapRefcountTests(void) {
     long dispatched, bad, t, sc, dn;
     int64_t kd;
 
-    /* A credit of one bucket: each save below starts inside a section, so the
+    /* A window of one bucket: each save below starts inside a section, so the
      * thread reads a bucket of dict 0 per guard hook and never reaches dict 3
      * before the section closes. */
     unsigned long saved_w = hybsnapGetWindowBuckets();
@@ -5092,21 +5092,21 @@ static void hybsnapOverlayTests(int abort_variant) {
                   dispatched == N && bad == 0 && all_seen);
     }
 
-    /* After the drain: a single live dict with the logical contents. */
+    /* After the write-back: a single live dict with the logical contents. */
     test_cond("overlay: slots are unfrozen after completion", !kvstoreOverlayIsAttached(ks, 0) && !kvstoreOverlayIsAttached(ks, 3));
     frozen = kvstoreGetDict(ks, 0);
-    test_cond("overlay: drained dict holds the clone, the re-added key and the new key",
+    test_cond("overlay: the written-back dict holds the clone, the re-added key and the new key",
               dictGetKey(dictFind(frozen, "k:0:0:5")) == clone5 &&
               dictGetKey(dictFind(frozen, "k:0:0:7")) == readd7 &&
               dictFind(frozen, "k:0:0:new") != NULL &&
               kvstoreGetDict(ks, 3) && dictFind(kvstoreGetDict(ks, 3), "k:0:3:0") != NULL);
-    test_cond("overlay: drained sizes are consistent",
+    test_cond("overlay: sizes after the write-back are consistent",
               dictSize(frozen) == (unsigned long)N + 1 && kvstoreDictSize(ks, 0) == (unsigned long)N + 1 &&
               kvstoreSize(ks) == (uint64_t)N + 2);
     test_cond("overlay: every original of the overlayed buckets was freed", cnt.frees == cnt.clones && cnt.clones >= 2);
     has_new = 0; e5 = NULL;
     n = ovTestCountIter(ks, &has_new, &e5);
-    test_cond("overlay: iteration after the drain matches", n == N + 2 && has_new && e5 == clone5);
+    test_cond("overlay: iteration after the write-back matches", n == N + 2 && has_new && e5 == clone5);
 
     hybsnapScanRelease(ctx);
     kvstoreRelease(ks);
@@ -5302,10 +5302,10 @@ static int ovTestKeyInHalf(dict *d, int didx, int n, int upper, char *used, char
     return 0;
 }
 
-/* The index of overlayed buckets by scan position: a drain writes back
+/* The index of overlayed buckets by scan position: a write-back takes
  * exactly the buckets whose position is below the one it is given, a dict
- * that left its store is drained like the others, and many buckets of one
- * dict drain in position order.
+ * that left its store is written back like the others, and many buckets of one
+ * dict are written back in position order.
  * No scan thread: a test 'prepare' hook defers every write at a position it
  * chooses. */
 static void hybsnapOverlayWindowTests(void) {
@@ -5352,16 +5352,16 @@ static void hybsnapOverlayWindowTests(void) {
               kvstoreOverlayPending() == 3 && kvstoreDictFind(ks, 0, lo0) == NULL && kvstoreDictFind(ks, 0, hi0) == NULL &&
               kvstoreDictFind(ks, 1, k1) == NULL && dictFind(d0, lo0) && dictFind(d0, hi0) && dictFind(d1, k1) &&
               kvstoreDictSize(ks, 0) == (unsigned long)N - 2 && kvstoreDictSize(ks, 1) == (unsigned long)N - 1);
-    test_cond("overlay window: a drain at the current window writes back nothing", kvstoreOverlayWriteBack(10) == 3);
-    test_cond("overlay window: a drain past window 10 writes back dict 0's buckets only",
+    test_cond("overlay window: a write-back at the current window writes back nothing", kvstoreOverlayWriteBack(10) == 3);
+    test_cond("overlay window: a write-back past window 10 writes back dict 0's buckets only",
               kvstoreOverlayWriteBack(11) == 1 && !dictFind(d0, lo0) && !dictFind(d0, hi0) && dictSize(d0) == (unsigned long)N - 2 &&
               dictFind(d1, k1) != NULL && kvstoreDictFind(ks, 1, k1) == NULL);
 
-    /* Dict 1 leaves its store (the slot-trim move) with its bucket still overlayed: drained all the same. */
+    /* Dict 1 leaves its store (the slot-trim move) with its bucket still overlayed: written back all the same. */
     kvstore *tmp = kvstoreCreate(&KvstoreTestType, &noval, HYBSNAP_TEST_DICT_BITS, KVSTORE_ALLOCATE_DICTS_ON_DEMAND);
     kvstoreMoveDict(ks, tmp, 1);
     test_cond("overlay window: the moved dict keeps its overlayed bucket", kvstoreDictDetached(d1) && kvstoreOverlayPending() == 1);
-    test_cond("overlay window: a drain past window 11 writes back the moved dict's bucket",
+    test_cond("overlay window: a write-back past window 11 writes back the moved dict's bucket",
               kvstoreOverlayWriteBack(12) == 0 && !dictFind(d1, k1) && dictSize(d1) == (unsigned long)N - 1 && cnt.frees == cnt.clones);
     kvstoreRelease(tmp);
 
@@ -5386,13 +5386,13 @@ static void hybsnapOverlayWindowTests(void) {
     uint64_t logical = kvstoreSize(ks);
     test_cond("overlay window: scan and iteration see the logical keyspace across the windows",
               (uint64_t)scanned == logical && (uint64_t)iterated == logical && logical == 3ULL * N - 5);
-    test_cond("overlay window: positions 20 and 21 drain in turn",
+    test_cond("overlay window: positions 20 and 21 are written back in turn",
               kvstoreOverlayWriteBack(21) == 2 && dictFind(d0, lo0) != NULL && dictFind(d0, hi0) == NULL && dictFind(d2, lo2) != NULL &&
               kvstoreOverlayWriteBack(22) == 0 && dictFind(d2, lo2) == NULL && dictFind(d2, hi2) == NULL && cnt.frees == cnt.clones);
 
     /* Ten buckets of dict 3, five in each half, deferred one after the other
      * at positions 30..39: every bucket stays reachable through the index,
-     * and the drain takes them in position order, one by one. */
+     * and the write-back takes them in position order, one by one. */
     char k3[10][32];
     dict *d3 = kvstoreGetDict(ks, 3);
     for (int w = 0; w < 10; w++) {
@@ -5408,7 +5408,7 @@ static void hybsnapOverlayWindowTests(void) {
     int first_gone = 1, rest_kept = 1;
     for (int w = 0; w < 5; w++) if (dictFind(d3, k3[w]) != NULL) first_gone = 0;
     for (int w = 5; w < 10; w++) if (dictFind(d3, k3[w]) == NULL) rest_kept = 0;
-    test_cond("overlay window: a drain in the middle of the positions writes back exactly the buckets below it",
+    test_cond("overlay window: a write-back in the middle of the positions writes back exactly the buckets below it",
               left35 == 5 && first_gone && rest_kept &&
               kvstoreOverlayWriteBack(40) == 0 && dictSize(d3) == (unsigned long)N - 10 && cnt.frees == cnt.clones);
 

@@ -63,7 +63,7 @@ memory.
 | 1 | Capture per-db (and per-slot) key and expire counts for `RESIZEDB` / `SLOT_INFO`. | | |
 | 2 | **Freeze**: for every non-empty keyspace dict take one reference, stamp it `(generation, PENDING)` and record it in the save's table; install the store's snapshot guard. Nothing is paused, nothing allocated per dict. | | |
 | 3 | `redisFork()`. The arena stays `MADV_DONTFORK`. | | Inherits the HYBSNAP_FORK values (copy-on-write), the forkable half of the server, no headers, no tables, no small values. Reserves the arena's address range `PROT_NONE` so its own mappings cannot land there. |
-| 4 | Start the scan thread; register the completion notifier with the event loop. Serve commands: every keyspace write goes through the funnel (section 3). | Walk the save's table of dicts in scan order (section 3, the credit window). For each dict: claim it, announce its layout position and read its table sizes, then announce batches of 128 buckets (plus the prefetch lookahead) and read their chains with atomic loads, staying below `hi` and skipping keys whose save epoch is the save's (emitted ahead, or created after the fork instant); publish `lo` behind each bucket. HYBSNAP_NOFORK keys are serialized into a 64 KB staging buffer; HYBSNAP_FORK keys become KVOBJ messages. Every `W` buckets (default 2048) and at the end of each dict forward what the main thread queued. | Write the RDB header (or the AOF prologue). Then loop: take the small channel while the parent reports at least 1 MB of small backlog, waiting up to 20 ms for it to reach the pipe; otherwise take one big value. Track `SELECTDB` / `RESIZEDB` / `SLOT_INFO` (or `SELECT`) per message. |
+| 4 | Start the scan thread; register the completion notifier with the event loop. Serve commands: every keyspace write goes through the funnel (section 3). | Walk the save's table of dicts in scan order (section 3, the window). For each dict: claim it, announce its layout position and read its table sizes, then announce batches of 128 buckets (plus the prefetch lookahead) and read their chains with atomic loads, staying below `hi` and skipping keys whose save epoch is the save's (emitted ahead, or created after the fork instant); publish `lo` behind each bucket. HYBSNAP_NOFORK keys are serialized into a 64 KB staging buffer; HYBSNAP_FORK keys become KVOBJ messages. Every `W` buckets (default 2048) and at the end of each dict forward what the main thread queued. | Write the RDB header (or the AOF prologue). Then loop: take the small channel while the parent reports at least 1 MB of small backlog, waiting up to 20 ms for it to reach the pipe; otherwise take one big value. Track `SELECTDB` / `RESIZEDB` / `SLOT_INFO` (or `SELECT`) per message. |
 | 5 | Write back overlayed buckets at the end of every write section and once per cron tick: a bucket the thread has passed (its scan position below `lo`) gets its duplicate chain installed in the dict and its originals released. Complete slots the thread published as SCANNED: apply what is left, resume layout changes, mark DONE, drop the reference. Abort at the hard mark. | When a dict is fully read publish SCANNED. When all are read, set `lo` and `cur` past every position, wait once for an open write section to close (it may still be emitting), drain the queue a last time, send END with both channels' message counts. | Finish when both counts are consumed: footer, fsync, rename (or the EOF mark on the sockets). Exit. |
 | 6 | `checkChildrenDone` -> the classic done handler -> `hybsnapOnChildEnd`: abort the scan if the child failed or the scan is unfinished, join the thread, release every remaining state, publish the last-save peaks. | Joined. | Reaped. |
 
@@ -72,7 +72,7 @@ memory.
 *Blue memory is the arena, never mapped in the child; pink is forkable. Any of the four entry
 points starts the save, which forks the child and creates the scan thread with the save's epoch
 (7). The thread reads the frozen dict between "low win" and "high win" (`lo` and `hi` in the
-credit window's terms); the dict's rehashing is paused while the window covers it. Behind the
+window's terms); the dict's rehashing is paused while the window covers it. Behind the
 window the thread is done and writes go in place (kv2 -> kv2'). Inside it reads go to the dict
 (kv3, kv6), while writes and deletes go to the overlay (kv4, kv7 updated, kv5, kv8 deleted) and the
 thread reads the fork-instant originals: small values (kv3-kv5: listpack, str, intset) are
@@ -157,7 +157,7 @@ chain was duplicated) is read from the duplicate; reads never clone. Every acces
 **write section**, opened at the first guard or overlay hook after the last close (reads
 included) and closed just before the event loop sleeps (`beforeSleep`) and when a module thread
 releases the GIL: one section covers every command of an event loop iteration. There the main thread derives the key's `(table, bucket)`, hence its scan position `p`, and
-compares it with the dict's state and the credit window (below):
+compares it with the dict's state and the window (below):
 
 | position | condition | action |
 |---|---|---|
@@ -186,11 +186,11 @@ bytes as they are.
 **Why an epoch and not a generation byte.** An earlier design kept a small save generation in
 `kvBits` (`save_gen`, removed). It needed byte-wide atomics on every kvobj creation and writes from
 the scan thread, and its few bits wrapped, so it carried a trust counter and a clone-everything
-fallback. The epoch needs none of that: the credit window orders the main thread's stamp before the
+fallback. The epoch needs none of that: the window orders the main thread's stamp before the
 thread's read, the thread never writes a key, 2^32 saves do not wrap in practice, and it takes one
 unused `kvBits` bit.
 
-**The credit window.** The scan visits a fixed order, and each bucket has a position in it: a
+**The window.** The scan visits a fixed order, and each bucket has a position in it: a
 64-bit integer packing the dict's ordinal (its store's base plus the slot, so a slot filter's
 missing slots are gaps), a phase (0 the dict's layout, 1 table 0, 2 table 1) and the bucket index.
 The order is integer order. Three words carry the protocol:
@@ -519,12 +519,12 @@ status fields are the classic ones.
 
 **DEBUG**: `SNAP-PLACEMENT [dbid]` (placement statistics of the keyspace, arena versus class),
 `SNAP-DRIFT [dbid]` (up to 50 keys whose placement disagrees with their class),
-`SNAP-WINDOW-BUCKETS [n]` (get or set the credit `W`, buckets per write section; tests).
+`SNAP-WINDOW-BUCKETS [n]` (get or set the window size `W`, buckets per write section; tests).
 
 **Log lines** worth knowing: `Hybrid background saving started by pid ... (scan thread streams to
 the child)`, `Hybrid AOF rewrite started ...`, `Hybrid snapshot done, N HYBSNAP_FORK keys serialized by
 the child`, `Hybrid snapshot: ... past hybrid-snapshot-max-retained-bytes ...: aborting the save`,
-`Hybrid snapshot: scan aborted, keyspace overlay drained`, `Hybrid snapshot: db N flushed during the
+`Hybrid snapshot: scan aborted, keyspace overlay written back`, `Hybrid snapshot: db N flushed during the
 save, its keyspace stays with the save`, `Hybrid snapshot: falling back to the fork child, module
 '...' has not declared ...`, `Hybrid arena made forkable for a ... child` and `... back to
 MADV_DONTFORK`.
@@ -546,7 +546,7 @@ MADV_DONTFORK`.
   a write to it must go through the funnel.
 - **position**: a bucket's place in the scan order, one integer: dict ordinal, phase (layout,
   table 0, table 1), bucket index.
-- **credit window**: `[lo, hi)`, the positions the scan thread may be reading. The thread moves
+- **window**: `[lo, hi)`, the positions the scan thread may be reading. The thread moves
   `lo`; the main thread alone moves `hi`, unlimited outside write sections, capped `W` buckets past
   `lo` at a section's start and held there until the section closes.
 - **overlay index**: the ring of slots, keyed by a bucket's dense place in the scan, that finds an

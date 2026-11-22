@@ -79,7 +79,7 @@
  *      thread.
  *
  *   6. Abort. Retained-bytes hard mark, FLUSHALL or a killed child: the
- *      thread is joined, every overlay drained, the previous dump kept.
+ *      thread is joined, every overlay written back, the previous dump kept.
  *
  * Memory during a save: the fork-instant originals replaced or deleted while
  * still pending (`hybrid-snapshot-max-retained-bytes`, the save aborts above
@@ -191,7 +191,7 @@ typedef enum hybsnapEpochMode {
 extern int hybsnap_epoch_mode;
 extern uint32_t hybsnap_epoch_stamp;
 
-/* ---- Credit window and write sections ------------------------------------ */
+/* ---- Window and write sections ------------------------------------ */
 
 /* End the open write section, if any: write back the overlayed buckets the
  * thread has passed and lift the cap. Called where the main thread holds no

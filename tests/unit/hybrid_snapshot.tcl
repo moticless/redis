@@ -1168,7 +1168,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             # in the first window (their buckets overlayed), the rest in
             # the second (emitted ahead, written in place); the second window
             # keeps the other 2500 or so unwritten keys to walk, so the save
-            # outlives the drain by seconds
+            # outlives the write-back by seconds
             for {set i 0} {$i < 5000} {incr i} { r set sd:$i [string repeat d 40] }
             assert_equal 1 [s snap_save_in_progress]
             assert {[s snap_save_overlay_pending] > 0}
@@ -1363,7 +1363,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert_equal $ref [debug_digest]
         }
 
-        test {Hybrid snapshot harness: the main thread's emit-ahead queue drains as the walker moves; its byte count does not drift with the emitted volume} {
+        test {Hybrid snapshot harness: the main thread's emit-ahead queue drains as the scan thread moves; its byte count does not drift with the emitted volume} {
             r flushall
             r config set rdbcompression no
             r debug populate 200000 ea 60
