@@ -502,7 +502,7 @@ void kvsoDetachFromStore(dict *d) {
 
 /* Owner thread: the scan has passed every position below 'below', so the
  * buckets there are behind it. The slots in use, by the bitmap. */
-long kvstoreOverlayDrain(uint64_t below) {
+long kvstoreOverlayWriteBack(uint64_t below) {
     if (!kvso_index.count) return 0;
     unsigned long words = (kvso_index.mask >> 6) + 1;
     for (unsigned long w = 0; w < words; w++) {

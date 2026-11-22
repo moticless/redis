@@ -419,7 +419,7 @@ static int hybsnapOriginalSharesValue(const kvobj *orig);
 static void hybsnapSaveRetainedAdd(kvobj *orig, int value_shared);
 static void hybsnapSaveRetainedSub(kvobj *orig, int value_shared);
 static redisDb *hybsnapStoreOwnerDb(hybsnapSave *sv, int s);
-static void hybsnapSectionDrain(void);
+static void hybsnapSectionWriteBack(void);
 /* A replacement kvobj (clone, copy with an epoch) takes over db->expires, db->subexpires and the slot accounting. */
 static void hybsnapKeyRepoint(redisDb *db, int didx, kvobj *from, kvobj *to);
 
@@ -1312,7 +1312,7 @@ static void hybsnapSectionOpen(void) {
     if (v & 1) return;
     atomicSetWithSync(hybsnap_section_seq, v + 1);   /* seq_cst: pairs with hybsnapWalkerQuiesce */
     if (hybsnap_live) {
-        hybsnapSectionDrain();   /* the first hook of a command: no link is held; the passed buckets go back before the cap */
+        hybsnapSectionWriteBack();   /* the first hook of a command: no link is held; the passed buckets go back before the cap */
         hybsnapWindowCap(hybsnap_live);
         hybsnap_sec.sections++;
         hybsnap_sec.lo_open = hybsnapPosLoLoad();
@@ -1327,7 +1327,7 @@ void hybsnapSectionClose(void) {
     if (likely(!(v & 1))) return;    /* outside a section */
     /* At a point where no caller holds a link: write back what the
      * thread has passed, then let it run free. */
-    hybsnapSectionDrain();
+    hybsnapSectionWriteBack();
     hybsnapRetiredFree();
     if (hybsnap_sec.counting) {
         hybsnap_sec.counting = 0;
@@ -2559,14 +2559,14 @@ static kvstoreOverlayPrepareResult hybsnapOverlayPrepare(void *privdata, int did
  * at its close and from cron, so the buckets alive at once stay within the
  * credit window and what the thread passed since; a no-op until lo has moved
  * since the last drain. */
-static uint64_t hybsnap_drain_lo = 0;
-static void hybsnapSectionDrain(void) {
+static uint64_t hybsnap_written_back_lo = 0;
+static void hybsnapSectionWriteBack(void) {
     hybsnapSave *sv = hybsnap_save;
     if (!sv || sv->aborted) return;
     uint64_t lo = hybsnapPosLoLoad();
-    if (lo == hybsnap_drain_lo) return;
-    hybsnap_drain_lo = lo;
-    kvstoreOverlayDrain(lo);
+    if (lo == hybsnap_written_back_lo) return;
+    hybsnap_written_back_lo = lo;
+    kvstoreOverlayWriteBack(lo);
 }
 
 /* Overlayed buckets of the running save. */
@@ -2791,7 +2791,7 @@ void hybsnapSaveCron(void) {
      * here too, so an overlayed bucket never outlives that by more than a tick. */
     if (hybsnapSaveSideEntries()) {
         hybsnapSectionOpen();
-        hybsnapSectionDrain();
+        hybsnapSectionWriteBack();
         hybsnapSectionClose();
     }
     size_t queued;
@@ -5228,7 +5228,7 @@ static void hybsnapOverlayBucketTests(void) {
     int steps = 0;
     do {
         cursor = kvstoreScan(ks, cursor, 0, ovTestScanSeen, NULL, seen);
-        if (++steps == 3) kvstoreOverlayDrain(UINT64_MAX);   /* the buckets go back to the dict mid-scan */
+        if (++steps == 3) kvstoreOverlayWriteBack(UINT64_MAX);   /* the buckets go back to the dict mid-scan */
     } while (cursor);
     int all = 1;
     for (int i = 0; i < N; i++) if (i != idx1 && seen[i] == 0) all = 0;
@@ -5253,22 +5253,22 @@ static void hybsnapOverlayBucketTests(void) {
     serverAssert(dictFind(d, barekey) == NULL && !dictIsRehashing(d));
     ov_test_scan_watch = barekey;
     ov_test_scan_watch_seen = 0;
-    int drained_behind = 0;
+    int written_back_behind = 0;
     cursor = 0;
     do {
         /* the dict's own cursor sits above the dict index bits */
         int visits_bare = ((cursor >> HYBSNAP_TEST_DICT_BITS) & DICTHT_SIZE_MASK(d->ht_size_exp[0])) == bare_b;
         cursor = kvstoreScan(ks, cursor, 0, ovTestScanSeen, NULL, seen);
-        if (visits_bare && !drained_behind && cursor) {
-            kvstoreOverlayDrain(UINT64_MAX);   /* the key goes into the dict, behind the cursor */
-            drained_behind = 1;
+        if (visits_bare && !written_back_behind && cursor) {
+            kvstoreOverlayWriteBack(UINT64_MAX);   /* the key goes into the dict, behind the cursor */
+            written_back_behind = 1;
         }
     } while (cursor);
     ov_test_scan_watch = NULL;
     test_cond("overlay buckets: a key added to a bucket the dict had no entry for is returned by a scan that the write-back overtakes",
-              drained_behind && ov_test_scan_watch_seen >= 1 && dictFind(d, barekey) != NULL);
+              written_back_behind && ov_test_scan_watch_seen >= 1 && dictFind(d, barekey) != NULL);
     serverAssert(kvstoreDictDelete(ks, 0, barekey) == DICT_OK);
-    kvstoreOverlayDrain(UINT64_MAX);
+    kvstoreOverlayWriteBack(UINT64_MAX);
 
     hybsnapSectionClose();
     hybsnapScanAbort(ctx);
@@ -5352,9 +5352,9 @@ static void hybsnapOverlayWindowTests(void) {
               kvstoreOverlayPending() == 3 && kvstoreDictFind(ks, 0, lo0) == NULL && kvstoreDictFind(ks, 0, hi0) == NULL &&
               kvstoreDictFind(ks, 1, k1) == NULL && dictFind(d0, lo0) && dictFind(d0, hi0) && dictFind(d1, k1) &&
               kvstoreDictSize(ks, 0) == (unsigned long)N - 2 && kvstoreDictSize(ks, 1) == (unsigned long)N - 1);
-    test_cond("overlay window: a drain at the current window writes back nothing", kvstoreOverlayDrain(10) == 3);
+    test_cond("overlay window: a drain at the current window writes back nothing", kvstoreOverlayWriteBack(10) == 3);
     test_cond("overlay window: a drain past window 10 writes back dict 0's buckets only",
-              kvstoreOverlayDrain(11) == 1 && !dictFind(d0, lo0) && !dictFind(d0, hi0) && dictSize(d0) == (unsigned long)N - 2 &&
+              kvstoreOverlayWriteBack(11) == 1 && !dictFind(d0, lo0) && !dictFind(d0, hi0) && dictSize(d0) == (unsigned long)N - 2 &&
               dictFind(d1, k1) != NULL && kvstoreDictFind(ks, 1, k1) == NULL);
 
     /* Dict 1 leaves its store (the slot-trim move) with its bucket still overlayed: drained all the same. */
@@ -5362,7 +5362,7 @@ static void hybsnapOverlayWindowTests(void) {
     kvstoreMoveDict(ks, tmp, 1);
     test_cond("overlay window: the moved dict keeps its overlayed bucket", kvstoreDictDetached(d1) && kvstoreOverlayPending() == 1);
     test_cond("overlay window: a drain past window 11 writes back the moved dict's bucket",
-              kvstoreOverlayDrain(12) == 0 && !dictFind(d1, k1) && dictSize(d1) == (unsigned long)N - 1 && cnt.frees == cnt.clones);
+              kvstoreOverlayWriteBack(12) == 0 && !dictFind(d1, k1) && dictSize(d1) == (unsigned long)N - 1 && cnt.frees == cnt.clones);
     kvstoreRelease(tmp);
 
     /* Four windows at once: both halves of dict 0 (window 20) and of dict 2 (window 21). */
@@ -5387,8 +5387,8 @@ static void hybsnapOverlayWindowTests(void) {
     test_cond("overlay window: scan and iteration see the logical keyspace across the windows",
               (uint64_t)scanned == logical && (uint64_t)iterated == logical && logical == 3ULL * N - 5);
     test_cond("overlay window: positions 20 and 21 drain in turn",
-              kvstoreOverlayDrain(21) == 2 && dictFind(d0, lo0) != NULL && dictFind(d0, hi0) == NULL && dictFind(d2, lo2) != NULL &&
-              kvstoreOverlayDrain(22) == 0 && dictFind(d2, lo2) == NULL && dictFind(d2, hi2) == NULL && cnt.frees == cnt.clones);
+              kvstoreOverlayWriteBack(21) == 2 && dictFind(d0, lo0) != NULL && dictFind(d0, hi0) == NULL && dictFind(d2, lo2) != NULL &&
+              kvstoreOverlayWriteBack(22) == 0 && dictFind(d2, lo2) == NULL && dictFind(d2, hi2) == NULL && cnt.frees == cnt.clones);
 
     /* Ten buckets of dict 3, five in each half, deferred one after the other
      * at positions 30..39: every bucket stays reachable through the index,
@@ -5404,13 +5404,13 @@ static void hybsnapOverlayWindowTests(void) {
     for (int w = 0; w < 10; w++) if (kvstoreDictFind(ks, 3, k3[w]) != NULL || dictFind(d3, k3[w]) == NULL) gone_all = 0;
     test_cond("overlay window: ten buckets of one dict are indexed, each delete is visible through the index",
               kvstoreOverlayPending() == 10 && gone_all && kvstoreDictSize(ks, 3) == (unsigned long)N - 10);
-    long left35 = kvstoreOverlayDrain(35);   /* positions 30..34 */
+    long left35 = kvstoreOverlayWriteBack(35);   /* positions 30..34 */
     int first_gone = 1, rest_kept = 1;
     for (int w = 0; w < 5; w++) if (dictFind(d3, k3[w]) != NULL) first_gone = 0;
     for (int w = 5; w < 10; w++) if (dictFind(d3, k3[w]) == NULL) rest_kept = 0;
     test_cond("overlay window: a drain in the middle of the positions writes back exactly the buckets below it",
               left35 == 5 && first_gone && rest_kept &&
-              kvstoreOverlayDrain(40) == 0 && dictSize(d3) == (unsigned long)N - 10 && cnt.frees == cnt.clones);
+              kvstoreOverlayWriteBack(40) == 0 && dictSize(d3) == (unsigned long)N - 10 && cnt.frees == cnt.clones);
 
     hybsnapSectionClose();
     hybsnapScanAbort(ctx);
@@ -5503,7 +5503,7 @@ static void hybsnapOverlayRehashTests(void) {
     int steps = 0;
     do {
         cursor = kvstoreScan(ks, cursor, 0, ovTestScanSeen, NULL, seen);
-        if (++steps == 3) kvstoreOverlayDrain(UINT64_MAX);
+        if (++steps == 3) kvstoreOverlayWriteBack(UINT64_MAX);
     } while (cursor);
     int all = 1;
     for (int i = 0; i < N; i++) if (!gone[i] && seen[i] == 0) all = 0;

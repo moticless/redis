@@ -29,7 +29,7 @@
  * without hooks pays one load per access.
  *
  * DEFER also reports the bucket's scan position (positions only grow along
- * the scan). On the owner thread kvstoreOverlayDrain(below) writes back every
+ * the scan). On the owner thread kvstoreOverlayWriteBack(below) writes back every
  * bucket whose position is below 'below' (the snapshot no longer reads it),
  * and kvstoreOverlayRelease() writes back what is left of a dict and
  * unfreezes it once its scan is complete.
@@ -151,7 +151,7 @@ size_t kvstoreOverlayIndexBytes(void);   /* what the index itself allocates */
 uint64_t kvstoreOverlayIndexBase(dict *d, uint64_t base);
 /* Across every store: write back the buckets whose scan position is below 'below' (returns what is left);
  * count the overlayed buckets. */
-long kvstoreOverlayDrain(uint64_t below);
+long kvstoreOverlayWriteBack(uint64_t below);
 long kvstoreOverlayPending(void);
 
 /* Counters of the overlay's work since the last reset (main thread; a save resets them at its start). */
