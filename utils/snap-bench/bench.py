@@ -254,7 +254,7 @@ def wait_save(r, poll=0.02):
         p = r.info("persistence")
         if not p.get("rdb_bgsave_in_progress") and not p.get("snap_save_in_progress", 0): return time.time()
         # When the scan thread finished its last slot (the child may still be busy after it).
-        if "scan_done_s" not in LIVE_SEEN and p.get("snap_save_slots_total") and p.get("snap_save_slots_done") == p.get("snap_save_slots_total"):
+        if "scan_done_s" not in LIVE_SEEN and p.get("snap_save_dicts_total") and p.get("snap_save_dicts_done") == p.get("snap_save_dicts_total"):
             LIVE_SEEN["scan_done_s"] = round(time.time() - t0, 2)
         for k in LIVE_STATS:
             if k in p: LIVE_SEEN[k] = max(LIVE_SEEN.get(k, 0), p[k])

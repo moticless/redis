@@ -228,7 +228,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             r config set rdb-key-save-delay 100000   ;# 100 ms per key: 3000 keys would take 5 minutes
             r bgsave
             wait_for_condition 50 50 {[s snap_save_in_progress] == 1} else { fail "hybrid save not started" }
-            assert {[s snap_save_slots_total] >= 1}
+            assert {[s snap_save_dicts_total] >= 1}
             set t0 [clock milliseconds]
             r config set rdb-key-save-delay 0
             wait_hybrid_snapshot_done
@@ -2221,7 +2221,7 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             r config set rdb-key-save-delay 400
             r bgsave
             snap_wait_save_started
-            assert {[s snap_save_slots_total] > 1}
+            assert {[s snap_save_dicts_total] > 1}
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
@@ -2335,7 +2335,7 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             # The trim waits: the migrated keys are still here, not served, not counted.
             wait_for_log_messages 0 {"*Background trim for slots * waits for a hybrid save that still reads them*"} 0 100 50
             assert_equal 1 [CI 0 cluster_slot_migration_bg_trim_save_wait]
-            assert {[status [Rn 0] snap_save_slots_done] < [status [Rn 0] snap_save_slots_total]}
+            assert {[status [Rn 0] snap_save_dicts_done] < [status [Rn 0] snap_save_dicts_total]}
             assert_equal $nkeys [snap_raw_keys 0]
             assert_equal [expr {$nkeys - $moved}] [R 0 dbsize]
             # A write pause holds the trim once the save lets go, as it holds a
@@ -2396,7 +2396,7 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             R 0 bgsave
             wait_for_condition 100 50 {[status [Rn 0] snap_save_in_progress] == 1} else { fail "hybrid save not started" }
             assert_equal 1 [CI 0 cluster_slot_migration_active_trim_running]   ;# the trim was under way at the freeze
-            assert_equal [dict size $kept_slots] [status [Rn 0] snap_save_slots_total]
+            assert_equal [dict size $kept_slots] [status [Rn 0] snap_save_dicts_total]
             R 0 config set rdb-key-save-delay 0
             wait_for_condition 300 100 {
                 [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] snap_save_in_progress] == 0
@@ -2558,7 +2558,7 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip experimental"} override
             assert_equal {{8192 16383}} [$rd read]
             $rd close
             assert_equal 1 [status [Rn 0] snap_save_in_progress]   ;# the flush ended under the save
-            assert {[status [Rn 0] snap_save_slots_done] < [status [Rn 0] snap_save_slots_total]}
+            assert {[status [Rn 0] snap_save_dicts_done] < [status [Rn 0] snap_save_dicts_total]}
             assert_equal 0 [count_log_message 0 "Background trim started"]
             assert_equal $kept [R 0 dbsize]
             assert_equal $kept [snap_raw_keys 0]

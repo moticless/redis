@@ -492,7 +492,7 @@ the single-child rule applies as for any fork.
 | field | meaning |
 |---|---|
 | `snap_save_in_progress` | a hybrid save is running |
-| `snap_save_slots_total`, `snap_save_slots_done` | fork-instant dicts to scan and completed |
+| `snap_save_dicts_total`, `snap_save_dicts_done` | fork-instant dicts to scan and completed |
 | `snap_save_keys_nofork`, `snap_save_keys_fork`, `snap_save_bytes_sent` | records produced by the scan thread so far, by class, and bytes sent to the child |
 | `snap_save_main_keys` | keys the main thread emitted ahead of the window |
 | `snap_save_scan_stamped_keys` | keys the scan thread skipped for their epoch (emitted ahead, or created after the fork instant) |

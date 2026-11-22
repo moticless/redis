@@ -3736,7 +3736,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
             # The save runs over the three non-empty migrating slots only, with
             # the arena unmapped in its child.
             assert_equal 1 [status [Rn 0] snap_save_in_progress]
-            assert_equal 3 [status [Rn 0] snap_save_slots_total]
+            assert_equal 3 [status [Rn 0] snap_save_dicts_total]
             if {[status [Rn 0] snap_hybrid_arena_available] == 1} {
                 assert_equal 0 [status [Rn 0] snap_hybrid_arena_forkable]
             }
