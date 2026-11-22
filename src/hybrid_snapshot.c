@@ -2490,10 +2490,12 @@ static void hybsnapKeyRepoint(redisDb *db, int didx, kvobj *from, kvobj *to) {
         dictEntryLink link = kvstoreDictFindLink(db->expires, didx, key, NULL);
         if (link) kvstoreDictSetAtLink(db->expires, didx, to, &link, 0);
     }
-    if (from->type == OBJ_HASH) {
-        /* Writes trash=1 into the original's ExpireMeta; the scan thread
-         * never reads meta (it recomputes the min field TTL from the
-         * listpack), so this is tolerated. */
+    if (from->type == OBJ_HASH || from->type == OBJ_SET) {
+        /* A hash with field TTLs or a set with member TTLs is registered by
+         * its kvobj. Writes trash=1 into the original's ExpireMeta; the scan
+         * thread never reads meta (it recomputes the min field TTL of a hash
+         * from the listpack; a set with member TTLs is HYBSNAP_FORK and its
+         * value is shared with the replacement), so this is tolerated. */
         uint64_t sub = estoreRemove(db->subexpires, didx, from);
         if (sub != EB_EXPIRE_TIME_INVALID) estoreAdd(db->subexpires, didx, to, sub);
     }
@@ -2693,9 +2695,10 @@ kvobj *hybsnapPrepareMutation(redisDb *db, robj *key, kvobj *kv) {
  * lookup. Single-allocation values (raw strings, listpacks, intsets) may move
  * and stay checked. */
 int hybsnapKvobjIsWritable(redisDb *db, kvobj *kv) {
-    if (kv->type == OBJ_STREAM || kv->type == OBJ_MODULE ||
+    if (kv->type == OBJ_STREAM || kv->type == OBJ_MODULE || kv->type == OBJ_BITMAP ||
         kv->encoding == OBJ_ENCODING_HT || kv->encoding == OBJ_ENCODING_SKIPLIST ||
-        kv->encoding == OBJ_ENCODING_QUICKLIST)
+        kv->encoding == OBJ_ENCODING_BTREE || kv->encoding == OBJ_ENCODING_QUICKLIST ||
+        (kv->type == OBJ_SET && kv->encoding == OBJ_ENCODING_LISTPACK_EX))
         return 1;
     return !hybsnapKvobjIsPendingSave(db, kv);
 }
@@ -3695,6 +3698,8 @@ static int hybsnapSaveLaunch(hybsnapSave *sv) {
     hybsnap_save = sv;
     /* The classic done handlers branch on it; an AOF rewrite leaves it NONE. */
     if (!hybsnapIsAof(sv)) server.rdb_child_type = hybsnapToSockets(sv) ? RDB_CHILD_TYPE_SOCKET : RDB_CHILD_TYPE_DISK;
+    /* redisFork() defaults to all server keys. A slot snapshot saves only its slots. */
+    if (sv->slots_form) server.stat_current_save_keys_total = asmMigratingTotalKeys();
     if (hybsnapScanStartThread(sv->scan) != C_OK) {
         /* The child is waiting on the channel: kill it, unfreeze. */
         serverLog(LL_WARNING, "Hybrid snapshot: cannot start the scan thread; aborting the save");

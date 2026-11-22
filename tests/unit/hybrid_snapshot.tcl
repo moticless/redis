@@ -107,7 +107,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             assert_equal listpack [r object encoding set:lp]
             assert_equal hashtable [r object encoding set:ht]
             assert_equal listpack [r object encoding zset:lp]
-            assert_equal skiplist [r object encoding zset:sl]
+            assert {[r object encoding zset:sl] in {skiplist btree}}
             assert_equal listpack [r object encoding list:lp]
             assert_equal quicklist [r object encoding list:ql]
             set st [snap_placement]
@@ -136,7 +136,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             for {set i 0} {$i < 600} {incr i} { r sadd set:intset s$i }
             assert_equal hashtable [r object encoding set:intset]
             for {set i 0} {$i < 300} {incr i} { r zadd zset:lp $i n$i }
-            assert_equal skiplist [r object encoding zset:lp]
+            assert {[r object encoding zset:lp] in {skiplist btree}}
             # quicklist -> listpack (list shrink) and listpack -> quicklist (list grow)
             for {set i 0} {$i < 1998} {incr i} { r lpop list:ql }
             assert_equal listpack [r object encoding list:ql]
@@ -411,7 +411,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             for {set i 0} {$i < 600} {incr i} { r sadd set:intset s$i }
             assert_equal hashtable [r object encoding set:intset]
             for {set i 0} {$i < 300} {incr i} { r zadd zset:renamed $i n$i }
-            assert_equal skiplist [r object encoding zset:renamed]
+            assert {[r object encoding zset:renamed] in {skiplist btree}}
             for {set i 0} {$i < 2000} {incr i} { r rpush list:lp [string repeat y 100] }
             assert_equal quicklist [r object encoding list:lp]
             for {set i 0} {$i < 1998} {incr i} { r lpop list:ql }
