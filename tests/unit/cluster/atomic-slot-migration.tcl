@@ -1217,6 +1217,14 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         set slot5463_key [slot_key 5463 mykey]
         R 1 flushall
         R 0 flushall
+        # A slot snapshot left running by an earlier test is ended by the flush.
+        # A hybrid save holds its buffers in the parent until its child is
+        # reaped: wait for that, so the memory baseline below does not include them.
+        wait_for_condition 100 50 {
+            [S 1 rdb_bgsave_in_progress] == 0 && [S 0 rdb_bgsave_in_progress] == 0
+        } else {
+            fail "a save is still running after the flush"
+        }
 
         # we set a delay to write incremental data
         R 0 config set rdb-key-save-delay 1000000
