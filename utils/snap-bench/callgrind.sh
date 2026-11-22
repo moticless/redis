@@ -21,7 +21,7 @@ run() {  # run <mode> <phases: set | setget>
   for i in $(seq 1 300); do $CLI -p $PORT ping 2>/dev/null | grep -q PONG && break; sleep 0.2; done
   $BENCH -p $PORT -q -t set -n $N -P $P -c $C -d $D -r $R > /dev/null
   [ $phases = setget ] && $BENCH -p $PORT -q -t get -n $N -P $P -c $C -d $D -r $R > /dev/null
-  $CLI -p $PORT info | grep -E "^hybrid_snapshot_arena_available|^hybrid_snapshot_arena_va_used|^used_memory:" | tr -d '\r' | tr '\n' ' ' >&2; echo >&2
+  { $CLI -p $PORT info; $CLI -p $PORT debug hybrid-snapshot stats; } | grep -E "^hybrid_snapshot_arena_available|^hybrid_snapshot_arena_va_used|^used_memory:" | tr -d '\r' | tr '\n' ' ' >&2; echo >&2
   $CLI -p $PORT shutdown nosave > /dev/null 2>&1; wait $vp
   grep "^summary:" $f | awk '{print $2}'
 }

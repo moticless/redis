@@ -228,11 +228,24 @@ def save_mode(r):
     """Which save path this build uses: ours (hybrid-snapshot), the teammate POC (bgsave_mode) or valkey (bgsave-default-method)."""
     cfg = r.config_get("hybrid-snapshot")
     if "hybrid-snapshot" in cfg: return "hybrid" if cfg["hybrid-snapshot"] == "yes" else "fork"
-    p = r.info("persistence")
+    p = pinfo(r)
     if "bgsave_mode" in p: return p["bgsave_mode"]                      # teammate POC: fork | hybrid | forkless
     cfg = r.config_get("bgsave-default-method")
     if "bgsave-default-method" in cfg: return "valkey-" + cfg["bgsave-default-method"]
     return "fork"
+
+def pinfo(r):
+    """INFO persistence plus the hybrid snapshot's diagnostic counters (DEBUG HYBRID-SNAPSHOT STATS)."""
+    p = r.info("persistence")
+    try:
+        out = r.execute_command("DEBUG", "HYBRID-SNAPSHOT", "STATS")
+        if isinstance(out, bytes): out = out.decode()
+        for line in out.splitlines():
+            k, sep, v = line.partition(":")
+            if sep: p[k] = int(v) if v.lstrip("-").isdigit() else v
+    except Exception:
+        pass   # another server flavor, or a build without the command
+    return p
 
 IMPL_STATS = ["hybrid_snapshot_last_save_retained_peak", "hybrid_snapshot_last_save_queued_peak", "hybrid_snapshot_retained_limit_aborts", "hybrid_snapshot_save_main_keys",
               "snap_save_main_buckets", "hybrid_snapshot_save_scan_stamped_keys", "hybrid_snapshot_save_epoch_reallocs",
@@ -251,7 +264,7 @@ LIVE_SEEN = {}
 def wait_save(r, poll=0.02):
     LIVE_SEEN.clear(); t0 = time.time()
     while True:
-        p = r.info("persistence")
+        p = pinfo(r)
         if not p.get("rdb_bgsave_in_progress") and not p.get("hybrid_snapshot_save_in_progress", 0): return time.time()
         # When the scan thread finished its last slot (the child may still be busy after it).
         if "scan_done_s" not in LIVE_SEEN and p.get("hybrid_snapshot_save_dicts_total") and p.get("hybrid_snapshot_save_dicts_done") == p.get("hybrid_snapshot_save_dicts_total"):
@@ -418,7 +431,7 @@ def run_cell(a, dataset, rate, est_save):
         t0 = time.time(); rep.r.execute_command("REPLICAOF", "127.0.0.1", str(a.port))
         t_child = None; started = False
         while True:
-            p = r.info("persistence")
+            p = pinfo(r)
             busy = p.get("rdb_bgsave_in_progress") or p.get("hybrid_snapshot_save_in_progress", 0) or p.get("rdb_current_bgsave_type") not in (None, "none", "", 0)
             if busy: started = True
             elif started and t_child is None: t_child = time.time()
@@ -438,7 +451,7 @@ def run_cell(a, dataset, rate, est_save):
         n = max(1, round(ASM_SLOTS * a.asm_slice)); lo, hi = 0, n - 1; dbsize0 = r.dbsize(); row["asm_slots"] = n
         seen = {"busy": False, "t_child": None}
         def on_poll():
-            p = r.info("persistence")
+            p = pinfo(r)
             busy = p.get("rdb_bgsave_in_progress") or p.get("hybrid_snapshot_save_in_progress", 0) or p.get("slot_migration_fork_in_progress", 0)
             if busy: seen["busy"] = True
             elif seen["busy"] and seen["t_child"] is None: seen["t_child"] = time.time()
@@ -460,7 +473,7 @@ def run_cell(a, dataset, rate, est_save):
         sync["asm_back_sec"] = round(b["t1"] - b["t0"], 2)
         if b["err"]: sync["asm_err"] = (sync.get("asm_err") or "") + " back: " + b["err"]
         sync["asm_dbsize_restored"] = int(r.dbsize() == dbsize0)
-    p1 = r.info("persistence"); st = r.info("stats"); tick = os.sysconf("SC_CLK_TCK")
+    p1 = pinfo(r); st = r.info("stats"); tick = os.sysconf("SC_CLK_TCK")
     row.update(save_sec=round(t1 - t0, 2), status=p1.get("rdb_last_bgsave_status"),
                fork_ms=round(st.get("latest_fork_usec", 0) / 1000, 2), cow_mb=p1.get("rdb_last_cow_size", 0) // 2**20,
                cpu_main_s=round((cpu1[0] - cpu0[0]) / tick, 2),

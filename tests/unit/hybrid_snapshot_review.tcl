@@ -44,7 +44,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         $rd exec
         set res [$rd read]
         assert_equal [expr {$queued - 1}] [llength $res]
-        set clones [s hybrid_snapshot_save_overlay_clones]
+        set clones [hybsnap_stat hybrid_snapshot_save_overlay_clones]
         r config set rdb-key-save-delay 0
         rv_wait_done
         r debug hybrid-snapshot window-buckets 2048
@@ -72,7 +72,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         rv_wait_started
         after 500
         for {set i 0} {$i < 1000} {incr i} { r set new:$i v }
-        set overlayed [s hybrid_snapshot_save_overlay_pending]
+        set overlayed [hybsnap_stat hybrid_snapshot_save_overlay_pending]
         set res [r scan 0 count 1500]
         set cur [lindex $res 0]
         set seen [lindex $res 1]
@@ -116,8 +116,8 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         wait_for_condition 3000 100 {
             [s rdb_bgsave_in_progress] == 0 && [s hybrid_snapshot_save_in_progress] == 0
         } else { fail "save did not finish" }
-        set stall_ms [s hybrid_snapshot_save_scan_stall_ms]
-        set stalls [s hybrid_snapshot_save_scan_stalls]
+        set stall_ms [hybsnap_stat hybrid_snapshot_save_scan_stall_ms]
+        set stalls [hybsnap_stat hybrid_snapshot_save_scan_stalls]
         set cpu_ms [expr {[s expire_cycle_cpu_milliseconds] - $cpu0}]
         set expired [s expired_keys]
         r config set rdb-key-save-delay 0
@@ -150,7 +150,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set emitted 0
         for {set i [expr {$nkeys - 1}]} {$i >= 0} {incr i -1} {
             r set key:$i other
-            if {$i % 50 == 0} { set e [s hybrid_snapshot_save_main_keys]; if {$e > $emitted} { set emitted $e } }
+            if {$i % 50 == 0} { set e [hybsnap_stat hybrid_snapshot_save_main_keys]; if {$e > $emitted} { set emitted $e } }
         }
         r config set rdb-key-save-delay 0
         fconfigure $s -blocking 0
@@ -297,7 +297,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
             if {[s hybrid_snapshot_save_queued_bytes] >= 1000000} { set filled 1 }
         }
         set queued0 [s hybrid_snapshot_save_queued_bytes]
-        set main0 [s hybrid_snapshot_save_main_keys]
+        set main0 [hybsnap_stat hybrid_snapshot_save_main_keys]
         # one write to each of 100k distinct keys, most of them not saved yet
         set rd [redis_deferring_client]
         set written 0; set refused 0
@@ -310,7 +310,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         $rd close
         set queued1 [s hybrid_snapshot_save_queued_bytes]
         set retained1 [s hybrid_snapshot_save_retained_bytes]
-        set main1 [s hybrid_snapshot_save_main_keys]
+        set main1 [hybsnap_stat hybrid_snapshot_save_main_keys]
         set running [s hybrid_snapshot_save_in_progress]
         set digest [debug_digest]
         exec kill -CONT $child

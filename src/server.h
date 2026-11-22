@@ -2695,8 +2695,8 @@ struct redisServer {
     size_t hybrid_snapshot_small_max_bytes;    /* Max value size for HYBSNAP_NOFORK class (hybrid_snapshot.c). */
     size_t hybrid_snapshot_max_retained_bytes; /* Hybrid save aborts when the overlay retains more than this (0 = no limit). */
     size_t hybrid_snapshot_max_queued_bytes;   /* Scan thread waits for the child past this much queued output (0 = no bound). */
-    long long stat_hybhybrid_snapshot_retained_limit_aborts;    /* Hybrid saves aborted at the retained-bytes retained limit. */
-    long long stat_hybhybrid_snapshot_retained_limit_fallbacks; /* Classic saves run in place of a hybrid save aborted at the retained limit. */
+    long long stat_hybsnap_retained_limit_aborts;    /* Hybrid saves aborted at the retained limit. */
+    long long stat_hybsnap_retained_limit_fallbacks; /* Classic saves run in place of a hybrid save aborted at the retained limit. */
     size_t hash_max_listpack_entries;
     size_t hash_max_listpack_value;
     /* Hash template config */

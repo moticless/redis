@@ -575,42 +575,49 @@ the single-child rule applies as for any fork.
 | `allocator_allocated_hybrid_arena`, `allocator_active_hybrid_arena`, `allocator_resident_hybrid_arena`, `allocator_frag_bytes_hybrid_arena` | jemalloc statistics of the arena; forkable memory is the process total minus these |
 | `hybrid_snapshot_arena_available` | 1 when the arena exists |
 | `hybrid_snapshot_arena_forkable` | 1 while a classic child has it mapped |
-| `hybrid_snapshot_arena_va_reserved`, `hybrid_snapshot_arena_va_used` | the arena's address range and how much of it has been handed out |
 
-**INFO persistence**
+**INFO persistence**: what an operator watches.
 
 | field | meaning |
 |---|---|
 | `hybrid_snapshot_save_in_progress` | a hybrid save is running |
 | `hybrid_snapshot_save_dicts_total`, `hybrid_snapshot_save_dicts_done` | fork-instant dicts to scan and completed |
-| `hybrid_snapshot_save_keys_nofork`, `hybrid_snapshot_save_keys_fork`, `hybrid_snapshot_save_bytes_sent` | records produced by the scan thread so far, by class, and bytes sent to the child |
-| `hybrid_snapshot_save_main_keys` | keys the main thread emitted ahead of the window |
-| `hybrid_snapshot_save_scan_stamped_keys` | keys the scan thread skipped for their epoch (emitted ahead, or created after the fork instant) |
-| `hybrid_snapshot_save_epoch_reallocs` | keys written ahead that got their epoch in a new allocation (no room in theirs) |
-| `hybrid_snapshot_save_scan_stalls`, `hybrid_snapshot_save_scan_stall_ms` | times the scan thread waited at `hi`, and the time it spent waiting, in the current or last save |
-| `hybrid_snapshot_save_sections`, `hybrid_snapshot_save_section_open_ms`, `hybrid_snapshot_save_section_max_us` | write sections opened while the scan thread ran, the time they stayed open in total and the longest one, in the current or last save |
-| `hybrid_snapshot_save_section_buckets`, `hybrid_snapshot_save_section_crossed` | buckets the thread read while sections were open (of the `W` each one allows), and sections during which it moved to another table (not counted in the buckets) |
+| `hybrid_snapshot_save_keys_nofork`, `hybrid_snapshot_save_keys_fork` | records produced by the scan thread so far, by class |
 | `hybrid_snapshot_save_retained_bytes`, `hybrid_snapshot_last_save_retained_peak` | fork-instant originals kept alive by overlayed buckets, now and at the last save's peak |
 | `hybrid_snapshot_save_queued_bytes`, `hybrid_snapshot_last_save_queued_peak` | bytes in the scan thread's queues and the main thread's queue, now and at the last save's peak |
-| `hybrid_snapshot_save_overlay_pending` | overlayed buckets waiting for write-back |
-| `hybrid_snapshot_save_overlay_buckets`, `hybrid_snapshot_save_overlay_clones` | writes that overlayed a bucket (collisions with the window) and the keys cloned by them, since the current or last save started |
-| `hybrid_snapshot_save_overlay_peak_buckets` | most buckets overlayed at once, over every dict |
-| `hybrid_snapshot_save_overlay_paused_ms` | dict-time rehash and auto-resize were held by overlayed buckets (summed over dicts) |
-| `hybrid_snapshot_detached_dicts` | across saves, dicts their store let go of before the save completed them |
-| `hybrid_snapshot_save_inplace_writes`, `hybrid_snapshot_last_save_inplace_writes`, `hybrid_snapshot_inplace_writes_total` | writes served in place on scanned keys |
 | `hybrid_snapshot_retained_limit_aborts` | saves aborted at the retained limit |
 | `hybrid_snapshot_retained_limit_fallbacks` | classic saves run in place of a hybrid save aborted at the retained limit |
 | `hybrid_snapshot_saves` | hybrid saves started |
 | `hybrid_snapshot_blocked_by` | the module sending saves to the classic child, empty when none |
 
 **INFO cluster**: `cluster_slot_migration_bg_trim_save_wait`, background trims waiting for a save
-to complete its dicts (section 7).
+to complete its dicts (section 8).
+
+**DEBUG HYBRID-SNAPSHOT STATS**: the diagnostic counters, in INFO's `name:value` form, for tests
+and benchmarks; not a stable interface.
+
+| field | meaning |
+|---|---|
+| `hybrid_snapshot_save_bytes_sent` | bytes the scan thread queued for the child |
+| `hybrid_snapshot_save_main_keys` | keys the main thread emitted ahead of the window |
+| `hybrid_snapshot_save_scan_stamped_keys` | keys the scan thread skipped for their epoch (emitted ahead, or created after the fork instant) |
+| `hybrid_snapshot_save_epoch_reallocs` | keys written ahead that got their epoch in a new allocation (no room in theirs) |
+| `hybrid_snapshot_save_scan_stalls`, `hybrid_snapshot_save_scan_stall_ms` | times the scan thread waited at `hi`, and the time it spent waiting, in the current or last save |
+| `hybrid_snapshot_save_sections`, `hybrid_snapshot_save_section_open_ms`, `hybrid_snapshot_save_section_max_us` | write sections opened while the scan thread ran, the time they stayed open in total and the longest one, in the current or last save |
+| `hybrid_snapshot_save_section_buckets`, `hybrid_snapshot_save_section_crossed` | buckets the thread read while sections were open (of the `W` each one allows), and sections during which it moved to another table (not counted in the buckets) |
+| `hybrid_snapshot_save_overlay_pending` | overlayed buckets waiting for write-back |
+| `hybrid_snapshot_save_overlay_buckets`, `hybrid_snapshot_save_overlay_clones` | writes that overlayed a bucket (collisions with the window) and the keys cloned by them, since the current or last save started |
+| `hybrid_snapshot_save_overlay_peak_buckets` | most buckets overlayed at once, over every dict |
+| `hybrid_snapshot_save_overlay_paused_ms` | dict-time rehash and auto-resize were held by overlayed buckets (summed over dicts) |
+| `hybrid_snapshot_save_inplace_writes`, `hybrid_snapshot_last_save_inplace_writes`, `hybrid_snapshot_inplace_writes_total` | writes served in place on scanned keys (they also count adds and stamped rewrites ahead of the thread) |
+| `hybrid_snapshot_detached_dicts` | across saves, dicts their store let go of before the save completed them |
+| `hybrid_snapshot_arena_va_reserved`, `hybrid_snapshot_arena_va_used` | the arena's address range and how much of it has been handed out |
 
 `rdb_last_cow_size` and `current_cow_size` keep their classic meaning: the child's copy-on-write,
 now on the forkable half only. `rdb_bgsave_in_progress`, `aof_rewrite_in_progress` and the done
 status fields are the classic ones.
 
-**DEBUG**: `HYBRID-SNAPSHOT PLACEMENT [dbid]` (placement statistics of the keyspace, arena versus class),
+**DEBUG**: `HYBRID-SNAPSHOT STATS` (above), `HYBRID-SNAPSHOT PLACEMENT [dbid]` (placement statistics of the keyspace, arena versus class),
 `HYBRID-SNAPSHOT DRIFT [dbid]` (up to 50 keys whose placement disagrees with their class),
 `HYBRID-SNAPSHOT WINDOW-BUCKETS [n]` (get or set the window size `W`, buckets per write section; tests).
 
