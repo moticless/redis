@@ -37,7 +37,7 @@
  * - Ownership is an address test (zmalloc_in_hybrid_arena): zfree() and
  *   zrealloc() keep an arena block there; sds, listpack, dict never know.
  * - New arena allocations come only from zmalloc_hybrid*(), and only while
- *   hybrid-snapshot is on (zmalloc_hybrid_arena_enabled); off, plain zmalloc().
+ *   hybrid-snapshot is on (zmalloc_hybrid_arena_is_active); off, plain zmalloc().
  * - DONTFORK is a flag on the mapping; the extent hooks never unmap or remap:
  *   dalloc fails (extent retained), decommit is unsupported (jemalloc's
  *   mmap(MAP_FIXED) would drop the flag); purge (MADV_DONTNEED/FREE) keeps it.
@@ -192,7 +192,7 @@ static inline int zmalloc_in_hybrid_arena(const void *p) {
     return (const char *)p < zmalloc_hybrid_arena_hi && (const char *)p >= zmalloc_hybrid_arena_lo;
 }
 /* Placement gate for new allocations (hybrid-snapshot on). */
-static inline int zmalloc_hybrid_arena_enabled(void) { return zmalloc_hybrid_arena_active; }
+static inline int zmalloc_hybrid_arena_is_active(void) { return zmalloc_hybrid_arena_active; }
 void zmalloc_hybrid_arena_set_active(int active);       /* follows CONFIG hybrid-snapshot; no-op without an arena */
 int zmalloc_hybrid_arena_init(void);                    /* 1 on success, 0 if unavailable */
 int zmalloc_hybrid_arena_set_forkable(int forkable);    /* MADV_DOFORK (1) / MADV_DONTFORK (0) on the range; 1 on success */
@@ -206,13 +206,13 @@ __attribute__((malloc)) void *zmalloc_hybrid_slow(size_t size);
 __attribute__((malloc)) void *zcalloc_hybrid_slow(size_t size);
 void *zmalloc_hybrid_usable_slow(size_t size, size_t *usable);
 static inline void *zmalloc_hybrid(size_t size) {
-    return unlikely(zmalloc_hybrid_arena_enabled()) ? zmalloc_hybrid_slow(size) : zmalloc(size);
+    return unlikely(zmalloc_hybrid_arena_is_active()) ? zmalloc_hybrid_slow(size) : zmalloc(size);
 }
 static inline void *zcalloc_hybrid(size_t size) {
-    return unlikely(zmalloc_hybrid_arena_enabled()) ? zcalloc_hybrid_slow(size) : zcalloc(size);
+    return unlikely(zmalloc_hybrid_arena_is_active()) ? zcalloc_hybrid_slow(size) : zcalloc(size);
 }
 static inline void *zmalloc_hybrid_usable(size_t size, size_t *usable) {
-    return unlikely(zmalloc_hybrid_arena_enabled()) ? zmalloc_hybrid_usable_slow(size, usable) : zmalloc_usable(size, usable);
+    return unlikely(zmalloc_hybrid_arena_is_active()) ? zmalloc_hybrid_usable_slow(size, usable) : zmalloc_usable(size, usable);
 }
 void *zrealloc_hybrid(void *ptr, size_t size);   /* zrealloc, which keeps an arena block in the arena; NULL allocates in the arena */
 __attribute__((malloc)) void *zmalloc_hybrid_arena_no_tcache(size_t size);
@@ -235,7 +235,7 @@ static inline void *zmalloc_usable_like(const void *like, size_t size, size_t *u
 #define zmalloc_hybrid_usable(size, usable) zmalloc_usable(size, usable)
 #define zrealloc_hybrid(ptr, size) zrealloc(ptr, size)
 #define ztrycalloc_hybrid(size) ztrycalloc(size)
-static inline int zmalloc_hybrid_arena_enabled(void) { return 0; }
+static inline int zmalloc_hybrid_arena_is_active(void) { return 0; }
 static inline unsigned zmalloc_hybrid_arena_index(void) { return UINT_MAX; }
 void zmalloc_hybrid_arena_set_active(int active);   /* no-op stubs in zmalloc.c: nothing to gate, no arena tcache to flush */
 void zmalloc_hybrid_arena_tcache_flush(void);

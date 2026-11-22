@@ -360,7 +360,7 @@ void emptyDbDataAsync(kvstore *keys, kvstore *expires, ebuckets hexpires,
 /* Release a detached kvstore dict from the lazyfree thread. No object
  * counts: the store's release (emptyDbDataAsync) already counted its keys. */
 static void lazyfreeFreeDetachedDict(void *args[]) {
-    kvstoreDictUnref(args[0]);
+    kvstoreDictRelease(args[0]);
 }
 
 /* Drop the last reference on a kvstore dict its store already let go of
@@ -373,7 +373,7 @@ void freeDetachedDictAsync(dict *d) {
     if (dictSize(d) > LAZYFREE_THRESHOLD && kvstoreDictDetached(d)) {
         bioCreateLazyFreeJob(lazyfreeFreeDetachedDict,1,d);
     } else {
-        kvstoreDictUnref(d);
+        kvstoreDictRelease(d);
     }
 }
 

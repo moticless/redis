@@ -559,7 +559,7 @@ void *zrealloc_hybrid(void *ptr, size_t size) {
 }
 
 void *ztrycalloc_hybrid(size_t size) {
-    if (!zmalloc_hybrid_arena_enabled()) return ztrycalloc(size);
+    if (!zmalloc_hybrid_arena_is_active()) return ztrycalloc(size);
     if (size >= SIZE_MAX/2) return NULL;
     void *ptr = mallocx(MALLOC_MIN_SIZE(size), hybridArenaFlags() | MALLOCX_ZERO);
     if (ptr) update_zmalloc_stat_alloc(zmalloc_size(ptr));

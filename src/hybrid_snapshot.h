@@ -165,11 +165,11 @@ int hybsnapIsChildNoKeyspace(void);
 /* ---- Classification and placement ---------------------------------------- */
 
 /* Apply the policy to a value: move it into or out of the arena (only the value moves, never the header). */
-void hybsnapPlaceValueArena(robj *o);
+void hybsnapPlaceValueSlow(robj *o);
 
 /* move a value into the arena when hybsnapClassify() says HYBSNAP_NOFORK */
 static inline void hybsnapPlaceValue(robj *o) {
-    if (unlikely(zmalloc_hybrid_arena_enabled())) hybsnapPlaceValueArena(o);
+    if (unlikely(zmalloc_hybrid_arena_is_active())) hybsnapPlaceValueSlow(o);
 }
 
 /* As obj value increase, move it to "common" arena to make it avail to child */

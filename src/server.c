@@ -2431,7 +2431,7 @@ void createSharedObjects(void) {
     /* The shared objects stay in the default (forkable) arena: a child may
      * touch them, and the hybrid child never maps the hybrid arena. They are
      * created before hybsnapArenaInit() turns the arena on (initServer). */
-    serverAssert(!zmalloc_hybrid_arena_enabled() && !zmalloc_in_hybrid_arena(shared.ok));
+    serverAssert(!zmalloc_hybrid_arena_is_active() && !zmalloc_in_hybrid_arena(shared.ok));
 }
 
 void initServerClientMemUsageBuckets(void) {

@@ -363,7 +363,7 @@ dict *kvstoreDictRetain(kvstore *kvs, int didx) {
     return d;
 }
 
-void kvstoreDictUnref(dict *d) {
+void kvstoreDictRelease(dict *d) {
     if (__atomic_sub_fetch(&dictMeta(d)->refcount, 1, __ATOMIC_ACQ_REL) != 0) return;
     kvstore *kvs = d->type->userdata;
     /* A save releases its state before its reference. */
@@ -406,7 +406,7 @@ static void detachDict(kvstore *kvs, int didx, int moving) {
         kvsoDetachFromStore(d);
         if (held) meta->detached = 1;
     }
-    if (!moving) kvstoreDictUnref(d);
+    if (!moving) kvstoreDictRelease(d);
 }
 
 void kvstoreEmpty(kvstore *kvs, void(callback)(dict*)) {
@@ -450,7 +450,7 @@ void kvstoreRelease(kvstore *kvs) {
         if (metadata->rehashing_node)
             metadata->rehashing_node = NULL;
         if (kvs->type->onDictEmpty) kvs->type->onDictEmpty(kvs, didx);
-        kvstoreDictUnref(d);   /* a dict a save still holds lives on, with the struct */
+        kvstoreDictRelease(d);   /* a dict a save still holds lives on, with the struct */
     }
     zfree(kvs->dicts);
 

@@ -749,7 +749,7 @@ static void *hybsnapBlobMove(void *p, size_t bytes, int to_arena) {
  * after in-place growth of a string and after an encoding conversion produced
  * a single-allocation value. Only the value moves; the header (and thus every
  * pointer to it) stays. */
-void hybsnapPlaceValueArena(robj *o) {
+void hybsnapPlaceValueSlow(robj *o) {
     if (!hybsnapEncodingIsNoforkClass(o->type, o->encoding)) return;
     /* nothing to do if inline. kvobj already in no_fork arena */
     if (hybsnapValueIsInline(o->type, o->encoding)) return;
@@ -1956,7 +1956,7 @@ static void hybsnapScanCompleteDict(hybsnapScanCtx *ctx, int s, int didx, int ab
     if (last) { ctx->detached_dicts++; hybsnap_stat_detached_dicts++; }
     __atomic_store_n(&ctx->store[s].dicts[didx], NULL, __ATOMIC_RELAXED);
     if (last && ctx->free_retained) ctx->free_retained(d);
-    else kvstoreDictUnref(d);
+    else kvstoreDictRelease(d);
     ctx->store[s].nrefs--;
     ctx->dicts_done++;
     if (ctx->store[s].nrefs == 0) hybsnapScanStoreDone(ctx, s);

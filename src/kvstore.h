@@ -71,7 +71,7 @@ typedef struct _kvstoreDictIterator {
 
 /* References: one from the store, one more per holder (a running save); a dict another holder references is detached, not freed. */
 dict *kvstoreDictRetain(kvstore *kvs, int didx);
-void kvstoreDictUnref(dict *d);
+void kvstoreDictRelease(dict *d);
 int kvstoreDictRefcount(dict *d);
 int kvstoreDictDetached(dict *d);
 int kvstoreRefcount(kvstore *kvs);
