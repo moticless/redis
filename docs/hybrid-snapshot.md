@@ -429,6 +429,20 @@ A module is compatible with `hybrid-snapshot yes` when:
 3. On the main thread it mutates a key only through a handle opened with `REDISMODULE_WRITE`, and
    from a module thread only under the GIL. The write lookup emits or clones the key's bucket, so a
    later in-place write through a DMA pointer or a type API is covered.
+4. It does not read a key through a handle opened with `REDISMODULE_READ` (or a DMA pointer from
+   it) after the same key was looked up for write in the same command, by a second
+   `RM_OpenKey(..., REDISMODULE_WRITE)` or by an `RM_Call` of a write command. During a save the
+   write lookup may clone the key's bucket or move the key to a new allocation, and the first
+   handle then points at the fork-instant original, which the save owns. Open the key for write
+   first, or close the READ handle before the write.
+5. A module thread does not keep a key open, a DMA pointer, or an `RM_Scan` / `RM_ScanKey` in
+   progress across a point where it gives up the GIL (`RM_ThreadSafeContextUnlock`, `RM_Yield`).
+   While the GIL is released the main thread runs ordinary event loop iterations and closes write
+   sections there, which writes overlayed buckets back and frees the originals.
+
+Rules 3 to 5 are about command-side code, not save callbacks, so they hold for every loaded module
+while `hybrid-snapshot` is `yes`, with or without the declaration below. The server cannot detect a
+violation of them.
 
 A module declares compliance with `REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT`. A module is relevant
 when it registers a data type, a key metadata class, or a PERSISTENCE or FORK_CHILD event handler;
