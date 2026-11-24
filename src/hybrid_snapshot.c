@@ -5646,7 +5646,11 @@ static void hybsnapEpochLayoutTests(void) {
     }
     test_cond("epoch: NONE creates no epoch, ALWAYS always one, for EMBSTR and RAW, short and long keys", ok_mode && saw_embstr_epoch && saw_raw_epoch);
     test_cond("epoch: the epoch, the key and the embedded value fit the allocation; the accounted size too", ok_layout);
-    test_cond("epoch: kvobjAddEpoch works in place and into a new allocation, keeping key and value", ok_add && add_in_place > 0 && add_moved > 0);
+    /* The in-place case needs 4 spare usable bytes in the allocation: jemalloc's
+     * size classes leave them for some of these keys, libc malloc (sanitizer
+     * builds) reports none, so it is required only where the arena exists. */
+    test_cond("epoch: kvobjAddEpoch works in place and into a new allocation, keeping key and value",
+              ok_add && add_moved > 0 && (add_in_place > 0 || !hybsnapArenaExists()));
     hybsnap_epoch_mode = saved_mode;
     hybsnap_epoch_stamp = saved_stamp;
 }
