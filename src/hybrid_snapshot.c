@@ -464,12 +464,29 @@ void updateSlotAllocSize(redisDb *db, int didx, kvobj *kv, int64_t oldsize, int6
  * tcache flags, range-aware zfree/zrealloc) lives in zmalloc.c so that sds,
  * listpack, intset and dict code keep arena memory in the arena without
  * knowing about classes. These are the snapshot-facing entry points. */
+/* 1 when hybrid-snapshot may be on: the arena exists, or the tests asked for
+ * the feature without it (hybrid-snapshot-allow-no-arena). */
+static int hybsnapArenaAllowsFeature(void) {
+    return hybsnapArenaExists() || server.hybrid_snapshot_allow_no_arena;
+}
+
+/* Startup, no arena: the feature has nothing to gain without it, so it is
+ * turned off unless the tests asked for it. */
+static void hybsnapArenaMissing(void) {
+    if (server.hybrid_snapshot && !hybsnapArenaAllowsFeature()) {
+        serverLog(LL_WARNING, "hybrid-snapshot yes is ignored: there is no hybrid arena, saves use the classic fork child.");
+        server.hybrid_snapshot = 0;
+    }
+    hybsnapEpochModeUpdate();
+}
+
 void hybsnapArenaInit(void) {
     hybsnapEpochModeUpdate();
 #ifdef HAVE_HYBRID_ARENA
     if (!zmalloc_hybrid_arena_init()) {
         serverLog(LL_WARNING, "Hybrid arena disabled: could not reserve a DONTFORK address "
-                              "range or create the jemalloc arena; hybrid snapshot runs without it.");
+                              "range or create the jemalloc arena.");
+        hybsnapArenaMissing();
         return;
     }
     zmalloc_hybrid_arena_set_active(server.hybrid_snapshot);       /* new headers, tables and values go there only when on */
@@ -479,7 +496,8 @@ void hybsnapArenaInit(void) {
                          server.hybrid_snapshot ? "MADV_DONTFORK: hybrid snapshot on" : "forkable: hybrid-snapshot no");
 #else
     serverLog(LL_NOTICE, "Hybrid arena unavailable on this platform/allocator (needs 64-bit Linux "
-                         "with jemalloc); hybrid snapshot, if enabled, runs without it.");
+                         "with jemalloc).");
+    hybsnapArenaMissing();
 #endif
 }
 
@@ -583,12 +601,17 @@ void hybsnapChildNoKeyspaceInit(void) {
 }
 
 /* CONFIG SET hybrid-snapshot apply hook: flips the arena, refuses mid-save.
- * Saves take the hybrid path whether or not the hybrid arena exists
- * (without it the CoW benefit is gone but the mechanics are identical, which
- * is what sanitizer builds exercise). Switching is O(1): the arena is flipped
- * forkable when off, and values allocated meanwhile simply live in the
- * default allocator. */
+ * Without the hybrid arena the feature is refused: the mechanics would run
+ * but with no copy-on-write benefit. The tests lift that with
+ * hybrid-snapshot-allow-no-arena, which is how sanitizer builds (libc malloc)
+ * exercise the scan thread and the overlay. Switching is O(1): the arena is
+ * flipped forkable when off, and values allocated meanwhile simply live in
+ * the default allocator. */
 int hybsnapConfigApply(const char **err) {
+    if (server.hybrid_snapshot && !hybsnapArenaAllowsFeature()) {
+        *err = "hybrid-snapshot needs the hybrid arena (64-bit Linux with jemalloc)";
+        return 0;
+    }
     if (server.loading) {   /* applied again by the startup path */
         hybsnapEpochModeUpdate();
         return 1;
@@ -609,7 +632,7 @@ int hybsnapConfigApply(const char **err) {
     }
     hybsnapEpochModeUpdate();
     serverLog(LL_NOTICE, "Hybrid snapshot switched %s at runtime%s", server.hybrid_snapshot ? "on" : "off",
-              hybsnapArenaExists() ? "" : " (no hybrid arena on this platform)");
+              hybsnapArenaExists() ? "" : " (no hybrid arena: test configuration)");
     return 1;
 }
 

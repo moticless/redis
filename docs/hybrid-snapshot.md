@@ -49,8 +49,12 @@ the extent hooks on allocation and recommit. Allocation goes through `zmalloc_hy
 blocks by address range, so no caller needs to know the class to free. The arena exists whenever
 the platform supports it (64-bit Linux, jemalloc) so the switch can change at runtime; while
 `hybrid-snapshot` is off it is forkable and nothing new is placed in it. Without an arena (other
-platforms, `MALLOC=libc`) the hybrid still runs, with the class as a pure size decision and the
-child mapping everything; only the memory win is lost.
+platforms, `MALLOC=libc`) `hybrid-snapshot yes` is refused: `CONFIG SET` returns an error, and at
+startup the server logs a warning and runs with it off. The hidden `hybrid-snapshot-allow-no-arena
+yes` (startup only, set by the test suite's default configuration) lifts the refusal: the hybrid
+then runs with the class as a pure size decision and the child mapping everything, so it has no
+memory benefit. It exists so that sanitizer builds, which use libc malloc, exercise the scan thread
+and the overlay.
 
 ## 2. One save, end to end
 

@@ -73,6 +73,23 @@ proc snap_assert_placement_clean {} {
     }
 }
 
+# The test suite's default configuration lifts this refusal (hybrid-snapshot-allow-no-arena yes).
+start_server {tags {"snapshot"} overrides {hybrid-snapshot-allow-no-arena no hybrid-snapshot yes}} {
+    test {hybrid-snapshot is refused on a build without the hybrid arena} {
+        if {[snap_arena_available]} {
+            assert_equal {hybrid-snapshot yes} [r config get hybrid-snapshot]
+        } else {
+            assert_equal {hybrid-snapshot no} [r config get hybrid-snapshot]
+            verify_log_message 0 "*hybrid-snapshot yes is ignored*" 0
+            assert_error {*needs the hybrid arena*} {r config set hybrid-snapshot yes}
+            assert_equal {hybrid-snapshot no} [r config get hybrid-snapshot]
+            r bgsave
+            waitForBgsave r
+            assert_equal 0 [s hybrid_snapshot_saves]
+        }
+    }
+}
+
 start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save "" repl-diskless-sync no}} {
     if {1} {
         r config set hybrid-snapshot-small-max-bytes 4096
