@@ -1606,8 +1606,8 @@ static void hashTypeTmplDeleteFields(robj *o, robj **argv, int n, vec *vdeleted,
 #define HASH_LP_NO_TTL 0
 
 struct listpackEx *listpackExCreate(void) {
-    /* Hybrid snapshot: the struct is always HYBSNAP_NOFORK and is never moved
-     * afterwards (its ExpireMeta may be registered in ebuckets). */
+    /* Hybrid snapshot: born in the arena; hybsnapPlaceValue() moves it out
+     * with a listpack over the threshold. */
     listpackEx *lpt = zcalloc_hybrid(sizeof(*lpt));
     lpt->meta.trash = 1;
     lpt->lp = NULL;
@@ -3328,11 +3328,7 @@ void hashTypeConvertListpack(robj *o, int enc) {
         lpt->lp = o->ptr;
         o->encoding = OBJ_ENCODING_LISTPACK_EX;
         o->ptr = lpt;
-        /* Hybrid snapshot: the new struct is arena-born while the listpack is
-         * where its class put it. Bring the two together (and both out of the
-         * arena for a key with module metadata, which the fork child
-         * serializes). The struct's ExpireMeta is not registered yet. */
-        hybsnapPlaceValue(o);
+        hybsnapPlaceValue(o);   /* struct and listpack on one side of the arena, by size */
     } else if (enc == OBJ_ENCODING_HT) {
         hashTypeIterator hi;
         dict *dict;

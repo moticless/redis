@@ -701,10 +701,8 @@ static hybsnapValueClass hybsnapKeyClass(const robj *o) {
         void *a = hybsnapValueAllocPtr(o);
         return hybsnapClassify(o->type, o->encoding, a ? zmalloc_size(a) : 0);
     }
-    /* LISTPACK_EX: the class follows the struct. The struct holds the
-     * ExpireMeta registered in the db's ebuckets, so it is never moved; when
-     * it is in the arena the child cannot read it and the key MUST be served
-     * by the background thread, wherever the listpack itself lives. */
+    /* LISTPACK_EX: o->ptr is the struct; placement keeps its listpack on the
+     * same side. */
     /* The arena is a range: the value pointer is as good as its allocation
      * start, and is never dereferenced (hybsnapOriginalSharesValue relies on it). */
     if (o->ptr == NULL || !zmalloc_in_hybrid_arena(o->ptr)) return HYBSNAP_FORK;
@@ -785,31 +783,19 @@ void hybsnapPlaceValueSlow(robj *o) {
         break;
     }
     case OBJ_ENCODING_LISTPACK_EX: {
-        /* Two allocations. The struct is arena-born (listpackExCreate) and is
-         * NEVER moved: its ExpireMeta may be registered in the db's ebuckets.
-         * The listpack follows the struct: struct in the arena -> listpack in
-         * the arena (the key is served by the background thread regardless of
-         * size, so no "too big" move-out); struct outside (legacy) -> the
-         * listpack must be outside too, or the fork child would dereference
-         * arena memory. */
+        /* Two allocations, kept on one side, chosen by the listpack's size as
+         * for a plain listpack. The struct may move (as in defrag): ebuckets
+         * reference the hash object, not the struct. */
         listpackEx *lpt = o->ptr;
-        int lp_in = zmalloc_in_hybrid_arena(lpt->lp);
-        int st_in = zmalloc_in_hybrid_arena(lpt);
-        if (force_fork) {
-            /* Module metadata: both pieces must leave the arena. Moving the
-             * struct is only legal while its ExpireMeta is not registered in
-             * the db's ebuckets, which holds at every placement call site
-             * (kvobjSet insertion funnel, dbSetValue swap, metadata attach:
-             * the db unregisters before and re-registers after). */
-            if (st_in) {
-                lpt = hybsnapBlobMove(lpt, sizeof(*lpt), 0);
-                o->ptr = lpt;
-            }
-            if (zmalloc_in_hybrid_arena(lpt->lp)) lpt->lp = hybsnapBlobMove(lpt->lp, lpBytes(lpt->lp), 0);
-            break;
+        if (lpt->lp == NULL) break;
+        hybsnapValueClass want = force_fork ? HYBSNAP_FORK : hybsnapClassify(o->type, o->encoding, zmalloc_size(lpt->lp));
+        int to_arena = (want == HYBSNAP_NOFORK);
+        if (!!zmalloc_in_hybrid_arena(lpt) != to_arena) {
+            lpt = hybsnapBlobMove(lpt, sizeof(*lpt), to_arena);
+            o->ptr = lpt;
         }
-        if (st_in && !lp_in) lpt->lp = hybsnapBlobMove(lpt->lp, lpBytes(lpt->lp), 1);
-        else if (!st_in && lp_in) lpt->lp = hybsnapBlobMove(lpt->lp, lpBytes(lpt->lp), 0);
+        if (!!zmalloc_in_hybrid_arena(lpt->lp) != to_arena)
+            lpt->lp = hybsnapBlobMove(lpt->lp, lpBytes(lpt->lp), to_arena);
         break;
     }
     default:
@@ -1004,7 +990,11 @@ static void hybsnapPlacementDriftReply(client *c, redisDb *db, int limit) {
             drift = NULL;
         } else if (kv->encoding == OBJ_ENCODING_LISTPACK_EX) {
             listpackEx *lpt = kv->ptr;
-            if (zmalloc_in_hybrid_arena(lpt) != zmalloc_in_hybrid_arena(lpt->lp)) drift = "listpackex-split";
+            int in = !!zmalloc_in_hybrid_arena(lpt);
+            hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, zmalloc_size(lpt->lp));
+            if (in != !!zmalloc_in_hybrid_arena(lpt->lp)) drift = "listpackex-split";
+            else if (want == HYBSNAP_NOFORK && !in) drift = "nofork-outside";
+            else if (want == HYBSNAP_FORK && in) drift = "fork-inside";
         } else {
             void *a = hybsnapValueAllocPtr(kv);
             hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, zmalloc_size(a));
@@ -1065,10 +1055,11 @@ static void hybsnapPlacementScan(redisDb *db, hybsnapPlacementStats *st) {
         if (hybsnapValueIsInline(kv->type, kv->encoding)) continue;
         if (kv->encoding == OBJ_ENCODING_LISTPACK_EX) {
             listpackEx *lpt = kv->ptr;
-            int st_in = zmalloc_in_hybrid_arena(lpt), lp_in = zmalloc_in_hybrid_arena(lpt->lp);
-            if (st_in && !lp_in) st->drift_nofork_outside++;
-            if (!st_in && lp_in) st->violations++;   /* child would read arena memory */
-            if (!st_in && hdr_in) st->drift_nofork_outside++;   /* legacy struct outside */
+            int st_in = !!zmalloc_in_hybrid_arena(lpt), lp_in = !!zmalloc_in_hybrid_arena(lpt->lp);
+            hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, zmalloc_size(lpt->lp));
+            if (st_in != lp_in) st->violations++;   /* the two pieces go together: one side reads both */
+            else if (want == HYBSNAP_NOFORK && !st_in) st->drift_nofork_outside++;
+            else if (want == HYBSNAP_FORK && st_in) st->drift_fork_inside++;
             continue;
         }
         void *a = hybsnapValueAllocPtr(kv);
@@ -4777,6 +4768,35 @@ static void hybsnapPlacementTests(void) {
         hybsnapPlaceValue(kv);
         test_cond("policy hook moves an oversized listpack out", !zmalloc_in_hybrid_arena(kv->ptr) && hybsnapKeyClass(kv) == HYBSNAP_FORK);
         decrRefCount(kv);
+    }
+    {
+        /* Listpack with field TTLs: struct and listpack go together, by the listpack's size. */
+        robj *o = createObject(OBJ_HASH, lpNew(0));
+        o->encoding = OBJ_ENCODING_LISTPACK;
+        o->ptr = lpAppend(o->ptr, (unsigned char*)"field", 5);
+        o->ptr = lpAppend(o->ptr, (unsigned char*)"value", 5);
+        hashTypeConvert(NULL, o, OBJ_ENCODING_LISTPACK_EX);
+        kvobj *kv = kvobjSet(key, o, 0);
+        listpackEx *lpt = kv->ptr;
+        test_cond("small listpackEx hash: struct and listpack in the arena, class NOFORK",
+                  zmalloc_in_hybrid_arena(lpt) && zmalloc_in_hybrid_arena(lpt->lp) && hybsnapKeyClass(kv) == HYBSNAP_NOFORK);
+        lpt->lp = lpAppend(lpt->lp, (unsigned char*)buf, 6000);
+        hybsnapPlaceValue(kv);
+        lpt = kv->ptr;
+        test_cond("policy hook moves an oversized listpackEx out, struct and listpack",
+                  !zmalloc_in_hybrid_arena(lpt) && !zmalloc_in_hybrid_arena(lpt->lp) && hybsnapKeyClass(kv) == HYBSNAP_FORK);
+        test_cond("listpackEx content and meta preserved", lpt->meta.trash == 1 && lpLength(lpt->lp) == 4);
+        decrRefCount(kv);
+
+        o = createObject(OBJ_HASH, lpNew(0));
+        o->encoding = OBJ_ENCODING_LISTPACK;
+        o->ptr = lpAppend(o->ptr, (unsigned char*)"field", 5);
+        o->ptr = lpAppend(o->ptr, (unsigned char*)buf, 6000);
+        hashTypeConvert(NULL, o, OBJ_ENCODING_LISTPACK_EX);
+        lpt = o->ptr;
+        test_cond("large listpack hash gaining field TTLs stays outside the arena, struct too",
+                  !zmalloc_in_hybrid_arena(lpt) && !zmalloc_in_hybrid_arena(lpt->lp));
+        decrRefCount(o);
     }
     {
         robj *o = createIntsetObject();
