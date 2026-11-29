@@ -427,10 +427,8 @@ kvobj *kvobjSet(sds key, robj *val, uint32_t keyMetaBits) {
         keyMetaTransition((kvobj *) val, kv);
     
     decrRefCount(val);
-    /* Hybrid snapshot placement policy: small single-allocation values live in
-     * the hybrid arena. kvobjSet() is the funnel for every keyspace
-     * insertion (dbAdd, RDB/AOF load, RESTORE, overwrite). */
-    hybsnapPlaceValue(kv);
+    
+    hybsnapPlaceValue(kv); /* move across arena by need */
     return kv;
 }
 

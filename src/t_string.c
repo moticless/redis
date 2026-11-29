@@ -1410,7 +1410,7 @@ void appendCommand(client *c) {
         if (server.memory_tracking_enabled)
             oldsize = kvobjAllocSize(o);
         o->ptr = sdscatlen(o->ptr,append->ptr,append_len);
-        hybsnapPlaceValue(o); /* may leave the hybrid arena when crossing the threshold */
+        hybsnapPlaceValue(o); /* may move value in/out hybrid arena when cross threshold */
         if (server.memory_tracking_enabled)
             updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldsize, kvobjAllocSize(o));
         totlen = sdslen(o->ptr);

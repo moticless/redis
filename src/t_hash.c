@@ -3271,7 +3271,7 @@ static void hashTypeConvertTmplToListpackOrHT(robj *o, int lp_enc, int with_hfe)
 
     o->ptr = new_ptr;
     o->encoding = target_enc;
-    hybsnapPlaceValue(o);   /* hybrid snapshot: a single-allocation value again, or an arena-born listpackEx struct */
+    hybsnapPlaceValue(o);   /* move across arena by need */
 }
 
 /* TMPL_LP -> TMPL_ARRAY */
