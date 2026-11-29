@@ -20,6 +20,9 @@ from the review date and have moved since.
   clean. After that only the hybrid, review, introspection and hash-field-expire suites were run.
 - Not reviewed by this work: `2ef040b84` (a listpack hash with field TTLs is placed by size) and
   the uncommitted edits in the main checkout.
+- S3 (see "Simplifications" below) was verified with the C unit tests (231), `unit/hybrid_snapshot` (98 ok) and
+  `unit/cluster/atomic-slot-migration` (122 ok), both with `hybrid-snapshot yes`. Not run on it:
+  TSan, ASan, the full suite.
 
 ## Decisions waiting
 
@@ -61,12 +64,20 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
 `server.lfu_decay_time` and `server.unixtime` through `LFUDecrAndReturn`, `o->lru` against
 `RM_SetLRU`, `kvBits.no_evict`. `hybsnapMsgHdr` writes 4 uninitialized padding bytes to the pipe.
 
-## Simplifications not started
+## Simplifications
 
-- **S3. Fold `hybsnapScanCtx` into `hybsnapSave`** (about 150 lines; the cost is rewriting the C
-  unit tests that drive the engine with plain strings). Smaller pieces: drop the generation stamp,
-  remove `cur_dict`, remove `ctx->hi`, gather the file statics into one struct, derive dict
-  completion from `lo` instead of the ring and the event notifier (about 120 lines, medium risk).
+- **S3, done except two pieces.** `hybsnapScanCtx` is folded into `hybsnapSave`: one
+  struct, the scan calls `hybsnapSaveDispatch` / `WindowDone` / `ThreadDone` / `StoreDone` and
+  `freeDetachedDictAsync` directly, the four hook pointers are gone, and `num_stores`, `skip_dicts`
+  and `skipped_keys` merged into `dbnum`, `trim_slots` and `keys_skipped`. The generation stamp,
+  `cur_dict` and `ctx->hi` are removed. About 40 lines net; the diff is large because of the rename.
+  - The unit tests were not rewritten: the save keeps three test-only fields (`test_dispatch`,
+    `test_dict_done`, `test_priv`), and with `test_dispatch` set the save's own steps are skipped.
+    `has_ov`, `ov_priv`, `skip_stamped` and `hybsnapGuardPriv.user` stay for the same reason.
+    Removing them means rewriting the tests to drive a real save.
+  - Lost with the generation stamp: the assertion that a queried dict belongs to this save.
+  - Left: gather the file statics into one struct; derive dict completion from `lo` instead of
+    the ring and the event notifier (about 120 lines, medium risk).
 - **S4. The overlay.** One mechanism for "the store lets go of a held dict" (removes the `detached`
   flag and the store refcount, 100 to 120 lines, closes B13 and B14); key the ring by a hash
   instead of the dense scan index; drop the overlay's own pause and `paused_ms`; delete
@@ -144,4 +155,5 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
 - Sanitizers: `make MALLOC=libc SANITIZER=thread|address REDIS_CFLAGS='-DREDIS_TEST'` in a clean
   copy of the tree (a stale `src/.make-settings` gives an uninstrumented binary); TSan needs
   `setarch $(uname -m) -R` in front of the server and of `./runtest` on this kernel.
-- C unit tests: `./src/redis-server test hybrid_snapshot` (227 with jemalloc, 169 with libc).
+- C unit tests: `./src/redis-server test hybrid_snapshot` (231 with jemalloc; the libc count was
+  not recounted).

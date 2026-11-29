@@ -125,8 +125,8 @@ end of each dict.
    - *Main thread.* Capture per-db (and per-slot) key and expire counts for `RESIZEDB` /
      `SLOT_INFO`.
 2. **Freeze.**
-   - *Main thread.* For every non-empty keyspace dict take one reference, stamp it `(generation,
-     PENDING)` and record it in the save's table; install the store's snapshot guard. Nothing is
+   - *Main thread.* For every non-empty keyspace dict take one reference, mark it
+     `PENDING` and record it in the save's table; install the store's snapshot guard. Nothing is
      paused, nothing allocated per dict.
 3. **Fork.**
    - *Main thread.* `redisFork()`. The arena stays `MADV_DONTFORK`.
@@ -378,10 +378,8 @@ released on the lazyfree thread outlives its detached dicts. This is what lets F
 kvstore release run while the save still reads the dict. An atomic slot migration's trim never
 detaches one: a background trim of slots the node no longer serves waits until the save has
 completed every one of its dicts, and SFLUSH of slots the save holds runs as an active trim,
-deleting key by key (section 8). A generation
-stamp on every dict the save touched identifies its own state; because the save releases every
-state it attached before its guard comes off, no state can outlive its save and no leftover
-handling exists.
+deleting key by key (section 8). The save releases every state it attached before its guard comes
+off, so no state outlives its save and no leftover handling exists.
 
 ## 5. Memory model and bounds
 
@@ -633,7 +631,7 @@ save, its keyspace stays with the save`, `Hybrid snapshot: falling back to the f
 '...' has not declared ...`, `Hybrid arena made forkable for a ... child` and `... back to
 MADV_DONTFORK`.
 
-**Unit tests**: `redis-server test hybrid_snapshot` (scan engine, placement, overlay, references),
+**Unit tests**: `redis-server test hybrid_snapshot` (scan, placement, overlay, references),
 `tests/unit/hybrid_snapshot.tcl` (the harness race workload, every entry point, every interaction above).
 
 ## 11. Glossary
