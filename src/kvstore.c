@@ -351,12 +351,15 @@ static inline kvstoreDictMetaBase *dictMeta(dict *d) { return (kvstoreDictMetaBa
 
 /* References. A dict is owned by its store (one reference from creation) and
  * may be held by a running save (one more, taken at freeze for every
- * fork-instant dict). A store that frees, empties or moves a dict another
- * holder references detaches it instead: the dict leaves the slot table and
- * the store's bookkeeping, keeps its save state, and is released by the last
- * holder. Every dict holds a reference on its store (its dictType lives
- * there), so a store struct outlives its detached dicts. The counts are
- * atomic: the lazyfree thread releases stores. */
+ * fork-instant dict). A store that frees an emptied dict another holder
+ * references detaches it instead: the dict leaves the slot table and the
+ * store's bookkeeping, keeps its save state, and is released by the last
+ * holder. Emptying, releasing or moving a held dict is not supported
+ * (kvstoreEmpty, kvstoreRelease and kvstoreMoveDict assert): the server hands
+ * a flushed db to the save whole, and a slot trim waits for the save or
+ * deletes key by key. Every dict holds a reference on its store (its dictType
+ * lives there), so a store struct outlives its detached dicts. The counts
+ * are atomic: the lazyfree thread releases stores. */
 dict *kvstoreDictRetain(kvstore *kvs, int didx) {
     dict *d = kvs->dicts[didx];
     if (d) __atomic_add_fetch(&dictMeta(d)->refcount, 1, __ATOMIC_RELAXED);
@@ -382,12 +385,12 @@ int kvstoreRefcount(kvstore *kvs) { return __atomic_load_n(&kvs->refcount, __ATO
 
 /* Take dict didx out of the store's slot table and drop the store's
  * reference ('moving': the caller re-attaches the dict elsewhere and keeps
- * the reference). A dict that lives on (moved, or held by a save) takes its
- * layout bookkeeping out of the store now, off the rehashing list first of
- * all (the cron must not touch it any more), and is cut loose from the
- * save's overlay bookkeeping of this store; a dict only a save still
- * holds is marked detached so the dict callbacks skip the store for it
- * from here on. The key count is the caller's business. */
+ * the reference; never a held dict). A dict that lives on (moved, or held by
+ * a save) takes its layout bookkeeping out of the store now, off the
+ * rehashing list first of all (the cron must not touch it any more), and is
+ * cut loose from the save's overlay bookkeeping of this store; a dict only a
+ * save still holds is marked detached so the dict callbacks skip the store
+ * for it from here on. The key count is the caller's business. */
 static void detachDict(kvstore *kvs, int didx, int moving) {
     dict *d = kvs->dicts[didx];
     kvstoreDictMetaBase *meta = dictMeta(d);
@@ -414,12 +417,7 @@ void kvstoreEmpty(kvstore *kvs, void(callback)(dict*)) {
         dict *d = kvstoreGetDict(kvs, didx);
         if (!d)
             continue;
-        if (kvstoreDictRefcount(d) > 1) {
-            /* A save reads it: hand it over instead of emptying it. */
-            detachDict(kvs, didx, 0);
-            if (kvs->type->onDictEmpty) kvs->type->onDictEmpty(kvs, didx);
-            continue;
-        }
+        assert(kvstoreDictRefcount(d) == 1);   /* a store a save reads is handed over whole, not emptied */
         kvstoreDictMetaBase *metadata = (kvstoreDictMetaBase *)dictMetadata(d);
         if (metadata->rehashing_node)
             metadata->rehashing_node = NULL;
@@ -450,7 +448,8 @@ void kvstoreRelease(kvstore *kvs) {
         if (metadata->rehashing_node)
             metadata->rehashing_node = NULL;
         if (kvs->type->onDictEmpty) kvs->type->onDictEmpty(kvs, didx);
-        kvstoreDictRelease(d);   /* a dict a save still holds lives on, with the struct */
+        assert(kvstoreDictRefcount(d) == 1);   /* no save holds a dict of a store being released */
+        kvstoreDictRelease(d);
     }
     zfree(kvs->dicts);
 
@@ -736,11 +735,8 @@ int kvstoreNumDicts(kvstore *kvs) {
 }
 
 /* Move dict from one kvstore to another. The dict's logical size moves with
- * it (what the source counted for it, adds and deletes in overlayed
- * buckets included). A dict a save is reading is moved as it is, its save state
- * with it: the save keeps reading the fork-instant layout, writes back or drops
- * its overlayed buckets when it completes the slot, and the dict stays out of the
- * destination's layout bookkeeping until then. */
+ * it. A dict a save holds is never moved (asserted): a slot trim waits for
+ * the save or deletes key by key. */
 void kvstoreMoveDict(kvstore *kvs, kvstore *dst, int didx) {
     assert(kvs->num_dicts > didx);
     assert(kvs->num_dicts == dst->num_dicts);
@@ -748,7 +744,7 @@ void kvstoreMoveDict(kvstore *kvs, kvstore *dst, int didx) {
 
     dict *d = kvs->dicts[didx];
     if (d == NULL) return;
-    kvstoreDictMetaBase *meta = (kvstoreDictMetaBase *)dictMetadata(d);
+    assert(kvstoreDictRefcount(d) == 1);
     long long lsize = kvstoreDictSize(kvs, didx);
 
     /* Adjust source kvstore */
@@ -764,11 +760,9 @@ void kvstoreMoveDict(kvstore *kvs, kvstore *dst, int didx) {
     dst->dicts[didx] = d;
     dst->allocated_dicts += 1;
     kvstoreKeyCountAdd(dst, didx, lsize, lsize);
-    if (!meta->detached) {
-        kvstoreDictBucketChanged(d, dictBuckets(d));
-        if (dictIsRehashing(d))
-            kvstoreDictRehashingStarted(d);
-    }
+    kvstoreDictBucketChanged(d, dictBuckets(d));
+    if (dictIsRehashing(d))
+        kvstoreDictRehashingStarted(d);
 }
 
 /* Returns kvstore iterator that can be used to iterate through sub-dictionaries.

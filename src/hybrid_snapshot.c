@@ -1929,8 +1929,7 @@ static void hybsnapScanCompleteDict(hybsnapSave *sv, int s, int didx, int aborte
     int last = kvstoreDictRefcount(d) == 1;   /* the save outlived the store's hold on it */
     if (last) { sv->detached_dicts++; hybsnap_stat_detached_dicts++; }
     __atomic_store_n(&sv->store[s].dicts[didx], NULL, __ATOMIC_RELAXED);
-    if (last && !sv->test_dispatch) freeDetachedDictAsync(d);   /* the server's: on BIO */
-    else kvstoreDictRelease(d);
+    kvstoreDictRelease(d);   /* a detached one is empty by now: freed here */
     sv->store[s].nrefs--;
     sv->dicts_done++;
     if (sv->store[s].nrefs == 0) hybsnapScanStoreDone(sv, s);
@@ -4898,7 +4897,7 @@ static void hybsnapRefcountTests(void) {
     unsigned long saved_w = hybsnapGetWindowBuckets();
     hybsnapSetWindowBuckets(1);
 
-    /* ---- A: the table and the references; a dict moved out during the save ---- */
+    /* ---- A: the table and the references ---- */
     hybsnapSave *sv = hybsnapTestScanCreate(stores, 1, hybsnapTestDispatch, hybsnapTestDictDone, st);
     st->sv = sv;
     hybsnapScanSetOverlay(sv, &hooks, privs);
@@ -4919,58 +4918,21 @@ static void hybsnapRefcountTests(void) {
     /* A write to a table dict the thread has not reached attaches it (an overlayed bucket whose duplicate chain lacks the key). */
     serverAssert(kvstoreDictDelete(ks, 3, "k:0:3:7") == DICT_OK);
     test_cond("refs: the write attached dict 3", kvstoreOverlayIsAttached(ks, 3) && kvstoreDictSize(ks, 3) == 49);
-    /* Move dict 3 to another store while the save holds it (the slot-trim path
-     * of atomic slot migration), then release that store the way BIO does. */
-    kvstore *tmp = kvstoreCreate(&KvstoreTestType, &noval, HYBSNAP_TEST_DICT_BITS, KVSTORE_ALLOCATE_DICTS_ON_DEMAND);
-    kvstoreMoveDict(ks, tmp, 3);
-    test_cond("refs: the moved dict left the slot with its logical size; the save still holds it",
-              kvstoreGetDict(ks, 3) == NULL && kvstoreGetDict(tmp, 3) == d3 && kvstoreDictRefcount(d3) == 2 &&
-              kvstoreSize(ks) == 52 && kvstoreSize(tmp) == 49 && kvstoreDictDetached(d3) &&
-              hybsnapScanDictState(sv, 0, 3) == HYBSNAP_DICT_PENDING);
-    kvstoreRelease(tmp);
-    test_cond("refs: the released store left the dict to the save", kvstoreDictRefcount(d3) == 1 && d3->type->userdata == tmp);
     hybsnapSectionClose();
     while (!hybsnapScanIsFinished(sv)) { hybsnapScanHandleCompletions(sv); usleep(100); }
     hybsnapScanHandleCompletions(sv);
     atomicGet(st->dispatched, dispatched);
     atomicGet(st->bad, bad);
     hybsnapScanProgress(sv, &t, &sc, &dn, &kd);
-    test_cond("refs: the fork-instant keys of both dicts were dispatched, the moved one included; the post-fork ones never",
+    test_cond("refs: the fork-instant keys of both dicts were dispatched, the deleted one included; the post-fork ones never",
               dispatched == 100 && bad == 0 && kd == 100 && st->seen[0][3][7]);
-    test_cond("refs: two table entries, both completed, the moved dict freed by the save",
+    test_cond("refs: two table entries, both completed, both still their store's",
               t == 2 && sc == 2 && dn == 2 && st->done_calls[0][0] == 1 && st->done_calls[0][3] == 1 &&
-              hybsnapScanDetachedDicts(sv) == 1 && !hybsnapScanDictNotDone(sv, 0, 3));
+              hybsnapScanDetachedDicts(sv) == 0 && !hybsnapScanDictNotDone(sv, 0, 3) &&
+              kvstoreGetDict(ks, 3) == d3 && kvstoreDictRefcount(d3) == 1 && kvstoreSize(ks) == 101);
     hybsnapTestScanRelease(sv);
 
-    /* ---- B: the store emptied (FLUSH) while the save reads it ---- */
-    memset(st->seen, 0, sizeof(st->seen));
-    memset(st->done_calls, 0, sizeof(st->done_calls));
-    atomicSet(st->dispatched, 0);
-    atomicSet(st->bad, 0);
-    st->inserted[0][1] = st->inserted[0][2] = 6;   /* k:0:1:5 and k:0:2:5 are fork-instant now */
-    sv = hybsnapTestScanCreate(stores, 1, hybsnapTestDispatch, hybsnapTestDictDone, st);
-    st->sv = sv;
-    hybsnapScanSetOverlay(sv, &hooks, privs);
-    hybsnapSectionOpen();
-    test_cond("refs: second save starts", hybsnapScanStart(sv) == C_OK);
-    d0 = kvstoreGetDict(ks, 0);
-    kvstoreEmpty(ks, NULL);
-    test_cond("refs: emptying the store hands its fork-instant dicts to the save",
-              kvstoreSize(ks) == 0 && kvstoreGetDict(ks, 0) == NULL && kvstoreDictRefcount(d0) == 1 && kvstoreDictDetached(d0) &&
-              hybsnapScanDictState(sv, 0, 0) != HYBSNAP_DICT_DONE);
-    serverAssert(kvstoreDictAddRaw(ks, 0, hybsnapTestKey(0, 0, 60), NULL) != NULL);   /* a fresh dict in the slot */
-    test_cond("refs: the slot's new dict is not the save's", kvstoreGetDict(ks, 0) != d0 && !kvstoreOverlayIsAttached(ks, 0));
-    hybsnapSectionClose();
-    while (!hybsnapScanIsFinished(sv)) { hybsnapScanHandleCompletions(sv); usleep(100); }
-    hybsnapScanHandleCompletions(sv);
-    atomicGet(st->dispatched, dispatched);
-    atomicGet(st->bad, bad);
-    hybsnapScanProgress(sv, &t, &sc, &dn, &kd);
-    test_cond("refs: the detached dicts were walked to the end and freed by the save; the new key never dispatched",
-              dispatched == 52 && bad == 0 && t == 3 && dn == 3 && hybsnapScanDetachedDicts(sv) == 3 && kvstoreSize(ks) == 1);
-    hybsnapTestScanRelease(sv);
-
-    /* ---- C: a table dict that empties under the save, in a store that frees empty dicts ---- */
+    /* ---- B: a table dict that empties under the save, in a store that frees empty dicts ---- */
     kvstore *fs = kvstoreCreate(&KvstoreTestType, &noval, HYBSNAP_TEST_DICT_BITS, KVSTORE_ALLOCATE_DICTS_ON_DEMAND | KVSTORE_FREE_EMPTY_DICTS);
     kvstore *fstores[1] = { fs };
     serverAssert(kvstoreDictAddRaw(fs, 3, hybsnapTestKey(0, 3, 0), NULL) != NULL);
@@ -4987,7 +4949,7 @@ static void hybsnapRefcountTests(void) {
     st->sv = sv;
     hybsnapScanSetOverlay(sv, &hooks, privs);
     hybsnapSectionOpen();
-    test_cond("refs: third save starts", hybsnapScanStart(sv) == C_OK);
+    test_cond("refs: second save starts", hybsnapScanStart(sv) == C_OK);
     dict *f3 = kvstoreGetDict(fs, 3);
     serverAssert(kvstoreDictDelete(fs, 3, "k:0:3:0") == DICT_OK);   /* deferred: an overlayed bucket without the key, the dict logically empty */
     kvstoreFreeDictIfNeeded(fs, 3);
@@ -5336,9 +5298,8 @@ static int ovTestKeyInHalf(dict *d, int didx, int n, int upper, char *used, char
 }
 
 /* The index of overlayed buckets by scan position: a write-back takes
- * exactly the buckets whose position is below the one it is given, a dict
- * that left its store is written back like the others, and many buckets of one
- * dict are written back in position order.
+ * exactly the buckets whose position is below the one it is given, and many
+ * buckets of one dict are written back in position order.
  * No scan thread: a test 'prepare' hook defers every write at a position it
  * chooses. */
 static void hybsnapOverlayWindowTests(void) {
@@ -5390,13 +5351,8 @@ static void hybsnapOverlayWindowTests(void) {
               kvstoreOverlayWriteBack(11) == 1 && !dictFind(d0, lo0) && !dictFind(d0, hi0) && dictSize(d0) == (unsigned long)N - 2 &&
               dictFind(d1, k1) != NULL && kvstoreDictFind(ks, 1, k1) == NULL);
 
-    /* Dict 1 leaves its store (the slot-trim move) with its bucket still overlayed: written back all the same. */
-    kvstore *tmp = kvstoreCreate(&KvstoreTestType, &noval, HYBSNAP_TEST_DICT_BITS, KVSTORE_ALLOCATE_DICTS_ON_DEMAND);
-    kvstoreMoveDict(ks, tmp, 1);
-    test_cond("overlay window: the moved dict keeps its overlayed bucket", kvstoreDictDetached(d1) && kvstoreOverlayPending() == 1);
-    test_cond("overlay window: a write-back past window 11 writes back the moved dict's bucket",
+    test_cond("overlay window: a write-back past window 11 writes back dict 1's bucket",
               kvstoreOverlayWriteBack(12) == 0 && !dictFind(d1, k1) && dictSize(d1) == (unsigned long)N - 1 && cnt.frees == cnt.clones);
-    kvstoreRelease(tmp);
 
     /* Four windows at once: both halves of dict 0 (window 20) and of dict 2 (window 21). */
     serverAssert(ovTestKeyInHalf(d0, 0, N, 0, used[0], lo0, sizeof(lo0)) && ovTestKeyInHalf(d0, 0, N, 1, used[0], hi0, sizeof(hi0)) &&
@@ -5418,7 +5374,7 @@ static void hybsnapOverlayWindowTests(void) {
     long iterated = ovTestCountIter(ks, &has_new, NULL);
     uint64_t logical = kvstoreSize(ks);
     test_cond("overlay window: scan and iteration see the logical keyspace across the windows",
-              (uint64_t)scanned == logical && (uint64_t)iterated == logical && logical == 3ULL * N - 5);
+              (uint64_t)scanned == logical && (uint64_t)iterated == logical && logical == 4ULL * N - 6);
     test_cond("overlay window: positions 20 and 21 are written back in turn",
               kvstoreOverlayWriteBack(21) == 2 && dictFind(d0, lo0) != NULL && dictFind(d0, hi0) == NULL && dictFind(d2, lo2) != NULL &&
               kvstoreOverlayWriteBack(22) == 0 && dictFind(d2, lo2) == NULL && dictFind(d2, hi2) == NULL && cnt.frees == cnt.clones);
@@ -5450,7 +5406,7 @@ static void hybsnapOverlayWindowTests(void) {
     hybsnapTestScanRelease(sv);
     test_cond("overlay window: after the release nothing is overlayed and nothing is frozen",
               kvstoreOverlayPending() == 0 && !kvstoreOverlayIsAttached(ks, 0) && !kvstoreOverlayIsAttached(ks, 2) &&
-              kvstoreSize(ks) == 3ULL * N - 15);
+              kvstoreSize(ks) == 4ULL * N - 16);
     for (int didx = 0; didx < HYBSNAP_TEST_DICTS; didx++) zfree(used[didx]);
     kvstoreRelease(ks);
     zfree(st);

@@ -27,8 +27,8 @@
  * the overlay, is kvstore_overlay.h. What stays here: the iterators' overlay
  * position, the dict metadata the overlay hangs off (kvstoreDictMetaBase) and dict
  * references (kvstoreDictRetain), by which a save keeps reading a dict its store
- * let go of (FLUSHDB, SWAPDB, a freed empty dict): the store detaches the dict
- * instead of freeing it and the last holder releases it.
+ * let go of (a freed empty dict): the store detaches the dict instead of
+ * freeing it and the last holder releases it.
  *
  * Portions of this file are available under BSD3 terms; see REDISCONTRIBUTIONS for more information.
  */
@@ -70,7 +70,7 @@ typedef struct _kvstoreDictIterator {
 
 /* ---- Dict references (see KVSTORE OVERLAY above) ---------------------------- */
 
-/* References: one from the store, one more per holder (a running save); a dict another holder references is detached, not freed. */
+/* References: one from the store, one more per holder (a running save); an emptied dict another holder references is detached, not freed. */
 dict *kvstoreDictRetain(kvstore *kvs, int didx);
 void kvstoreDictRelease(dict *d);
 int kvstoreDictRefcount(dict *d);

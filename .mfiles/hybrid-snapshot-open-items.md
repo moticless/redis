@@ -20,9 +20,11 @@ from the review date and have moved since.
   clean. After that only the hybrid, review, introspection and hash-field-expire suites were run.
 - Not reviewed by this work: `2ef040b84` (a listpack hash with field TTLs is placed by size) and
   the uncommitted edits in the main checkout.
-- S3 (see "Simplifications" below) was verified with the C unit tests (231), `unit/hybrid_snapshot` (98 ok) and
-  `unit/cluster/atomic-slot-migration` (122 ok), both with `hybrid-snapshot yes`. Not run on it:
-  TSan, ASan, the full suite.
+- S3 (`1d63d3e0a`, see "Simplifications" below) and the removal of the unreachable held-dict
+  paths (B13, B14) were verified with the C unit tests (224), `unit/hybrid_snapshot` (98 ok),
+  `unit/cluster/atomic-slot-migration` (122 ok), `integration/replication` (85 ok) and
+  `unit/other` (43 ok), all with `hybrid-snapshot yes`. Not run on them: TSan, ASan, the full
+  suite.
 
 ## Decisions waiting
 
@@ -43,10 +45,15 @@ from the review date and have moved since.
 
 None is known to corrupt data or crash in a flow the server reaches today.
 
+B13 and B14 are closed: the paths they were in were unreachable in the server and are
+removed. `kvstoreEmpty`, `kvstoreRelease` and `kvstoreMoveDict` now assert that no dict is held by
+a save; FLUSHDB hands the db to the save whole, a full-sync load kills the save first, and a slot
+trim waits for the save or deletes key by key. `freeDetachedDictAsync` went with them (the only
+detached dict left is an emptied one, freed inline), and so did the 7 unit test conditions that
+moved, released or emptied a held dict.
+
 | ID | What | Note |
 |---|---|---|
-| B13 | `kvstoreRelease` does not mark a still-held dict detached and frees `kvs->dicts`; a later `kvstoreOverlayRelease` reads it | No server flow reaches it. S4.1 removes it |
-| B14 | `detached` is never cleared: a held dict moved by `kvstoreMoveDict` is never rehashed in its destination | Unit-test-only path. S4.1 removes it |
 | B16 | ABORT can be framed after a truncated head message; the child may exit 1 and record an error for an intentional abort | S1.6 removes it |
 | B19 | A negative `rdb-key-save-delay` is ignored, so tests that pace a save with it run unpaced with hybrid on | Low value |
 | B21 | `moduleHasSaveCallbacks` misses modules that subscribe only to `CLUSTER_SLOT_MIGRATION` and counts FORK_CHILD handlers, which run in the parent | Changes which modules force a classic save: a policy choice |
@@ -66,7 +73,7 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
 
 ## Simplifications
 
-- **S3, done except two pieces.** `hybsnapScanCtx` is folded into `hybsnapSave`: one
+- **S3, done except two pieces (`1d63d3e0a`).** `hybsnapScanCtx` is folded into `hybsnapSave`: one
   struct, the scan calls `hybsnapSaveDispatch` / `WindowDone` / `ThreadDone` / `StoreDone` and
   `freeDetachedDictAsync` directly, the four hook pointers are gone, and `num_stores`, `skip_dicts`
   and `skipped_keys` merged into `dbnum`, `trim_slots` and `keys_skipped`. The generation stamp,
@@ -78,8 +85,10 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
   - Lost with the generation stamp: the assertion that a queried dict belongs to this save.
   - Left: gather the file statics into one struct; derive dict completion from `lo` instead of
     the ring and the event notifier (about 120 lines, medium risk).
-- **S4. The overlay.** One mechanism for "the store lets go of a held dict" (removes the `detached`
-  flag and the store refcount, 100 to 120 lines, closes B13 and B14); key the ring by a hash
+- **S4. The overlay.** One mechanism for "the store lets go of a held dict": partly done with B13
+  and B14 (asserts in `kvstoreEmpty`, `kvstoreRelease`, `kvstoreMoveDict`). Left: make
+  `freeDictIfNeeded` return for a held dict, which removes the `detached` flag and the store
+  refcount; key the ring by a hash
   instead of the dense scan index; drop the overlay's own pause and `paused_ms`; delete
   `kvstoreDictTwoPhaseUnlinkFreeKey` (unused `key` argument); dead pieces (`ov->kvs`, `enter`
   called twice); the six arena ternaries in `dict.c` as one inline; split the two-part header.
@@ -155,5 +164,5 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
 - Sanitizers: `make MALLOC=libc SANITIZER=thread|address REDIS_CFLAGS='-DREDIS_TEST'` in a clean
   copy of the tree (a stale `src/.make-settings` gives an uninstrumented binary); TSan needs
   `setarch $(uname -m) -R` in front of the server and of `./runtest` on this kernel.
-- C unit tests: `./src/redis-server test hybrid_snapshot` (231 with jemalloc; the libc count was
+- C unit tests: `./src/redis-server test hybrid_snapshot` (224 with jemalloc; the libc count was
   not recounted).

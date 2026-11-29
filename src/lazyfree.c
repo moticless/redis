@@ -369,26 +369,6 @@ void emptyDbDataAsync(kvstore *keys, kvstore *expires, ebuckets hexpires,
                          blessed, (void *)(uintptr_t)callback, userdata);
 }
 
-/* Release a detached kvstore dict from the lazyfree thread. No object
- * counts: the store's release (emptyDbDataAsync) already counted its keys. */
-static void lazyfreeFreeDetachedDict(void *args[]) {
-    kvstoreDictRelease(args[0]);
-}
-
-/* Drop the last reference on a kvstore dict its store already let go of
- * (kvstore.c detachDict): a hybrid save held it, e.g. while a FLUSHDB
- * emptied its store, and is done with it now. Nothing else can reach it, so
- * a large one goes to the lazyfree thread, where the store would have freed
- * it. Only a detached one: its dict callbacks no longer touch the store. */
-void freeDetachedDictAsync(dict *d) {
-    serverAssert(kvstoreDictRefcount(d) == 1);
-    if (dictSize(d) > LAZYFREE_THRESHOLD && kvstoreDictDetached(d)) {
-        bioCreateLazyFreeJob(lazyfreeFreeDetachedDict,1,d);
-    } else {
-        kvstoreDictRelease(d);
-    }
-}
-
 /* Free the key tracking table.
  * If the table is huge enough, free it in async way. */
 void freeTrackingRadixTreeAsync(rax *tracking) {

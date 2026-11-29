@@ -370,12 +370,11 @@ thread writes back what is left, resumes rehashing and auto-resize, marks the
 dict DONE and drops the save's reference. From then on writes to it are classic writes.
 
 **References.** A dict is owned by its store (one reference) and held by a running save (one
-more, taken at freeze). A store that frees, empties or moves a dict another holder references
-detaches it instead: the dict leaves the store's dict table and bookkeeping, keeps its save
-state, and is freed by the last holder; when that is the save, a large one is freed on the
-lazyfree thread, as its store would have done. Every dict holds a reference on its store, so a store
-released on the lazyfree thread outlives its detached dicts. This is what lets FLUSHDB and a
-kvstore release run while the save still reads the dict. An atomic slot migration's trim never
+more, taken at freeze). A store that frees an emptied dict another holder references detaches it
+instead: the dict leaves the store's dict table and bookkeeping, keeps its save state, and is
+freed by the last holder. Every dict holds a reference on its store, so a store outlives its
+detached dicts. A store never empties, releases or moves a held dict (asserted in `kvstore.c`):
+FLUSHDB hands the db's structures to the save whole (section 8). An atomic slot migration's trim never
 detaches one: a background trim of slots the node no longer serves waits until the save has
 completed every one of its dicts, and SFLUSH of slots the save holds runs as an active trim,
 deleting key by key (section 8). The save releases every state it attached before its guard comes

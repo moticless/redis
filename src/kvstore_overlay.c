@@ -491,8 +491,8 @@ unsigned long kvsoDictSize(kvstore *kvs, int didx) {
  * Write-back, release
  * ========================================================================== */
 
-/* The dict leaves its store (kvstore.c detachDict: freed while a save holds
- * it, emptied, moved): nothing reaches its overlay through the store any
+/* The dict leaves its store (kvstore.c detachDict: an emptied dict freed
+ * while a save holds it): nothing reaches its overlay through the store any
  * more. Its buckets stay in the index and are written back like any other
  * once the window has passed them; the overlay waits for the save's release. */
 void kvsoDetachFromStore(dict *d) {
