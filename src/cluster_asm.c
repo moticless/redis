@@ -3401,9 +3401,6 @@ static void asmTrimJobPopulateDeltaHistograms(kvstore *kvs, void *userdata) {
     for (int didx = 0; didx < kvstoreNumDicts(kvs); didx++) {
         dict *d = kvstoreGetDict(kvs, didx);
         if (!d) continue;
-        /* No dict a hybrid save still holds is moved here (asmTrimJobStart):
-         * the save's thread would be reading it right now. */
-        serverAssert(!kvstoreDictDetached(d));
         kvstoreDictIterator it;
         kvstoreInitDictSafeIterator(&it, kvs, didx);
         dictEntry *de;

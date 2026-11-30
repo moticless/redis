@@ -85,13 +85,13 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
   - Lost with the generation stamp: the assertion that a queried dict belongs to this save.
   - Left: gather the file statics into one struct; derive dict completion from `lo` instead of
     the ring and the event notifier (about 120 lines, medium risk).
-- **S4. The overlay.** One mechanism for "the store lets go of a held dict": partly done with B13
-  and B14 (asserts in `kvstoreEmpty`, `kvstoreRelease`, `kvstoreMoveDict`). Left: make
-  `freeDictIfNeeded` return for a held dict, which removes the `detached` flag and the store
-  refcount; key the ring by a hash
-  instead of the dense scan index; drop the overlay's own pause and `paused_ms`; delete
-  `kvstoreDictTwoPhaseUnlinkFreeKey` (unused `key` argument); dead pieces (`ov->kvs`, `enter`
-  called twice); the six arena ternaries in `dict.c` as one inline; split the two-part header.
+- **S4. The overlay.** Done: B13 and B14 (asserts in `kvstoreEmpty`, `kvstoreRelease`,
+  `kvstoreMoveDict`); the store refcount; the `detached` flag (a store does not free an emptied
+  dict a save holds, the save asks it to when it completes the dict; INFO
+  `hybrid_snapshot_detached_dicts` removed); `kvstoreDictTwoPhaseUnlinkFreeKey`; `ov->kvs`; the
+  second `enter` call; the six arena ternaries in `dict.c` (`dictAlloc`). Left: key the ring by a
+  hash instead of the dense scan index; drop the overlay's own pause and `paused_ms`; split the
+  two-part header.
 - **S5. Save orchestration.** Reuse `rdbSaveToSlavesSockets` / `rdbSaveBackground` with a hook
   instead of re-implementing them (about 100 lines); one format-ops table instead of the `kind` +
   `aof_cmd_form` + `slots_form` + `rdb_channel` if-chains; `hybsnapKillChild()` by child type;
@@ -102,8 +102,8 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
   `server.memory_tracking_enabled` (off by default), and it would move `o->ptr` inside an
   accounting call. If drift matters, add explicit `hybsnapPlaceValue` calls at the listpack and
   intset growth sites instead.
-- **S6 leftovers.** Three class predicates (`hybsnapEncodingIsNoforkClass`, `hybsnapClassify`,
-  `hybsnapKeyClass`) where two would do; `ext_word` / `ext`.
+- **S6 leftovers.** `ext_word` / `ext`. The three class predicates were looked at and kept: they
+  answer different questions (may, should by size, is) and merging two saves about three lines.
 - **S7 leftovers.** No INFO field says why the last save aborted; no figure for time parked at the
   queue bound; no latency-monitor sample for the abort path. `hybrid-snapshot-max-queued-bytes`
   could be a constant in a first version.

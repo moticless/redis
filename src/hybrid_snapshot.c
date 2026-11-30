@@ -186,7 +186,6 @@ typedef struct hybsnapShared {
 struct hybsnapSave {
     /* The scan: the fork-instant dicts, the scan thread and its progress. */
     hybsnapScanStore *store;           /* dbnum entries, one per db. */
-    long detached_dicts;            /* Table dicts their store let go of before the save completed them (freed here). Main thread. */
     int ended;                      /* Main thread: every store completed; the save holds no dict any more. */
     uint32_t epoch;                 /* this save's epoch (set at freeze): a key whose epoch is at least this was serialized
                                        by the main thread or born after the fork instant, and the thread skips it */
@@ -432,8 +431,6 @@ static size_t hybsnapSaveLastRetainedPeak(void);
 /* Bytes queued for the child (main-thread queue plus the thread's outbound queue); the peak over the last save. */
 static size_t hybsnapSaveQueuedBytes(void);
 static size_t hybsnapSaveLastQueuedPeak(void);
-/* Fork-instant dicts their store let go of (cumulative). */
-static long hybsnapSaveDetachedDicts(void);
 /* Main-thread work: keys emitted ahead of the window, of which given an epoch in a new allocation; keys the thread
  * skipped for their epoch; in-place writes behind it (this save, last save). */
 static int64_t hybsnapSaveMainKeys(void);
@@ -1440,8 +1437,7 @@ static void hybsnapRetiredFree(void) {
  * walks and what the main thread compares a live dict against: a dict that
  * is not the table's entry for its slot (created or swapped in since the
  * fork instant, or the slot completed) holds nothing of the save. The store
- * may free, empty or move a table dict meanwhile: it detaches it and the
- * save, holding its reference, reads it to the end and releases it. The
+ * never frees a table dict meanwhile (the save holds a reference). The
  * rest of the state (overlay, pause) is attached on first touch
  * and freed when the dict completes. */
 
@@ -1515,7 +1511,6 @@ static void hybsnapScanSetOverlay(hybsnapSave *sv, const kvstoreOverlayHooks *ho
     sv->ov_priv = store_privdata;
 }
 
-static long hybsnap_stat_detached_dicts = 0;   /* table dicts freed by a save, across saves (INFO hybrid_snapshot_detached_dicts) */
 
 /* Set up the scan of the save's dbnum kvstores (one per db: db->keys). Nothing
  * is frozen or started until hybsnapScanFreeze() and hybsnapScanStartThread().
@@ -1643,9 +1638,7 @@ static struct kvstoreDictOverlay *hybsnapOverlayGuard(void *privdata, kvstore *k
 
 /* Freeze one store: every dict non-empty now becomes the save's (a reference,
  * its word stamped PENDING, its pointer in the save's table). The thread walks
- * that table, never the live slot table, so the store may free, empty or move
- * these dicts meanwhile: it detaches them and the save releases them when
- * they complete. A dict empty now, or allocated later, holds nothing of
+ * that table, never the live slot table. A dict empty now, or allocated later, holds nothing of
  * the fork instant: the guard leaves it alone (an empty store is never scanned
  * nor guarded). */
 static void hybsnapScanFreezeStore(hybsnapSave *sv, int s) {
@@ -1911,14 +1904,11 @@ static void hybsnapScanStateRelease(dict *d) {
 static void hybsnapScanCompleteDict(hybsnapSave *sv, int s, int didx, int aborted) {
     /* The thread no longer reads this dict: whatever buckets are still
      * overlayed (normally none: they are written back as the window moves) go back to
-     * the dict, the dict is unfrozen, and the save's reference goes: a dict
-     * its store let go of meanwhile (freed, emptied, moved and released) is
-     * freed here, a large one on the lazyfree thread. */
+     * the dict, the dict is unfrozen, and the save's reference goes. */
     dict *d = hybsnapTableDict(sv, s, didx);
     serverAssert(d != NULL);
-    /* DONE first: the release below writes the overlay back and then asks the
-     * store whether the dict may be freed, through the public kvstore entry
-     * points, i.e. through the guard. An aborted dict is still SCANNING at
+    /* DONE first: the code below asks the store whether the dict may be
+     * freed, through the public kvstore entry points, i.e. through the guard. An aborted dict is still SCANNING at
      * this point, and the guard would attach a fresh overlay and state to a
      * table dict in that state, which this completion would then leave
      * behind for the dict's eventual free to trip over (seen with the slot
@@ -1926,10 +1916,9 @@ static void hybsnapScanCompleteDict(hybsnapSave *sv, int s, int didx, int aborte
     hybsnapWordStore(d, HYBSNAP_DICT_DONE);
     hybsnapScanStateRelease(d);
     if (sv->test_dict_done) sv->test_dict_done(sv->test_priv, s, didx, aborted);
-    int last = kvstoreDictRefcount(d) == 1;   /* the save outlived the store's hold on it */
-    if (last) { sv->detached_dicts++; hybsnap_stat_detached_dicts++; }
     __atomic_store_n(&sv->store[s].dicts[didx], NULL, __ATOMIC_RELAXED);
-    kvstoreDictRelease(d);   /* a detached one is empty by now: freed here */
+    kvstoreDictRelease(d);
+    kvstoreFreeDictIfNeeded(sv->store[s].kvs, didx);   /* emptied under the save: its store kept it until now */
     sv->store[s].nrefs--;
     sv->dicts_done++;
     if (sv->store[s].nrefs == 0) hybsnapScanStoreDone(sv, s);
@@ -2104,10 +2093,6 @@ int hybsnapSaveIsInProgress(void) {
  * retained-limit abort counter are reported next to it. */
 static size_t hybsnapSaveRetainedBytes(void) { return hybsnap_save ? hybsnap_save->retained_bytes : 0; }
 static size_t hybsnapSaveLastRetainedPeak(void) { return hybsnap_last_retained_peak; }
-/* Fork-instant dicts their store let go of (freed, flushed, moved out by a
- * slot trim) before the save completed them: the save read them to the end
- * and freed them. */
-static long hybsnapSaveDetachedDicts(void) { return hybsnap_stat_detached_dicts; }
 
 /* Main-thread emission (emit-ahead): bytes queued for the scan thread to
  * forward to the child (main-thread queue plus the thread's outbound queue),
@@ -2227,7 +2212,6 @@ static sds hybsnapDebugStats(sds info) {
         "hybrid_snapshot_save_inplace_writes:%" PRId64 "\r\n", hybsnapSaveInplaceWrites(),
         "hybrid_snapshot_last_save_inplace_writes:%" PRId64 "\r\n", hybsnapSaveLastInplaceWrites(),
         "hybrid_snapshot_inplace_writes_total:%lld\r\n", server.stat_hybsnap_inplace_writes,
-        "hybrid_snapshot_detached_dicts:%ld\r\n", hybsnapSaveDetachedDicts(),
         "hybrid_snapshot_arena_va_reserved:%zu\r\n", hybsnapArenaVaReserved(),
         "hybrid_snapshot_arena_va_used:%zu\r\n", hybsnapArenaVaUsed()));
 }
@@ -3983,7 +3967,6 @@ static void hybsnapTestScanRelease(hybsnapSave *sv) {
     zfree(sv);
 }
 
-static long hybsnapScanDetachedDicts(hybsnapSave *sv) { return sv ? sv->detached_dicts : 0; }
 
 /* Test helper: freeze and spawn the thread in one call, with no fork in
  * between. On a failed spawn nothing was scanned: complete whatever was
@@ -4866,8 +4849,8 @@ static void ovTestScanCb(void *priv, const dictEntry *de, dictEntry **plink) {
 }
 
 /* The save holds a reference on every fork-instant dict and walks
- * its own table of them. A store that frees, empties or moves one of them
- * during the save detaches it; the save reads it to the end and frees it. */
+ * its own table of them. One emptied during the save stays in its store
+ * until the save completes it. */
 static void hybsnapRefcountTests(void) {
     dictType noval = KvstoreDictTestType;
     noval.no_value = 1;
@@ -4908,7 +4891,7 @@ static void hybsnapRefcountTests(void) {
               kvstoreDictRefcount(d0) == 2 && kvstoreDictRefcount(d3) == 2 && kvstoreDictRefcount(kvstoreGetDict(ks, 1)) == 1);
     test_cond("refs: an empty or missing dict holds nothing of the save: DONE from the start",
               hybsnapScanDictState(sv, 0, 3) == HYBSNAP_DICT_PENDING && hybsnapScanDictState(sv, 0, 1) == HYBSNAP_DICT_DONE &&
-              !hybsnapScanDictNotDone(sv, 0, 2) && kvstoreRefcount(ks) == 1 + 3);
+              !hybsnapScanDictNotDone(sv, 0, 2));
     serverAssert(kvstoreDictAddRaw(ks, 1, hybsnapTestKey(0, 1, 5), NULL) != NULL);   /* post-fork keys the dispatch would flag as bad */
     serverAssert(kvstoreDictAddRaw(ks, 2, hybsnapTestKey(0, 2, 5), NULL) != NULL);
     test_cond("refs: writes to dicts outside the table attach nothing",
@@ -4928,7 +4911,7 @@ static void hybsnapRefcountTests(void) {
               dispatched == 100 && bad == 0 && kd == 100 && st->seen[0][3][7]);
     test_cond("refs: two table entries, both completed, both still their store's",
               t == 2 && sc == 2 && dn == 2 && st->done_calls[0][0] == 1 && st->done_calls[0][3] == 1 &&
-              hybsnapScanDetachedDicts(sv) == 0 && !hybsnapScanDictNotDone(sv, 0, 3) &&
+              !hybsnapScanDictNotDone(sv, 0, 3) &&
               kvstoreGetDict(ks, 3) == d3 && kvstoreDictRefcount(d3) == 1 && kvstoreSize(ks) == 101);
     hybsnapTestScanRelease(sv);
 
@@ -4956,14 +4939,14 @@ static void hybsnapRefcountTests(void) {
     /* The overlayed bucket holds the dict's layout, so the emptied dict is not freed yet: it goes at the release. */
     test_cond("refs: the emptied dict is logically empty and stays with the save until the overlay is released",
               kvstoreGetDict(fs, 3) == f3 && kvstoreDictSize(fs, 3) == 0 && kvstoreDictRefcount(f3) == 2 &&
-              !kvstoreDictDetached(f3) && hybsnapScanDictState(sv, 0, 3) == HYBSNAP_DICT_PENDING && kvstoreSize(fs) == 20);
+              hybsnapScanDictState(sv, 0, 3) == HYBSNAP_DICT_PENDING && kvstoreSize(fs) == 20);
     hybsnapSectionClose();
     while (!hybsnapScanIsFinished(sv)) { hybsnapScanHandleCompletions(sv); usleep(100); }
     hybsnapScanHandleCompletions(sv);
     atomicGet(st->dispatched, dispatched);
     atomicGet(st->bad, bad);
     test_cond("refs: its fork-instant key was still dispatched; the delete written back at release, the dict freed",
-              dispatched == 21 && bad == 0 && hybsnapScanDetachedDicts(sv) == 1 && kvstoreGetDict(fs, 3) == NULL);
+              dispatched == 21 && bad == 0 && kvstoreGetDict(fs, 3) == NULL);
     hybsnapTestScanRelease(sv);
     hybsnapSetWindowBuckets(saved_w);
     kvstoreRelease(fs);

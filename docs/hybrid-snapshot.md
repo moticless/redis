@@ -362,18 +362,16 @@ from the registered metadata.
 
 **Write-back and release.** A bucket stays overlayed only while the thread may still read it. At
 the end of every write section and once per cron tick, if `lo` has moved since the last time, the
-main thread writes back every overlayed bucket whose position is below `lo`, detached dicts
-included: the bucket's head is set to the duplicate chain, the
+main thread writes back every overlayed bucket whose position is below `lo`: the bucket's head is set to the duplicate chain, the
 dict's entry count is adjusted by the difference, and each original is released (its header; its
 value too unless the clone took it over). When the thread publishes SCANNED for a dict, the main
 thread writes back what is left, resumes rehashing and auto-resize, marks the
 dict DONE and drops the save's reference. From then on writes to it are classic writes.
 
 **References.** A dict is owned by its store (one reference) and held by a running save (one
-more, taken at freeze). A store that frees an emptied dict another holder references detaches it
-instead: the dict leaves the store's dict table and bookkeeping, keeps its save state, and is
-freed by the last holder. Every dict holds a reference on its store, so a store outlives its
-detached dicts. A store never empties, releases or moves a held dict (asserted in `kvstore.c`):
+more, taken at freeze). A store does not free an emptied dict a save holds: the dict stays in
+its slot and the save asks the store to free it when it completes the dict. A store is never released while a save holds one of its dicts, so
+it outlives them. A store never empties, releases or moves a held dict (asserted in `kvstore.c`):
 FLUSHDB hands the db's structures to the save whole (section 8). An atomic slot migration's trim never
 detaches one: a background trim of slots the node no longer serves waits until the save has
 completed every one of its dicts, and SFLUSH of slots the save holds runs as an active trim,
@@ -611,7 +609,6 @@ and benchmarks; not a stable interface.
 | `hybrid_snapshot_save_overlay_peak_buckets` | most buckets overlayed at once, over every dict |
 | `hybrid_snapshot_save_overlay_paused_ms` | dict-time rehash and auto-resize were held by overlayed buckets (summed over dicts) |
 | `hybrid_snapshot_save_inplace_writes`, `hybrid_snapshot_last_save_inplace_writes`, `hybrid_snapshot_inplace_writes_total` | writes served in place on scanned keys (they also count adds and stamped rewrites ahead of the thread) |
-| `hybrid_snapshot_detached_dicts` | across saves, dicts their store let go of before the save completed them |
 | `hybrid_snapshot_arena_va_reserved`, `hybrid_snapshot_arena_va_used` | the arena's address range and how much of it has been handed out |
 
 `rdb_last_cow_size` and `current_cow_size` keep their classic meaning: the child's copy-on-write,
@@ -646,8 +643,7 @@ MADV_DONTFORK`.
   slot only (and, in lower case, for an entry of the overlay index ring).
 - **frozen**: a dict the save holds as of the fork instant: referenced and stamped at the freeze,
   until it is DONE. **attached**: a frozen dict that has an overlay (`kvstoreOverlayIsAttached`),
-  which the guard gives it on demand. **detached**: a frozen dict its store let go of (FLUSHDB, a
-  kvstore release); the save keeps reading it and frees it.
+  which the guard gives it on demand.
 - **write back**: installing an overlayed bucket's duplicate chain in the dict and releasing its
   originals, once the thread is past the bucket. "Drain" is used for the queues to the child only.
 - **pending save**: a bucket (and the keys in it) whose fork-instant content the save has not taken yet;

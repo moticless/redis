@@ -27,8 +27,7 @@
  * the overlay, is kvstore_overlay.h. What stays here: the iterators' overlay
  * position, the dict metadata the overlay hangs off (kvstoreDictMetaBase) and dict
  * references (kvstoreDictRetain), by which a save keeps reading a dict its store
- * let go of (a freed empty dict): the store detaches the dict instead of
- * freeing it and the last holder releases it.
+ * would have freed (an emptied dict): the store keeps it until the save is done with it.
  *
  * Portions of this file are available under BSD3 terms; see REDISCONTRIBUTIONS for more information.
  */
@@ -70,12 +69,10 @@ typedef struct _kvstoreDictIterator {
 
 /* ---- Dict references (see KVSTORE OVERLAY above) ---------------------------- */
 
-/* References: one from the store, one more per holder (a running save); an emptied dict another holder references is detached, not freed. */
+/* References: one from the store, one more per holder (a running save); a held dict is not freed when it empties. */
 dict *kvstoreDictRetain(kvstore *kvs, int didx);
 void kvstoreDictRelease(dict *d);
 int kvstoreDictRefcount(dict *d);
-int kvstoreDictDetached(dict *d);
-int kvstoreRefcount(kvstore *kvs);
 
 typedef int (kvstoreScanShouldSkipDict)(dict *d, int didx);
 typedef int (kvstoreExpandShouldSkipDictIndex)(int didx);
@@ -127,8 +124,6 @@ typedef struct {
     /* Dict identity and lifetime (set for every dict of the store). */
     int didx;                   /* the dict's index in its kvstore (for the snapshot hooks) */
     int refcount;               /* holders: the owning store, a running save; atomic */
-    int detached;               /* out of the store's slot table, kept by a holder: the dict callbacks
-                                   skip the store's bookkeeping for it */
 } kvstoreDictMetaBase;
 
 #define KVSTORE_ALLOCATE_DICTS_ON_DEMAND (1<<0)
@@ -190,7 +185,6 @@ dictEntry *kvstoreDictFind(kvstore *kvs, int didx, void *key);
 dictEntry *kvstoreDictAddRaw(kvstore *kvs, int didx, void *key, dictEntry **existing);
 dictEntryLink kvstoreDictTwoPhaseUnlinkFind(kvstore *kvs, int didx, const void *key, int *table_index);
 void kvstoreDictTwoPhaseUnlinkFree(kvstore *kvs, int didx, dictEntryLink plink, int table_index);
-void kvstoreDictTwoPhaseUnlinkFreeKey(kvstore *kvs, int didx, dictEntryLink plink, int table_index, const void *key);
 int kvstoreDictDelete(kvstore *kvs, int didx, const void *key);
 dict *kvstoreGetDict(kvstore *kvs, int didx);
 void kvstoreFreeDictIfNeeded(kvstore *kvs, int didx);

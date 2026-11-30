@@ -958,7 +958,7 @@ int dbGenericDelete(redisDb *db, robj *key, int async, int flags) {
             /* Set the key to NULL in the main dictionary. */
             kvstoreDictSetAtLink(db->keys, slot, NULL, &link, 0);
         }
-        kvstoreDictTwoPhaseUnlinkFreeKey(db->keys, slot, link, table, key->ptr);
+        kvstoreDictTwoPhaseUnlinkFree(db->keys, slot, link, table);
 
         /* remove key from histogram */
         if(!(flags & DB_FLAG_NO_UPDATE_KEYSIZES))

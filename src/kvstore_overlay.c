@@ -80,8 +80,6 @@ typedef struct kvsoBucket {
 } kvsoBucket;
 
 typedef struct kvstoreDictOverlay {
-    kvstore *kvs;               /* the store the dict is in; NULL once the dict left it (detached: no more
-                                   accesses through the store, the overlay only waits for the release) */
     int didx;                   /* the dict's slot */
     dict *d;                    /* the frozen dict itself (the store's dict of slot didx while owned) */
     int nb;                     /* overlayed buckets */
@@ -380,13 +378,8 @@ static kvsoBucket *kvsoBucketCreate(int didx, kvstoreDictOverlay *ov, int table,
  * Attach, write sections
  * ========================================================================== */
 
-/* Start of a main-thread write on a frozen dict (see kvstoreOverlayEnterFn). */
-static inline void kvsoEnter(kvstoreDictOverlay *ov) {
-    if (ov->h->enter) ov->h->enter(ov->privdata);
-}
-
 /* May the frozen chain of 'key' be written in place? If not, *pos is the
- * scan position the bucket is deferred at. Must be called after kvsoEnter()
+ * scan position the bucket is deferred at. Must be called after the 'enter' hook
  * (the answer is only stable inside a write section). Without a prepare hook
  * the overlay is pure copy-on-write at position 0. */
 static inline kvstoreOverlayPrepareResult kvsoPrepare(int didx, kvstoreDictOverlay *ov, const void *key, uint64_t *pos) {
@@ -413,7 +406,6 @@ void kvstoreOverlayAttach(kvstore *kvs, int didx)
     kvstoreDictMetaBase *meta = (kvstoreDictMetaBase *)dictMetadata(d);
     assert(meta->ov == NULL);
     kvstoreDictOverlay *ov = zcalloc(sizeof(*ov));
-    ov->kvs = kvs;
     ov->didx = didx;
     ov->d = d;
     ov->h = kvstoreOverlayGetHooks(kvs, &ov->privdata);
@@ -491,15 +483,6 @@ unsigned long kvsoDictSize(kvstore *kvs, int didx) {
  * Write-back, release
  * ========================================================================== */
 
-/* The dict leaves its store (kvstore.c detachDict: an emptied dict freed
- * while a save holds it): nothing reaches its overlay through the store any
- * more. Its buckets stay in the index and are written back like any other
- * once the window has passed them; the overlay waits for the save's release. */
-void kvsoDetachFromStore(dict *d) {
-    kvstoreDictOverlay *ov = ((kvstoreDictMetaBase *)dictMetadata(d))->ov;
-    if (ov) ov->kvs = NULL;
-}
-
 /* Owner thread: the scan has passed every position below 'below', so the
  * buckets there are behind it. The slots in use, by the bitmap. */
 long kvstoreOverlayWriteBack(uint64_t below) {
@@ -531,20 +514,13 @@ static void kvsoRelease(kvstoreDictOverlay *ov) {
 
 /* Owner thread: the save is finished with the dict (its scan completed or
  * the save was aborted) and has released its own state: the overlay is
- * written back and goes. The dict may have left its store meanwhile
- * (detached, or moved to another store): the overlay follows the dict, so
- * this works wherever it is. */
+ * written back and goes. */
 void kvstoreOverlayRelease(dict *d) {
     kvstoreDictMetaBase *meta = (kvstoreDictMetaBase *)dictMetadata(d);
     kvstoreDictOverlay *ov = meta->ov;
     if (!ov) return;
     kvsoRelease(ov);
     __atomic_store_n(&meta->ov, NULL, __ATOMIC_RELEASE);
-    /* The real dict may have become empty (every key deleted): its store, if it
-     * still holds it, may drop it now (the save's reference keeps the dict
-     * alive until the caller lets go). */
-    kvstore *kvs = d->type->userdata;
-    if (!meta->detached && kvstoreGetDict(kvs, meta->didx) == d) kvstoreFreeDictIfNeeded(kvs, meta->didx);
 }
 
 /* ==========================================================================
@@ -788,7 +764,6 @@ dictEntry *kvsoDictFind(kvstoreDictOverlay *ov, void *key) {
 
 /* Write-intent lookup (see kvstoreDictFindLink in kvstore.c for the contract). */
 dictEntryLink kvsoDictFindLink(kvstore *kvs, int didx, kvstoreDictOverlay *ov, void *key, dictEntryLink *bucket) {
-    kvsoEnter(ov);
     kvsoBucket *ob;
     if (kvsoWriteBucket(kvs, didx, ov, key, 1, &ob) == KVSO_W_INPLACE) return dictFindLink(ov->d, key, bucket);
     /* The overlayed bucket: a miss returns its chain head so the insertion lands there. */
@@ -797,7 +772,6 @@ dictEntryLink kvsoDictFindLink(kvstore *kvs, int didx, kvstoreDictOverlay *ov, v
 }
 
 void kvsoDictSetAtLink(kvstore *kvs, int didx, kvstoreDictOverlay *ov, void *kv, dictEntryLink *link, int newItem) {
-    kvsoEnter(ov);
     dict *d = ov->d;
     const void *key = kv ? kvsoStoredKey2Key(ov, kv) : kv;
     if (!newItem) {
@@ -846,7 +820,6 @@ void kvsoDictSetAtLink(kvstore *kvs, int didx, kvstoreDictOverlay *ov, void *kv,
 }
 
 dictEntry *kvsoDictAddRaw(kvstore *kvs, int didx, kvstoreDictOverlay *ov, void *key, dictEntry **existing) {
-    kvsoEnter(ov);
     const void *lkey = kvsoStoredKey2Key(ov, key);
     kvsoBucket *ob;
     if (kvsoWriteBucket(kvs, didx, ov, lkey, 1, &ob) == KVSO_W_INPLACE) {
@@ -864,7 +837,6 @@ dictEntry *kvsoDictAddRaw(kvstore *kvs, int didx, kvstoreDictOverlay *ov, void *
 }
 
 dictEntryLink kvsoDictTwoPhaseUnlinkFind(kvstore *kvs, int didx, kvstoreDictOverlay *ov, const void *key, int *table_index) {
-    kvsoEnter(ov);
     ov->unlink_frozen = 0;
     ov->unlink_ob = NULL;
     kvsoBucket *ob;
@@ -882,13 +854,7 @@ dictEntryLink kvsoDictTwoPhaseUnlinkFind(kvstore *kvs, int didx, kvstoreDictOver
     return link;
 }
 
-/* As above, with the key given explicitly: callers that already detached the
- * value from the entry (dbGenericDelete's async path stores NULL at the link
- * before unlinking) cannot have it read back from the entry. 'key' may be
- * NULL when the entry still holds it. */
-void kvsoDictTwoPhaseUnlinkFreeKey(kvstore *kvs, int didx, kvstoreDictOverlay *ov, dictEntryLink link, int table_index, const void *key) {
-    (void)key;
-    kvsoEnter(ov);
+void kvsoDictTwoPhaseUnlinkFree(kvstore *kvs, int didx, kvstoreDictOverlay *ov, dictEntryLink link, int table_index) {
     if (ov->unlink_frozen) {
         /* Second phase of an in-place unlink (see kvsoDictTwoPhaseUnlinkFind). */
         ov->unlink_frozen = 0;
@@ -908,7 +874,6 @@ void kvsoDictTwoPhaseUnlinkFreeKey(kvstore *kvs, int didx, kvstoreDictOverlay *o
 }
 
 int kvsoDictDelete(kvstore *kvs, int didx, kvstoreDictOverlay *ov, const void *key) {
-    kvsoEnter(ov);
     kvsoBucket *ob;
     kvsoWriteTarget w = kvsoWriteBucket(kvs, didx, ov, key, 0, &ob);
     if (w == KVSO_W_ABSENT) return DICT_ERR;

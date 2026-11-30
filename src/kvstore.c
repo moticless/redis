@@ -43,8 +43,6 @@ struct _kvstore {
     unsigned long long bucket_count;       /* Total number of buckets in this kvstore across dictionaries. */
     fenwickTree *dict_sizes;               /* Binary indexed tree (BIT) that describes cumulative key frequencies up until given dict-index. */
     size_t overhead_hashtable_rehashing;   /* The overhead of dictionaries rehashing. */
-    int refcount;                          /* the owner plus one per allocated dict (atomic): the struct outlives
-                                              its detached dicts, whose dictType it holds */
     const kvstoreOverlayHooks *overlay_hooks;    /* Non-NULL while a snapshot scan runs over this store. */
     void *overlay_priv;
     void *metadata[];                      /* conditionally allocated based on "flags" */
@@ -101,7 +99,6 @@ static inline int kvsoAttached(kvstore *kvs, int didx) { return kvsoGet(kvs, did
 static dict *createDictIfNeeded(kvstore *kvs, int didx);
 static void freeDictIfNeeded(kvstore *kvs, int didx);
 static void detachDict(kvstore *kvs, int didx, int moving);
-static void kvstoreRetain(kvstore *kvs);
 
 /**********************************/
 /*** Helpers **********************/
@@ -171,7 +168,6 @@ static dict *createDictIfNeeded(kvstore *kvs, int didx) {
     kvstoreDictMetaBase *meta = (kvstoreDictMetaBase *)dictMetadata(d);
     meta->didx = didx;
     meta->refcount = 1;   /* the store's */
-    kvstoreRetain(kvs);   /* the dict's, on its store */
     kvs->dicts[didx] = d;
     kvs->allocated_dicts++;
     return d;
@@ -195,8 +191,9 @@ static void freeDictIfNeeded(kvstore *kvs, int didx) {
     if (kvs->type->canFreeDict && !kvs->type->canFreeDict(kvs, didx))
         return;
 
-    /* Logically empty. A save still reading its fork-instant content keeps
-     * it, detached; the slot gets a fresh dict on the next add. */
+    /* A save still reads it: the save frees it when it completes the dict. */
+    if (kvstoreDictRefcount(kvstoreGetDict(kvs, didx)) > 1) return;
+
     detachDict(kvs, didx, 0);
 }
 
@@ -217,7 +214,6 @@ void kvstoreFreeDictIfNeeded(kvstore *kvs, int didx) {
 static void kvstoreDictRehashingStarted(dict *d) {
     kvstore *kvs = d->type->userdata;
     kvstoreDictMetaBase *metadata = (kvstoreDictMetaBase *)dictMetadata(d);
-    if (metadata->detached) return;   /* a holder keeps it, the store does not */
     listAddNodeTail(kvs->rehashing, d);
     metadata->rehashing_node = listLast(kvs->rehashing);
 
@@ -233,7 +229,6 @@ static void kvstoreDictRehashingStarted(dict *d) {
 static void kvstoreDictRehashingCompleted(dict *d) {
     kvstore *kvs = d->type->userdata;
     kvstoreDictMetaBase *metadata = (kvstoreDictMetaBase *)dictMetadata(d);
-    if (metadata->detached) return;
     if (metadata->rehashing_node) {
         listDelNode(kvs->rehashing, metadata->rehashing_node);
         metadata->rehashing_node = NULL;
@@ -251,8 +246,7 @@ static void kvstoreDictRehashingCompleted(dict *d) {
  * and return it, or return NULL when the dict needs none (its scan is
  * complete, or a read on a dict the scan thread is not reading). The overlays
  * attached meanwhile call back with the same privdata, so the hooks struct
- * must outlive every overlay attached while it was installed (a detached
- * dict's overlay keeps pointing at it). With no hooks the fast path is one
+ * must outlive every overlay attached while it was installed. With no hooks the fast path is one
  * load. */
 void kvstoreOverlaySetHooks(kvstore *kvs, const kvstoreOverlayHooks *hooks, void *privdata) {
     kvs->overlay_hooks = hooks;
@@ -269,7 +263,6 @@ const kvstoreOverlayHooks *kvstoreOverlayGetHooks(kvstore *kvs, void **privdata)
  * sum of buckets for a DB. */
 static void kvstoreDictBucketChanged(dict *d, long long delta) {
     kvstore *kvs = d->type->userdata;
-    if (((kvstoreDictMetaBase *)dictMetadata(d))->detached) return;
     kvs->bucket_count += delta;
 }
 
@@ -316,7 +309,6 @@ kvstore *kvstoreCreate(kvstoreType *type, dictType *dtype, int num_dicts_bits, i
     kvs->dtype.rehashingCompleted = kvstoreDictRehashingCompleted;
     kvs->dtype.bucketChanged = kvstoreDictBucketChanged;
 
-    kvs->refcount = 1;   /* the owner's; every dict adds one */
     kvs->num_dicts_bits = num_dicts_bits;
     kvs->num_dicts = 1 << kvs->num_dicts_bits;
     kvs->dicts = dtype->hybrid_arena_alloc ? zcalloc_hybrid(sizeof(dict*) * kvs->num_dicts)
@@ -338,28 +330,18 @@ kvstore *kvstoreCreate(kvstoreType *type, dictType *dtype, int num_dicts_bits, i
 
 /* ---- References (kvstore.h) ---- */
 
-static void kvstoreRetain(kvstore *kvs) { __atomic_add_fetch(&kvs->refcount, 1, __ATOMIC_RELAXED); }
-
-/* The last holder frees the struct; the arrays and lists went with
- * kvstoreRelease (a detached dict needs only the dictType and the counters
- * its callbacks touch). */
-static void kvstoreUnref(kvstore *kvs) {
-    if (__atomic_sub_fetch(&kvs->refcount, 1, __ATOMIC_ACQ_REL) == 0) zfree(kvs);
-}
-
 static inline kvstoreDictMetaBase *dictMeta(dict *d) { return (kvstoreDictMetaBase *)dictMetadata(d); }
 
 /* References. A dict is owned by its store (one reference from creation) and
  * may be held by a running save (one more, taken at freeze for every
- * fork-instant dict). A store that frees an emptied dict another holder
- * references detaches it instead: the dict leaves the slot table and the
- * store's bookkeeping, keeps its save state, and is released by the last
- * holder. Emptying, releasing or moving a held dict is not supported
+ * fork-instant dict). A store never frees a held dict: an emptied one stays
+ * in its slot until the save completes it and asks again
+ * (kvstoreFreeDictIfNeeded). Emptying, releasing or moving a held dict is not supported
  * (kvstoreEmpty, kvstoreRelease and kvstoreMoveDict assert): the server hands
  * a flushed db to the save whole, and a slot trim waits for the save or
- * deletes key by key. Every dict holds a reference on its store (its dictType
- * lives there), so a store struct outlives its detached dicts. The counts
- * are atomic: the lazyfree thread releases stores. */
+ * deletes key by key. A store is never released while a save holds one of
+ * its dicts, so it outlives them (their dictType lives there). The count is
+ * atomic. */
 dict *kvstoreDictRetain(kvstore *kvs, int didx) {
     dict *d = kvs->dicts[didx];
     if (d) __atomic_add_fetch(&dictMeta(d)->refcount, 1, __ATOMIC_RELAXED);
@@ -368,48 +350,38 @@ dict *kvstoreDictRetain(kvstore *kvs, int didx) {
 
 void kvstoreDictRelease(dict *d) {
     if (__atomic_sub_fetch(&dictMeta(d)->refcount, 1, __ATOMIC_ACQ_REL) != 0) return;
-    kvstore *kvs = d->type->userdata;
     /* A save releases its state before its reference. */
     if (dictMeta(d)->ov != NULL || dictMeta(d)->ext != NULL)
-        _serverPanic(__FILE__, __LINE__, "dict of slot %d freed with save state: ov=%p ext=%p ext_word=%llx detached=%d size=%lu",
+        _serverPanic(__FILE__, __LINE__, "dict of slot %d freed with save state: ov=%p ext=%p ext_word=%llx size=%lu",
                      dictMeta(d)->didx, (void *)dictMeta(d)->ov, dictMeta(d)->ext,
                      (unsigned long long)__atomic_load_n(&dictMeta(d)->ext_word, __ATOMIC_RELAXED),
-                     dictMeta(d)->detached, dictSize(d));
+                     dictSize(d));
     dictRelease(d);
-    kvstoreUnref(kvs);
 }
 
 int kvstoreDictRefcount(dict *d) { return __atomic_load_n(&dictMeta(d)->refcount, __ATOMIC_RELAXED); }
-int kvstoreDictDetached(dict *d) { return dictMeta(d)->detached; }
-int kvstoreRefcount(kvstore *kvs) { return __atomic_load_n(&kvs->refcount, __ATOMIC_RELAXED); }
 
-/* Take dict didx out of the store's slot table and drop the store's
- * reference ('moving': the caller re-attaches the dict elsewhere and keeps
- * the reference; never a held dict). A dict that lives on (moved, or held by
- * a save) takes its layout bookkeeping out of the store now, off the
- * rehashing list first of all (the cron must not touch it any more), and is
- * cut loose from the save's overlay bookkeeping of this store; a dict only a
- * save still holds is marked detached so the dict callbacks skip the store
- * for it from here on. The key count is the caller's business. */
+/* Take dict didx (never one a save holds) out of the store's slot table and
+ * free it, or with 'moving' keep it for the caller to re-attach elsewhere: it
+ * takes its layout bookkeeping out of the store. The key count is the
+ * caller's business. */
 static void detachDict(kvstore *kvs, int didx, int moving) {
     dict *d = kvs->dicts[didx];
     kvstoreDictMetaBase *meta = dictMeta(d);
     kvs->dicts[didx] = NULL;
     kvs->allocated_dicts--;
-    int held = kvstoreDictRefcount(d) > 1;
-    if (held || moving) {
-        if (meta->rehashing_node) {
-            listDelNode(kvs->rehashing, meta->rehashing_node);
-            meta->rehashing_node = NULL;
-            unsigned long long from, to;
-            dictRehashingInfo(d, &from, &to);
-            kvs->overhead_hashtable_rehashing -= from;
-        }
-        kvs->bucket_count -= dictBuckets(d);
-        kvsoDetachFromStore(d);
-        if (held) meta->detached = 1;
+    if (!moving) {
+        kvstoreDictRelease(d);
+        return;
     }
-    if (!moving) kvstoreDictRelease(d);
+    if (meta->rehashing_node) {
+        listDelNode(kvs->rehashing, meta->rehashing_node);
+        meta->rehashing_node = NULL;
+        unsigned long long from, to;
+        dictRehashingInfo(d, &from, &to);
+        kvs->overhead_hashtable_rehashing -= from;
+    }
+    kvs->bucket_count -= dictBuckets(d);
 }
 
 void kvstoreEmpty(kvstore *kvs, void(callback)(dict*)) {
@@ -457,7 +429,7 @@ void kvstoreRelease(kvstore *kvs) {
     if (kvs->dict_sizes)
         fwTreeDestroy(kvs->dict_sizes);
 
-    kvstoreUnref(kvs);
+    zfree(kvs);
 }
 
 unsigned long long int kvstoreSize(kvstore *kvs) {
@@ -755,8 +727,6 @@ void kvstoreMoveDict(kvstore *kvs, kvstore *dst, int didx) {
 
     /* Move dict to destination kvstore */
     d->type = &dst->dtype;
-    kvstoreRetain(dst);
-    kvstoreUnref(kvs);
     dst->dicts[didx] = d;
     dst->allocated_dicts += 1;
     kvstoreKeyCountAdd(dst, didx, lsize, lsize);
@@ -1155,12 +1125,8 @@ dictEntryLink kvstoreDictTwoPhaseUnlinkFind(kvstore *kvs, int didx, const void *
 }
 
 void kvstoreDictTwoPhaseUnlinkFree(kvstore *kvs, int didx, dictEntryLink link, int table_index) {
-    kvstoreDictTwoPhaseUnlinkFreeKey(kvs, didx, link, table_index, NULL);
-}
-
-void kvstoreDictTwoPhaseUnlinkFreeKey(kvstore *kvs, int didx, dictEntryLink link, int table_index, const void *key) {
     kvstoreDictOverlay *ov = kvsoWrite(kvs, didx);
-    if (unlikely(ov != NULL)) { kvsoDictTwoPhaseUnlinkFreeKey(kvs, didx, ov, link, table_index, key); return; }
+    if (unlikely(ov != NULL)) { kvsoDictTwoPhaseUnlinkFree(kvs, didx, ov, link, table_index); return; }
     dict *d = kvstoreGetDict(kvs, didx);
     dictTwoPhaseUnlinkFree(d, link, table_index);
     cumulativeKeyCountAdd(kvs, didx, -1);

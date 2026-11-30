@@ -24,8 +24,7 @@
  * logical keyspace. kvstoreOverlayWriteBack(below) installs the duplicates of
  * the buckets whose position is below 'below' and releases their originals
  * through 'free_orig'; kvstoreOverlayRelease() writes back what is left of a
- * dict and removes its overlay. A dict that leaves its store while it has an
- * overlay takes it along. A store without hooks pays one load per access.
+ * dict and removes its overlay. A store without hooks pays one load per access.
  *
  * The design (the overlayed buckets, their index by scan position, write-back,
  * dict references): docs/hybrid-snapshot.md, section 4.
@@ -50,7 +49,7 @@
 
 /* ---- The contract (the hybrid snapshot) -------------------------------------- */
 
-/* Guard: a dict with no overlay is accessed (write = structural): attach one and return it, or NULL. */
+/* Guard: a dict with no overlay is accessed (write = structural): attach one and return it (after what 'enter' does), or NULL. */
 typedef struct kvstoreDictOverlay *(kvstoreOverlayGuardFn)(void *privdata, kvstore *kvs, int didx, int write);
 /* Overlay callbacks: a private copy of a frozen key for the bucket's duplicate, and the release of a frozen original after the write-back. */
 typedef void *(kvstoreOverlayCloneFn)(void *privdata, int didx, void *orig);
@@ -126,8 +125,6 @@ void kvstoreKeyCountAdd(kvstore *kvs, int didx, long delta, unsigned long after)
 int kvsoActive(kvstoreDictOverlay *ov);
 /* Logical size of dict didx, frozen or not. */
 unsigned long kvsoDictSize(kvstore *kvs, int didx);
-/* The dict leaves its store (detachDict): the overlay follows the dict. */
-void kvsoDetachFromStore(dict *d);
 
 /* Enumeration: scan, iterator (phase 0 the dict, 1 a replaced bucket's chain, 2 buckets the dict has no entry for; next is fetched first, the caller may delete what it got), random keys. */
 unsigned long long kvsoScan(kvstore *kvs, kvstoreDictOverlay *ov, dict *d, unsigned long long cursor,
@@ -142,7 +139,7 @@ dictEntryLink kvsoDictFindLink(kvstore *kvs, int didx, kvstoreDictOverlay *ov, v
 void kvsoDictSetAtLink(kvstore *kvs, int didx, kvstoreDictOverlay *ov, void *kv, dictEntryLink *link, int newItem);
 dictEntry *kvsoDictAddRaw(kvstore *kvs, int didx, kvstoreDictOverlay *ov, void *key, dictEntry **existing);
 dictEntryLink kvsoDictTwoPhaseUnlinkFind(kvstore *kvs, int didx, kvstoreDictOverlay *ov, const void *key, int *table_index);
-void kvsoDictTwoPhaseUnlinkFreeKey(kvstore *kvs, int didx, kvstoreDictOverlay *ov, dictEntryLink link, int table_index, const void *key);
+void kvsoDictTwoPhaseUnlinkFree(kvstore *kvs, int didx, kvstoreDictOverlay *ov, dictEntryLink link, int table_index);
 int kvsoDictDelete(kvstore *kvs, int didx, kvstoreDictOverlay *ov, const void *key);
 
 #endif /* INCLUDE_KVSTORE_OVERLAY_H */

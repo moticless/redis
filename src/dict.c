@@ -170,9 +170,12 @@ static inline int entryIsNormal(const dictEntry *de) {
     return ((uintptr_t)(void *)de & ENTRY_PTR_MASK) == ENTRY_PTR_NORMAL;
 }
 
+/* Allocate with 'fn', in the hybrid arena for a type that asks for it. */
+#define dictAlloc(type, fn, size) ((type)->hybrid_arena_alloc ? fn##_hybrid(size) : fn(size))
+
 /* Creates an entry without a value field. */
 static inline dictEntry *createEntryNoValue(dict *d, void *key __stored_key, dictEntry *next) {
-    dictEntryNoValue *entry = d->type->hybrid_arena_alloc ? zmalloc_hybrid(sizeof(*entry)) : zmalloc(sizeof(*entry));
+    dictEntryNoValue *entry = dictAlloc(d->type, zmalloc, sizeof(*entry));
     entry->key = key;
     entry->next = next;
     return (dictEntry *) entry;
@@ -224,7 +227,7 @@ static void _dictReset(dict *d, int htidx)
 dict *dictCreate(dictType *type)
 {
     size_t metasize = type->dictMetadataBytes ? type->dictMetadataBytes(NULL) : 0;
-    dict *d = type->hybrid_arena_alloc ? zmalloc_hybrid(sizeof(*d)+metasize) : zmalloc(sizeof(*d)+metasize);
+    dict *d = dictAlloc(type, zmalloc, sizeof(*d)+metasize);
     if (metasize > 0) {
         memset(dictMetadata(d), 0, metasize);
     }
@@ -283,14 +286,12 @@ int _dictResize(dict *d, unsigned long size, int* malloc_failed)
 
     /* Allocate the new hash table and initialize all pointers to NULL */
     if (malloc_failed) {
-        new_ht_table = d->type->hybrid_arena_alloc ? ztrycalloc_hybrid(newsize*sizeof(dictEntry*))
-                                             : ztrycalloc(newsize*sizeof(dictEntry*));
+        new_ht_table = dictAlloc(d->type, ztrycalloc, newsize*sizeof(dictEntry*));
         *malloc_failed = new_ht_table == NULL;
         if (*malloc_failed)
             return DICT_ERR;
     } else
-        new_ht_table = d->type->hybrid_arena_alloc ? zcalloc_hybrid(newsize*sizeof(dictEntry*))
-                                             : zcalloc(newsize*sizeof(dictEntry*));
+        new_ht_table = dictAlloc(d->type, zcalloc, newsize*sizeof(dictEntry*));
 
     new_ht_used = 0;
 
@@ -593,7 +594,7 @@ dictEntry *dictInsertKeyAtLink(dict *d, void *key __stored_key, dictEntryLink li
          * Insert the element in top, with the assumption that in a database
          * system it is more likely that recently added entries are accessed
          * more frequently. */
-        entry = d->type->hybrid_arena_alloc ? zmalloc_hybrid(sizeof(*entry)) : zmalloc(sizeof(*entry));
+        entry = dictAlloc(d->type, zmalloc, sizeof(*entry));
         assert(entryIsNormal(entry)); /* Check alignment of allocation */
         entry->key = key;
         entry->next = *bucket;
@@ -1115,7 +1116,7 @@ dictEntry *dictGetNext(const dictEntry *de) {
 /* Detached side-chain entries (dict.h). */
 dictEntry *dictEntryCreateDetached(dict *d, void *key __stored_key, dictEntry *next) {
     if (d->type->no_value) return createEntryNoValue(d, key, next);
-    dictEntry *entry = d->type->hybrid_arena_alloc ? zmalloc_hybrid(sizeof(*entry)) : zmalloc(sizeof(*entry));
+    dictEntry *entry = dictAlloc(d->type, zmalloc, sizeof(*entry));
     assert(entryIsNormal(entry));
     entry->key = key;
     entry->v.val = NULL;

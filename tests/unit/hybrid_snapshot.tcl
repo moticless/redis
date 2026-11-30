@@ -2297,7 +2297,6 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
-            assert_equal 0 [hybsnap_stat hybrid_snapshot_detached_dicts]
             r debug reload nosave
             assert_equal $digest [debug_digest]   ;# the 30k, none of the 300
             assert_equal 0 [r exists "$tag:0"]
@@ -2372,7 +2371,6 @@ start_cluster 2 0 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             wait_for_condition 100 50 {
                 [CI 0 cluster_slot_migration_bg_trim_save_wait] == 0 && [snap_raw_keys 0] == $nkeys - $moved
             } else { fail "the deferred trim did not run" }
-            assert_equal 0 [hybsnap_stat hybrid_snapshot_detached_dicts [Rn 0]]
             assert_equal [expr {$nkeys - $moved}] [R 0 dbsize]   ;# the histograms are recounted after it
             R 0 debug keysizes-hist-assert 0
             assert_equal 0 [count_log_message 0 "crashed by signal"]
@@ -2466,7 +2464,6 @@ start_cluster 2 1 {tags {"snapshot cluster external:skip"} overrides {hybrid-sna
             wait_for_condition 100 50 {
                 [CI 2 cluster_slot_migration_bg_trim_save_wait] == 0 && [snap_raw_keys 2] == $nkeys - $moved
             } else { fail "the replica's deferred trim did not run" }
-            assert_equal 0 [hybsnap_stat hybrid_snapshot_detached_dicts [Rn 2]]
             R 2 debug keysizes-hist-assert 0
             set dump [file join [lindex [R 2 config get dir] 1] [lindex [R 2 config get dbfilename] 1]]
             set out [exec src/redis-check-rdb $dump]
@@ -2584,7 +2581,6 @@ start_cluster 1 0 {tags {"snapshot cluster external:skip experimental"} override
                 [status [Rn 0] rdb_bgsave_in_progress] == 0 && [status [Rn 0] hybrid_snapshot_save_in_progress] == 0
             } else { fail "hybrid snapshot did not finish" }
             assert_equal ok [status [Rn 0] rdb_last_bgsave_status]
-            assert_equal 0 [hybsnap_stat hybrid_snapshot_detached_dicts [Rn 0]]
             R 0 debug keysizes-hist-assert 0
             # The dump is the fork instant: every key, the flushed slots included.
             set dump [file join [lindex [R 0 config get dir] 1] [lindex [R 0 config get dbfilename] 1]]
