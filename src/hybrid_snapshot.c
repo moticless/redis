@@ -289,7 +289,7 @@ struct hybsnapSave {
     int mstage_dbid, mstage_slot;
     sds mscratch;                       /* main thread only: one record at a time */
     redisAtomic size_t mq_bytes;        /* allocation bytes of the messages in mq, not yet forwarded */
-    redisAtomic size_t mstage_bytes;    /* room of mstage, set under mq_lock (for hybsnapSaveOverheadBytes) */
+    redisAtomic size_t mstage_bytes;    /* room of mstage, set under mq_lock (hybsnapSaveOverheadBytes, the retained limit) */
     int64_t epoch_reallocs;           /* main thread only: keys given an epoch in a new allocation (no room in theirs) */
     redisAtomic int64_t main_keys;    /* keys the main thread emitted ahead (read by the scan thread: their save delay is due on it) */
     int64_t delayed_main_keys;        /* scan thread only: main-emitted keys it has slept the key-save delay for */
@@ -2668,10 +2668,12 @@ void hybsnapSaveCron(void) {
         hybsnapFallbackStart();
     if (!hybsnap_save || hybsnap_save->aborted) return;
     hybsnapSave *sv = hybsnap_save;
-    size_t queued;
+    size_t queued, staged;
     atomicGet(sv->mq_bytes, queued);
-    /* Only what the main thread holds counts: the scan thread's queue waits
-     * for the child instead of growing. */
+    atomicGet(sv->mstage_bytes, staged);
+    /* What the main thread holds: its queue and the buffer it is filling.
+     * The scan thread's queue waits for the child instead of growing. */
+    queued += staged;
     if (queued > sv->retained_peak) sv->retained_peak = queued;
     if (server.hybrid_snapshot_max_retained_bytes && !sv->retained_limit_hit) {
         if (queued > server.hybrid_snapshot_max_retained_bytes) {
