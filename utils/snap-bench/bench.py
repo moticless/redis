@@ -261,7 +261,12 @@ IMPL_STATS = ["hybrid_snapshot_last_save_retained_peak", "hybrid_snapshot_last_s
               "hybrid_snapshot_save_overlay_buckets", "hybrid_snapshot_save_overlay_clones", "hybrid_snapshot_save_inplace_writes",
               "forkless_retained_peak", "forkless_snapshot_peak", "forkless_limit_aborts", "forkless_copied_values",
               "forkless_retained_strings", "forkless_priority_keys", "forkless_copy_usec", "forkless_reader_wait_usec",
-              "rdb_last_bgsave_type"]
+              "rdb_last_bgsave_type",
+              "hybrid_snapshot_save_window_pullbacks", "hybrid_snapshot_save_window_waits",
+              "hybrid_snapshot_save_window_waits_ahead", "hybrid_snapshot_save_window_wait_us", "hybrid_snapshot_save_window_wait_max_us",
+              "hybrid_snapshot_save_window_waits_lt_1us", "hybrid_snapshot_save_window_waits_lt_10us", "hybrid_snapshot_save_window_waits_lt_100us",
+              "hybrid_snapshot_save_window_waits_lt_1ms", "hybrid_snapshot_save_window_waits_ge_1ms",
+              "hybrid_snapshot_save_scan_pauses", "hybrid_snapshot_save_scan_queue_over_max"]
 
 # Counters of the save in progress (0 once it ends): wait_save keeps the last value seen during the save.
 LIVE_STATS = ["hybrid_snapshot_save_main_keys", "snap_save_main_buckets", "hybrid_snapshot_save_scan_stamped_keys", "hybrid_snapshot_save_epoch_reallocs",

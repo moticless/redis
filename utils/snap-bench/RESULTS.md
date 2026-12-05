@@ -2544,3 +2544,219 @@ repetitions, values of the two repetitions shown):
 
 **Not measured:** 4 GB datasets, cluster mode with many small slot dicts, long EXEC (expected to
 behave like the script), module threads.
+
+## Run 167 (2026-12-04): a write inside the window waits for the scan thread or pulls `hi` back (no overlay) vs the kvstore overlay, 4 GB datasets, c7i.4xlarge
+
+- **One binary, two modes:** branch `moticless/hybsnap-no-overlay` (`b2ff5d5e2` plus the uncommitted
+  step-1 change). Hidden config `hybrid-snapshot-window-wait`: `no` is the overlay path unchanged
+  (`hybrid-overlay` in run.sh), `yes` is wait mode (`hybrid-wait`).
+- **Wait mode:** a write to a bucket inside the window pulls `hi` back to that bucket. If the scan
+  thread has not announced the bucket, the write goes on as for a bucket ahead of the thread: the
+  main thread emits the key, stamps it and writes in place (a *pullback*). If it has, the main
+  thread waits (64 spins, then `sched_yield`) until the thread has read the bucket or has given it
+  up (a *wait*). No overlay bucket is created.
+- **Two builds of wait mode:** *batch* (the thread looks at `hi` once per batch of 128 buckets, so a
+  waiting write is released when the batch ends) and *bucket* (the thread looks at `hi` before
+  every bucket and gives up the announced buckets from `hi` on). *bucket* is the final code. In
+  both the thread never blocks with buckets announced: the queue-bound drain and
+  `rdb-key-save-delay` wait for the next bucket boundary.
+- Plain `make`; server on 8 vCPUs, load on the other 8; dumps on tmpfs. Matrix: 4 GB datasets, 4
+  repetitions per cell, the order of the two configs alternating between repetitions, one warm-up
+  cell per dataset not counted.
+- Files: `run167-mixed1m.csv`, `run167-mixed.csv`, `run167-mixed-hot.csv`, `run167-small.csv`
+  (matrix, *bucket*), `run167a-mixed.csv`, `run167a-small.csv` (probe at 1 GB, *batch*, 3
+  repetitions), `run167-stress.txt`, `run167-verify.txt`, `run167-queue-bound.txt`,
+  `run167-longscript.csv`, `run167-local50k.csv`. Scripts: `run167.sh`, `run167-table.py`,
+  `run167-pairs.py`, `run167-stress-table.py`, `waitstress.sh`, `wverify.sh`, `queuebound.sh`,
+  `longscript.sh`.
+- **After this run** (2026-12-04) the overlay and the `hybrid-snapshot-window-wait` switch were
+  removed from the branch: wait mode is the only path, `kvstore_overlay.c/.h` are gone, and the
+  maximum of `hybrid-snapshot-small-max-bytes` went from 1 GB to 64 KB. The rows below that raise
+  the cap past 64 KB (the 8 MB strings) cannot be repeated on the current tree, and `run167.sh`
+  and `longscript.sh` (which compare the two modes) need the measured tree: `b2ff5d5e2` plus
+  `.scratch/step1-window-wait-switch.patch` (not committed).
+- **Check after the removal** (2026-12-05, laptop, plain `make`, not a benchmark): `wverify.sh`
+  12/12 dumps equal to the fork-instant dataset (8 standalone, 4 cluster, 1.2M keys);
+  `waitstress.sh` (2M keys of 64 B, pipeline 16, 6 saves, two rounds each, alternating) on the
+  measured binary and on the new one: 365k and 379k vs 386k and 375k SET/s, 34-39 waits per save
+  on both, longest wait 114 us vs 32 us, SET p50/p99/p99.9/p99.99 of 1/3-4/8/15 us vs 1/4/8/15-17 us.
+
+**The matrix** (*bucket* build; means of 4 repetitions; load = the writes during the save; "waits"
+and "pullbacks" per save; the 200k cells reached 194k writes/s in both modes):
+
+| dataset | rate | config | save s | scan done s | main CPU s | PING p99 ms | load p99 ms (range) | load p99.9 ms | load max ms (worst) | pullbacks | waits | wait mean | wait max | overlay buckets | thread stalls |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| mixed1m | 50,000 | overlay | 24.64 | 16.82 | 11.16 | 0.45 | 0.43 (0.31-0.54) | 0.75 | 18.1 (18.5) | 0 | 0 | - | - | 38 | 4 (2 ms) |
+| mixed1m | 50,000 | wait | 25.11 | 17.24 | 10.78 | 0.49 | 0.53 (0.40-0.73) | 0.80 | 17.8 (19.2) | 53 | 2.2 | 0.4 us | 1 us | 0 | 3 (2 ms) |
+| mixed | 50,000 | overlay | 17.85 | 17.53 | 8.95 | 0.40 | 0.31 (0.28-0.33) | 0.68 | 20.3 (20.8) | 0 | 0 | - | - | 56 | 3 (1 ms) |
+| mixed | 50,000 | wait | 18.04 | 17.52 | 9.04 | 0.40 | 0.36 (0.28-0.44) | 0.69 | 19.4 (20.1) | 52 | 2.5 | 0.8 us | 2 us | 0 | 4 (1 ms) |
+| mixed | 200,000 | overlay | 18.12 | 17.74 | 14.32 | 0.59 | 1.63 (1.59-1.68) | 2.01 | 24.5 (25.8) | 0 | 0 | - | - | 191 | 4 (1 ms) |
+| mixed | 200,000 | wait | 18.58 | 17.30 | 14.63 | 0.52 | 1.71 (1.65-1.84) | 2.04 | 24.3 (26.1) | 180 | 9.5 | 0.7 us | 2 us | 0 | 9 (2 ms) |
+| mixed, 20% hot keys | 50,000 | overlay | 17.46 | 17.24 | 8.08 | 0.43 | 0.38 (0.25-0.48) | 0.70 | 20.1 (20.2) | 0 | 0 | - | - | 57 | 3 (1 ms) |
+| mixed, 20% hot keys | 50,000 | wait | 17.75 | 17.07 | 8.15 | 0.39 | 0.35 (0.31-0.40) | 0.67 | 19.7 (20.9) | 44 | 2.8 | 0.6 us | 2 us | 0 | 3 (0 ms) |
+| small | 50,000 | overlay | 28.07 | 27.87 | 12.68 | 0.44 | 0.35 (0.28-0.47) | 0.69 | 3.7 (4.6) | 0 | 0 | - | - | 77 | 0 |
+| small | 50,000 | wait | 28.61 | 28.39 | 12.90 | 0.45 | 0.35 (0.28-0.42) | 0.70 | 4.7 (5.2) | 80 | 4.2 | 1.6 us | 4 us | 0 | 1 (0 ms) |
+| small | 200,000 | overlay | 25.90 | 25.69 | 18.02 | 0.46 | 1.07 (1.06-1.07) | 1.28 | 4.3 (4.4) | 0 | 0 | - | - | 303 | 0 |
+| small | 200,000 | wait | 25.26 | 25.06 | 18.11 | 0.46 | 1.07 (1.06-1.08) | 1.17 | 4.7 (5.8) | 268 | 14.2 | 1.1 us | 4 us | 0 | 5 (0 ms) |
+
+Wait minus overlay inside each repetition (the two saves run back to back), pooled over the 24
+pairs, mean and standard error in percent (`run167-pairs.py`):
+
+| save time | scan thread done | child CPU | main CPU | PING p99 | load p99 | load p99.9 | load max |
+|---|---|---|---|---|---|---|---|
+| +1.2 +-0.9 (14 of 24 higher) | -0.2 +-1.1 | +3.0 +-1.5 (16 of 24) | +0.5 +-1.4 | -0.4 +-3.1 | +9.9 +-6.6 (14 of 24) | +0.2 +-2.3 | +5.2 +-3.5 (10 of 24) |
+
+- **Waits at benchmark rates are a non-event:** 2 to 14 waits per save (one per 300,000 to
+  600,000 writes), mean about 1 us, longest 4 us in the whole matrix; 44 to 268 pullbacks per
+  save, about as many as the overlay buckets they replace. No overlay bucket in wait mode.
+- **Latency:** PING p99, load p99.9 and the scan thread's finish time do not differ. Load p99
+  reads 0.03 ms higher on average, 1.5 standard errors, in 14 of 24 pairs; the same config varies
+  0.28 to 0.44 ms between repetitions. The 1 GB probe with the *batch* build and a fixed order
+  (wait first) read higher in 12 of 12 pairs (+0.01 to +0.25 ms by cell). The waits cannot produce
+  this (under 20 us per save in total), the server-side percentiles in the stress below are
+  equal, and no cause was found; treat a p99 cost of a few hundredths of a millisecond as not
+  excluded.
+- **Save time:** 1.2% longer on average, within the error. The scan thread finishes at the same
+  time; the child's CPU time reads 3% higher (2 standard errors), cause not identified.
+- **Load max** on `small` at 50k is 1 ms higher in all four pairs (4.7 against 3.7 ms); on
+  `mixed` at 50k it is 0.8 ms lower in all four. Neither is a wait: the longest is 4 us.
+
+**Probe at 1 GB, *batch* build** (`run167a-*.csv`, 3 repetitions, wait always first):
+
+| dataset | rate | config | load p99 / p99.9 / max ms | pullbacks | waits | wait mean | wait max |
+|---|---|---|---|---|---|---|---|
+| mixed | 50,000 | overlay | 0.52 / 0.78 / 7.6 | 0 | 0 | - | - |
+| mixed | 50,000 | wait | 0.66 / 1.07 / 7.8 | 48 | 0.7 | 26 us | 35 us |
+| mixed | 200,000 | overlay | 1.29 / 1.65 / 10.2 | 0 | 0 | - | - |
+| mixed | 200,000 | wait | 1.54 / 1.86 / 10.9 | 186 | 7.3 | 20 us | 50 us |
+| small | 50,000 | overlay | 0.29 / 0.68 / 2.9 | 0 | 0 | - | - |
+| small | 50,000 | wait | 0.33 / 0.85 / 2.3 | 87 | 3.0 | 37 us | 95 us |
+| small | 200,000 | overlay | 1.06 / 1.13 / 2.9 | 0 | 0 | - | - |
+| small | 200,000 | wait | 1.07 / 1.21 / 2.7 | 345 | 17.3 | 41 us | 124 us |
+
+**Stress: max-rate pipelined SETs over the whole keyspace while BGSAVE runs in a loop**
+(`waitstress.sh`, `run167-stress.txt`; `redis-benchmark -P 16`, 32 clients; latency is the server's
+own `latencystats` for SET; one row per run, sums and means over its saves):
+
+| run | dataset and setting | mode | saves | SETs/s | pullbacks / save | waits / save | waits per 1M SETs | wait mean | wait max | waits <1us / <10us / <100us / <1ms / >=1ms | thread stalls / save | SET p99 / p99.9 / p99.99 / max us |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| S1 | 1M keys x 64 B | overlay | 40 | 690k | 0 (781 overlay buckets) | 0 | 0 | - | - | - | 0 | 2 / 6 / 13 / 655 |
+| S1 | | overlay | 40 | 678k | 0 (788) | 0 | 0 | - | - | - | 0 | 2 / 7 / 15 / 733 |
+| S1 | | wait, batch | 40 | 709k | 701 | 37.6 | 65 | 29 us | 131 us | 37 / 296 / 1167 / 4 / 0 | 143 (24 ms) | 2 / 6 / 16 / 614 |
+| S1 | | wait, batch | 40 | 693k | 686 | 35.8 | 62 | 31 us | 100 us | 35 / 243 / 1154 / 1 / 0 | 152 (26 ms) | 2 / 7 / 18 / 602 |
+| S1 | | wait, bucket | 40 | 706k | 691 | 35.3 | 61 | 1.1 us | 232 us | 1047 / 359 / 5 / 1 / 0 | 173 (31 ms) | 2 / 6 / 13 / 618 |
+| S1 | | wait, bucket | 40 | 699k | 681 | 37.0 | 64 | 1.2 us | 209 us | 1085 / 378 / 16 / 1 / 0 | 178 (33 ms) | 2 / 6 / 13 / 590 |
+| S2 | 500k keys x 4000 B | overlay | 30 | 218k | 0 (1688) | 0 | 0 | - | - | - | 0 | 12 / 22 / 68 / 778 |
+| S2 | | wait, batch | 30 | 223k | 1481 | 68.9 | 133 | 235 us | 1747 us | 8 / 62 / 537 / 1447 / 13 | 31 (9 ms) | 11 / 22 / 107 / 1753 |
+| S2 | | wait, bucket | 30 | 219k | 1468 | 67.7 | 133 | 10 us | 299 us | 236 / 1290 / 474 / 30 / 0 | 67 (22 ms) | 12 / 23 / 68 / 618 |
+| S3 | S1 plus 1000 hashes of 1000 fields and 1000 lists of 2000 items, under HSET and RPOPLPUSH | overlay | 30 | 601k | 0 (798) | 0 | 0 | - | - | - | 1 | 2 / 7 / 15 / 606 |
+| S3 | | wait, bucket | 30 | 608k | 736 | 43.7 | 147 | 1.8 us | 151 us | 862 / 434 / 13 / 3 / 0 | 268 (74 ms) | 2 / 7 / 16 / 705 |
+| S4 | S1 plus 200 strings of 8 MB, `hybrid-snapshot-small-max-bytes 64mb` | overlay | 12 | 960k | 0 (12260) | 0 | 0 | - | - | - | 201 (56 ms) | 2 / 3 / 12 / 4112 |
+| S4 | | wait, batch | 12 | 563k | 5532 | 180 | 49 | 19.6 ms | 67.3 ms | 6 / 89 / 145 / 13 / 1903 | 271 (270 ms) | 2 / 5 / 22 / 67633 |
+| S4 | | wait, bucket | 12 | 552k | 5490 | 182 | 50 | 19.3 ms | 36.4 ms | 223 / 30 / 5 / 24 / 1906 | 392 (595 ms) | 2 / 5 / 17 / 36438 |
+| S5 | S1 with the server, its scan thread and the child on one vCPU | overlay | 30 | 418k | 0 (893) | 0 | 0 | - | - | - | 346 (334 ms) | 2 / 10 / 1516 / 12190 |
+| S5 | | wait, batch | 30 | 663k | 2258 | 14.7 | 10 | 263 us | 5.6 ms | 2 / 0 / 70 / 359 / 11 | 303 (1107 ms) | 2 / 9 / 639 / 13500 |
+| S5 | | wait, bucket | 30 | 579k | 1732 | 18.8 | 16 | 314 us | 23.2 ms | 0 / 0 / 110 / 446 / 7 | 306 (562 ms) | 2 / 10 / 1016 / 23331 |
+| S6 | S2 with `hybrid-snapshot-max-queued-bytes 1mb` | overlay | 20 | 219k | 0 (1712) | 0 | 0 | - | - | - | 0 | 11 / 21 / 68 / 897 |
+| S6 | | wait, bucket | 20 | 220k | 1484 | 66.0 | 128 | 8.3 us | 231 us | 148 / 870 / 293 / 8 / 0 | 66 (29 ms) | 11 / 23 / 68 / 635 |
+| S6 | S4 with `hybrid-snapshot-max-queued-bytes 1mb` | overlay | 12 | 963k | 0 (11926) | 0 | 0 | - | - | - | 226 (53 ms) | 2 / 3 / 11 / 4096 |
+| S6 | | wait, bucket | 12 | 544k | 5294 | 176 | 50 | 18.8 ms | 37.4 ms | 180 / 38 / 2 / 13 / 1875 | 403 (596 ms) | 2 / 4 / 15 / 37487 |
+| S8 | S1 in cluster mode, every slot on the node (16384 dicts) | overlay | 30 | 633k | 0 (589) | 0 | 0 | - | - | - | 0 | 2 / 8 / 13 / 799 |
+| S8 | | wait, bucket | 30 | 644k | 527 | 13.5 | 22 | 0.8 us | 4 us | 314 / 90 / 0 / 0 / 0 | 174 (35 ms) | 2 / 8 / 13 / 635 |
+
+- **How often:** with the whole keyspace under write, about 60 waits per million SETs on 1M keys
+  (1M buckets) and 130 on 500k keys (0.5M buckets): the write has to land in the roughly 70
+  buckets the thread has announced and not read yet. Pullbacks are about 20 times as frequent.
+  Together they come to about as many as the overlay buckets they replace (780 per save on S1).
+- **How long, bucket build:** a wait lasts until the thread's next bucket boundary: mean 1 us with
+  64 B values, 10 us with 4000 B values; 74% (S1) and 12% (S2) of the waits end inside 1 us. The
+  longest wait in any run with values under the default 4096 B cap was 299 us. Waits of 100 us
+  to 1 ms: 1 of 1,400 on S1, 3 of 1,300 on S3, 30 of 2,000 on S2; what the thread was doing in
+  those buckets was not identified.
+- **Batch vs bucket:** looking at `hi` once per batch makes a wait last the rest of the batch: mean
+  29 us (64 B) and 235 us (4000 B), max 1.7 ms. The per-bucket look cuts the mean by 25 times and
+  shows in the server's SET p99.99 on S2 (107 us back to the overlay's 68 us).
+- **SET latency:** with values up to 4000 B the server-side percentiles of the bucket build and of
+  the overlay are the same up to p99.99, and the maxima (0.6 to 0.9 ms in both) are not waits.
+  Throughput is the same.
+- **Big values serialized by the scan thread (S4):** the wait is the serialization of the value in
+  that bucket. With 8 MB strings and the size cap raised to 64 MB: 19 ms mean, 36 ms max, about
+  180 per save, and the SET throughput during the save falls from 960k to 552k per second. The
+  overlay's max is 4 ms. With the default cap (4096 B) the thread serializes nothing larger than
+  that, and big hashes and lists under write (S3) cost nothing: mean 1.8 us, max 151 us.
+- **One core (S5):** a write that collides while the scan thread is descheduled waits for the
+  thread to get the CPU back: mean 0.3 ms, max 23 ms, 16 per million SETs. The server's SET max is
+  23 ms against the overlay's 12 ms; p99.99 is 1.0 ms against 1.5 ms. The main thread gets more
+  of the one CPU (579k SETs per second against 418k) and the save takes longer (2.0 s against
+  1.5 s); the thread stalls at the pulled-back `hi` for 562 ms per save against 334 ms.
+- **Cluster mode (S8):** with 16384 small dicts the waits are a third of S1's (22 per million
+  SETs) and none is longer than 4 us.
+- **Thread stalls:** a pulled-back `hi` stays until the section closes, and the thread, a few
+  hundred buckets behind, reaches it: 170 stalls and 31 ms per 0.8 s save on S1, none with the
+  overlay. The save time is the same (0.8 s).
+
+**Is the dump still the fork-instant dataset?** (`wverify.sh`, `run167-verify.txt`; 1.2M keys:
+strings, hashes, lists; `DEBUG DIGEST` before BGSAVE, then max-rate SET, DEL, APPEND, HSET, LPOP
+and new keys until the save ends; the dump is loaded into a second server and its digest compared.)
+Wait mode: 25 of 25 dumps equal (7,553 pullbacks, 553 waits, longest 12 us). Overlay: 5 of 5.
+Cluster mode with every slot on the node (16384 dicts, `CLUSTER=1`): wait 10 of 10 equal (3,615
+pullbacks, 149 waits, longest 3 us), overlay 3 of 3.
+
+**The queue bound** (`hybrid-snapshot-max-queued-bytes`). In wait mode the thread does not block on
+the child while it has buckets announced, so the drain that holds the queue at the bound waits for
+the next bucket boundary and the queue passes the bound by what the rest of that bucket adds.
+
+- On the AWS host the bound almost never engages: the non-blocking drain keeps up with the child.
+  With the bound at 1 MB (S6): 5 stops in 20 saves, queue past the bound by at most 131,072 B
+  (4000 B values) and 106,496 B (8 MB values). With the default 100 MB bound: one stop in all the
+  runs (S4, *batch*), 25,344 B past it.
+- Local, bound at 1 MB and the child stopped 300 ms of every 400 ms (`queuebound.sh`,
+  `run167-queue-bound.txt`): 0 to 4 stops per save, at most 262,144 B past the bound, always a
+  multiple of one 128 KB staged message. With 8 MB values no stop at all in 5 saves: the 8 MB
+  record leaves the thread at the window boundary, where nothing is announced and the drain blocks
+  as before.
+- So the bound becomes "bound plus the rest of one bucket". With the default cap that is at most
+  a few staged messages (256 KB seen); with a raised cap it is one value of up to that cap.
+
+**One long script writing during a save** (`longscript.sh`, `run167-longscript.csv`; 5M keys of
+64 B, one EVAL overwriting N existing keys 0.3 s into the save; the two repetitions shown):
+
+| keys written | config | script time | save time | scan stalled | pullbacks | waits |
+|---|---|---|---|---|---|---|
+| 500,000 | overlay | 1.03 / 1.03 s | 4.56 / 4.55 s | 1.03 / 1.02 s | 0 | 0 |
+| 500,000 | wait | 1.03 / 1.04 s | 4.66 / 4.57 s | 1.03 / 1.03 s | 0 / 1 | 0 |
+| 2,000,000 | overlay | 4.10 / 4.10 s | 6.62 / 6.64 s | 4.10 / 4.09 s | 0 | 0 |
+| 2,000,000 | wait | 4.05 / 4.19 s | 6.57 / 6.72 s | 4.04 / 4.18 s | 0 | 0 |
+
+- No difference and nothing to wait for: the thread reaches `hi` within the first few milliseconds
+  of the script and stands there until the section closes, so the window is empty and every write
+  is either ahead or behind (as in run 166).
+
+**Local 50k cells** (`run167-local50k.csv`, plain build, 4 repetitions, alternating order; the
+laptop was throttled to 0.7-1.2 GHz at 82-87 C and missed the target rate in most cells, so only
+the counters are worth reading):
+
+| dataset | config | load p99 / p99.9 / max ms | pullbacks | waits | wait mean | wait max |
+|---|---|---|---|---|---|---|
+| mixed | overlay | 7.86 / 8.68 / 9.69 | 0 | 0 | - | - |
+| mixed | wait | 7.38 / 8.05 / 9.66 | 79 | 3.5 | 1.9 us | 8 us |
+| small | overlay | 5.50 / 5.82 / 6.91 | 0 | 0 | - | - |
+| small | wait | 4.87 / 5.54 / 6.03 | 108 | 3.2 | 2.4 us | 13 us |
+
+**Tests, both modes** (`hybrid-snapshot yes`): C unit tests 230 of 230. Tcl, switch off: every
+suite at its baseline count (`unit/hybrid_snapshot` 98, `integration/aof` 63,
+`integration/replication` 85, `unit/other` 43, `unit/cluster/atomic-slot-migration` 122,
+`unit/type/hash-field-expire` 240); the slot-migration suite passed on a rerun alone, after
+"CLUSTER FORGET command cancels a slot migration task" failed once while a TSan stress loaded the
+same laptop. Switch on: the same except `unit/hybrid_snapshot`, 96 passed and 2 failed, the two
+tests that assert on overlay counters ("writes to keys the scan already passed are applied in
+place, not cloned": `retained_bytes > 0`; "writes inside the window go to overlayed buckets and
+are written back once the window has moved": `overlay_pending > 0`).
+TSan: unit tests, `unit/hybrid_snapshot` in wait mode without those two, and a 40-save stress
+with colliding SET, DEL, APPEND and HSET (1,088 waits): no report. `unit/hybrid_snapshot` with
+the switch off, every test: no report.
+
+**Not measured:** a mitigation for big values (the thread giving up all announced buckets but
+the one it reads before it serializes a large value); a sliding claim instead of the batch claim;
+full sync and slot migration benchmarks in wait mode (their Tcl suites pass); module threads;
+long EXEC (expected to behave like the script); the cause of the 100 us to 1 ms waits.
