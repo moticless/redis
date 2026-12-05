@@ -1676,6 +1676,65 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r config set hybrid-snapshot-epoch-prealloc yes
         }
 
+        test {Hybrid snapshot: a string that a reply still references gets its epoch in a new allocation and keeps one owner} {
+            # a GET reply of 16 KB and up references the key's object instead of
+            # copying it; a write of the key during a save emits it ahead and,
+            # with no room for the epoch, moves it to a copy
+            r config set hybrid-snapshot-epoch-prealloc no
+            r config set hybrid-snapshot-small-max-bytes 32768
+            r flushall
+            # a command sent in several writes stalls 40 ms on a delayed ACK
+            fconfigure [r channel] -buffersize 1000000
+            populate 20000 rf: 20
+            set val [string repeat abcdefgh 2500]    ;# 20000 bytes: in the arena
+            set big [string repeat ABCDEFGH 64000]   ;# 512000 bytes: outside it
+            # key names of 6..21 bytes: some allocations have no room for the epoch
+            set fast {}
+            set slow {}
+            for {set i 0} {$i < 64} {incr i} {
+                lappend fast [format "rc%0*d" [expr {4 + $i % 16}] $i]
+                lappend slow [format "rs%0*d" [expr {4 + $i % 16}] $i]
+            }
+            foreach k $fast { r set $k $val }
+            foreach k $slow { r set $k $big }
+            set ref [debug_digest]
+            # 10 ms a key: the walker stays near its start, and the child, which
+            # sleeps the same for each big value, still ends in time
+            r config set rdb-key-save-delay 10000
+            r bgsave
+            snap_wait_save_started
+            # the reply and the write in one EXEC: the reply still holds its reference
+            foreach k $fast {
+                r multi
+                r get $k
+                r persist $k
+                assert {[lindex [r exec] 0] eq $val}
+            }
+            # a client that does not read: 32 MB of replies stay queued with their references
+            set rd [redis_deferring_client]
+            r config resetstat
+            foreach k $slow { $rd get $k }
+            wait_for_condition 100 20 {[string match "calls=64,*" [cmdrstat get r]]} else { fail "the GETs were not served" }
+            foreach k $slow { r persist $k }
+            assert_equal 1 [s hybrid_snapshot_save_in_progress]
+            assert {[hybsnap_stat hybrid_snapshot_save_epoch_reallocs] > 0}
+            # new keys of the same sizes would take an allocation freed under a reply
+            for {set i 0} {$i < 256} {incr i} { r set [format "rn%0*d" [expr {4 + $i % 16}] $i] $val }
+            foreach k $slow { assert {[$rd read] eq $big} }
+            $rd close
+            # one owner again: 2 here is a reference nobody will drop
+            wait_for_condition 50 20 {[r object refcount [lindex $slow end]] == 1} else { fail "a reply reference was not dropped" }
+            foreach k [concat $fast $slow] { assert_equal 1 [r object refcount $k] }
+            r config set rdb-key-save-delay 0
+            snap_wait_bgsave_done
+            assert_equal ok [s rdb_last_bgsave_status]
+            r debug reload nosave
+            assert_equal $ref [debug_digest]
+            fconfigure [r channel] -buffersize 4096
+            r config set hybrid-snapshot-small-max-bytes 4096
+            r config set hybrid-snapshot-epoch-prealloc yes
+        }
+
         foreach prealloc {yes no} {
             test "Hybrid snapshot: keys rebuilt during the save (RENAME, MOVE, COPY, RESTORE, SET, EXPIRE) reload with the fork instant, none twice (epoch-prealloc $prealloc)" {
                 r config set hybrid-snapshot-epoch-prealloc $prealloc

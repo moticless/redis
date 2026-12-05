@@ -2438,6 +2438,19 @@ static void hybsnapKeyRepoint(redisDb *db, int didx, kvobj *from, kvobj *to) {
     }
 }
 
+/* Main thread: 'nkv' is the copy with an epoch of 'kv', which has other holders
+ * besides the keyspace (a reply that references it, SORT). As in kvobjSet():
+ * the copy becomes the key's own object and 'kv' stays with the others. */
+static void hybsnapKvobjUnshare(kvobj *kv, kvobj *nkv) {
+    serverAssert(kv->type == OBJ_STRING);   /* nothing else is shared (kvobjSet) */
+    nkv->refcount = 1;
+    /* An embedded or integer value came with the copy; a raw one is duplicated
+     * on its side of the arena. */
+    if (kv->encoding == OBJ_ENCODING_RAW)
+        nkv->ptr = hybsnapSdsCopy(kv->ptr, zmalloc_in_hybrid_arena(sdsAllocPtr(kv->ptr)));
+    if (getModuleMetaBits(kv->metabits)) keyMetaTransition(kv, nkv);
+}
+
 /* Main thread, inside a write section: the frozen key at 'link' of dict d,
  * slot (s, didx), in a bucket ahead of the thread and just emitted, gets the
  * save's epoch, so the thread will skip it. In place when its allocation has
@@ -2445,7 +2458,8 @@ static void hybsnapKeyRepoint(redisDb *db, int didx, kvobj *from, kvobj *to) {
  * copied), every reference is repointed and the old allocation is freed at
  * the end of the section, so a caller still holding the old pointer reads
  * valid memory meanwhile (a write through it would be lost: writes go
- * through the funnel). Returns the kvobj at the link now. */
+ * through the funnel). A shared original is not freed: see
+ * hybsnapKvobjUnshare(). Returns the kvobj at the link now. */
 static kvobj *hybsnapKvobjStamp(hybsnapSave *sv, int s, int didx, dict *d, dictEntryLink link) {
     kvobj *kv = dictGetKV(*link);
     if (kvobjBits(kv)->has_epoch) {
@@ -2461,9 +2475,12 @@ static kvobj *hybsnapKvobjStamp(hybsnapSave *sv, int s, int didx, dict *d, dictE
         return kv;
     }
     sv->epoch_reallocs++;
+    int shared = kv->refcount > 1;
+    if (shared) hybsnapKvobjUnshare(kv, nkv);
     dictSetKeyAtLink(d, nkv, &link, 0);
     if (db) hybsnapKeyRepoint(db, didx, kv, nkv);
-    hybsnapRetire(kvobjGetAllocPtr(kv));
+    if (shared) decrRefCount(kv);   /* the keyspace's reference */
+    else hybsnapRetire(kvobjGetAllocPtr(kv));
     return nkv;
 }
 

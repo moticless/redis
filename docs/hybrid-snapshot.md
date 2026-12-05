@@ -247,7 +247,10 @@ Which kvobjs get an epoch at creation outside a save is `hybrid-snapshot-epoch-p
 default yes): every one while the feature is on, else only those with 4 free bytes in their
 allocation. A key written ahead without one gets it in place when its allocation has room, else in
 a copy that takes over the dict entry, `db->expires`, `db->subexpires` and the slot accounting; the
-old allocation is freed when the write section closes (`hybrid_snapshot_save_epoch_reallocs`). A kvobj
+old allocation is freed when the write section closes (`hybrid_snapshot_save_epoch_reallocs`). A
+string that something else still references (a GET reply that points at it instead of copying it,
+SORT) is not freed there: the copy gets its own value and the old object stays with its other
+holders, as in `kvobjSet`. A kvobj
 recreated by any flow (`kvobjSet`: overwrite, the expire slot, RENAME/MOVE/COPY/RESTORE, encoding
 changes) gets an epoch by the same rule, so a stamp the running save needs is never lost, and an
 older one is dropped unless the policy keeps it. Active defrag and in-place writes keep the 4

@@ -307,7 +307,8 @@ void kvobjSetEpoch(kvobj *kv, uint32_t epoch) {
  * over the header, the key and an embedded value but not the reference to a
  * separate value (returns it): the caller repoints every reference from 'kv'
  * to it and frees the old allocation alone, zfree(kvobjGetAllocPtr(kv)),
- * never through decrRefCount. */
+ * never through decrRefCount. The copy has kv's refcount: the caller settles
+ * a shared 'kv' (hybsnapKvobjStamp). */
 kvobj *kvobjAddEpoch(kvobj *kv, uint32_t epoch) {
     if (kvobjBits(kv)->has_epoch) {
         kvobjSetEpoch(kv, epoch);
