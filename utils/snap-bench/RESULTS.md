@@ -2760,3 +2760,98 @@ the switch off, every test: no report.
 the one it reads before it serializes a large value); a sliding claim instead of the batch claim;
 full sync and slot migration benchmarks in wait mode (their Tcl suites pass); module threads;
 long EXEC (expected to behave like the script); the cause of the 100 us to 1 ms waits.
+
+## Run 168 (2026-12-05): the committed no-overlay code (`7cfb0f032`) vs the kvstore overlay (`b2ff5d5e2`), two binaries, 4 GB datasets, c7i.4xlarge
+
+- **Two binaries:** *head* = branch `moticless/hybsnap-no-overlay` at `7cfb0f032` (no overlay: a
+  write inside the window waits for one bucket; the retained limit counts the buffer being filled;
+  the stamp-by-copy fix; `hybrid` in the CSVs). *overlay* = `b2ff5d5e2`, the base of the branch
+  (`hybrid-before` in the CSVs). Run 167 compared two modes of one uncommitted binary; this run
+  measures what was committed.
+- Fresh c7i.4xlarge (Xeon 8488C, 16 vCPUs), Ubuntu 24.04, gcc 13.3, plain `make` of two
+  `git archive` tarballs; server on vCPUs 0-3,8-11, load on 4-7,12-15; dumps on tmpfs. The head's
+  harness drives both binaries.
+- Matrix: Run 167's six cells at 4 GB, **8 repetitions** per cell (Run 167: 4), the order of the two
+  binaries alternating between repetitions, one warm-up cell per dataset not counted. 96
+  measurements, every save `ok`, no load errors; 2 h 33 min.
+- Files: `run168-mixed1m.csv`, `run168-mixed.csv`, `run168-mixed-hot.csv`, `run168-small.csv`,
+  `run168-stress.txt`, `run168-verify.txt`. Scripts: `run168.sh`; tables by `run167-table.py`,
+  `PAIR="hybrid hybrid-before" run167-pairs.py` and `run167-stress-table.py`.
+
+**The matrix** (means of 8 repetitions; columns as in Run 167; the 200k cells reached 193k to
+199k writes/s):
+
+| dataset | rate | config | save s | scan done s | main CPU s | PING p99 ms | load p99 ms (range) | load p99.9 ms | load max ms (worst) | pullbacks | waits | wait mean | wait max | overlay buckets | thread stalls |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| mixed1m | 50,000 | overlay | 24.16 | 17.37 | 10.55 | 0.47 | 0.45 (0.31-0.65) | 0.76 | 17.7 (18.6) | 0 | 0 | - | - | 41 | 2 (1 ms) |
+| mixed1m | 50,000 | head | 24.86 | 17.10 | 10.76 | 0.45 | 0.46 (0.33-0.75) | 0.76 | 17.4 (18.2) | 51 | 1.2 | 0.6 us | 2 us | 0 | 3 (1 ms) |
+| mixed | 50,000 | overlay | 18.18 | 17.52 | 8.78 | 0.49 | 0.50 (0.36-0.73) | 0.78 | 19.6 (20.8) | 0 | 0 | - | - | 55 | 4 (1 ms) |
+| mixed | 50,000 | head | 17.97 | 17.40 | 8.77 | 0.44 | 0.41 (0.28-0.47) | 0.73 | 19.9 (20.7) | 53 | 2.4 | 1.0 us | 4 us | 0 | 3 (1 ms) |
+| mixed | 200,000 | overlay | 18.10 | 17.04 | 14.43 | 0.55 | 1.68 (1.41-1.93) | 1.98 | 23.4 (24.2) | 0 | 0 | - | - | 200 | 3 (1 ms) |
+| mixed | 200,000 | head | 17.76 | 17.04 | 14.03 | 0.59 | 1.47 (1.24-1.80) | 1.97 | 23.5 (24.2) | 191 | 8.4 | 0.9 us | 3 us | 0 | 8 (1 ms) |
+| mixed, 20% hot keys | 50,000 | overlay | 17.93 | 17.18 | 8.03 | 0.43 | 0.40 (0.31-0.52) | 0.72 | 19.6 (20.2) | 0 | 0 | - | - | 48 | 3 (0 ms) |
+| mixed, 20% hot keys | 50,000 | head | 17.64 | 16.76 | 7.75 | 0.42 | 0.45 (0.33-0.76) | 0.75 | 19.5 (20.8) | 52 | 2.4 | 2.2 us | 30 us | 0 | 4 (1 ms) |
+| small | 50,000 | overlay | 28.43 | 28.21 | 12.77 | 0.45 | 0.36 (0.30-0.43) | 0.72 | 4.3 (5.1) | 0 | 0 | - | - | 88 | 0 |
+| small | 50,000 | head | 28.26 | 28.04 | 12.61 | 0.44 | 0.34 (0.31-0.43) | 0.72 | 4.6 (5.7) | 82 | 4.5 | 1.9 us | 11 us | 0 | 1 (0 ms) |
+| small | 200,000 | overlay | 25.55 | 25.35 | 18.76 | 0.47 | 1.07 (1.06-1.08) | 1.27 | 4.7 (6.8) | 0 | 0 | - | - | 292 | 0 |
+| small | 200,000 | head | 25.34 | 25.15 | 17.95 | 0.47 | 1.08 (1.06-1.08) | 1.24 | 4.2 (4.7) | 275 | 12.2 | 1.6 us | 11 us | 0 | 2 (0 ms) |
+
+Head minus overlay inside each repetition (the two saves run back to back), pooled over the 48
+pairs, mean and standard error in percent, and the pairs in which the head reads higher:
+
+| save time | scan thread done | child CPU | main CPU | PING p99 | load p99 | load p99.9 | load max | load average |
+|---|---|---|---|---|---|---|---|---|
+| -0.4 +-0.7 (21 of 48) | -0.8 +-0.9 (17) | -0.8 +-0.9 (18) | -1.5 +-1.1 (19) | -0.5 +-2.4 (19) | -0.5 +-4.5 (21) | -0.1 +-1.6 (22) | +0.3 +-1.8 (25) | -0.3 +-2.1 (19) |
+
+- **No difference beyond the noise:** every pooled mean is within 1.4 standard errors of zero.
+- **Load p99, the question Run 167 left open:** -0.5% +-4.5 over 48 pairs, the head higher in 21.
+  By cell the difference runs from -0.21 ms (mixed at 200k) to +0.05 ms (mixed, 20% hot keys).
+  Run 167's +9.9% +-6.6 over 24 pairs is not reproduced. One config in one cell still ranges
+  as widely as 0.33 to 0.76 ms between repetitions at 50k.
+- **Main CPU** reads lower on the head in the 200k cells: small -4.3% +-1.2 (lower in 8 of 8
+  pairs), mixed -2.6% +-2.6 (6 of 8). Pooled over all cells it is -1.5% +-1.1.
+- **Achieved rate at the 200k target** (the load generator is at its limit there): mixed +0.8%
+  +-0.2 (the head higher in 8 of 8 pairs), small -0.4% +-0.1 (lower in 7 of 8; 193.5k against
+  194.3k, so bench.py's `target_missed`, under 97% of the target, is set in 6 head rows and 1
+  overlay row). The average latency moves the opposite way (-1.9% +-1.8 and +1.2% +-0.7). The two
+  datasets disagree in sign; cause not identified.
+- **mixed1m save time** +3.2% +-2.7 (higher in 6 of 8) and child CPU +3.5% +-2.9, both within 1.2
+  standard errors; the scan thread finishes at the same time (-1.1% +-3.5).
+- **Waits** as in Run 167: 1 to 12 per save, mean 0.6 to 2.2 us; the longest in the matrix is
+  30 us (one wait, mixed with 20% hot keys; 4 us in Run 167). 51 to 275 pullbacks per save
+  against 41 to 292 overlay buckets.
+- **Memory:** the process-level peaks are equal (extra memory at the peak 1252 against 1260 MB on
+  mixed at 50k, 1494 against 1487 on mixed1m, 1785 against 1786 on mixed at 200k, 4 to 6 on
+  small), and so is `hybrid_snapshot_last_save_queued_peak` (16 against 16 MB on mixed, 80
+  against 75 on mixed1m). `hybrid_snapshot_last_save_retained_peak` is not comparable: the
+  overlay binary counts the overlay's retained originals plus the queues of both threads (7 to
+  72 MB on the mixed datasets), the head only what the main thread holds (under 0.1 MB there;
+  0.2 MB at most on small for both).
+
+**Stress: max-rate pipelined SETs over the whole keyspace while BGSAVE runs in a loop**
+(`waitstress.sh`, `run168-stress.txt`; Run 167's S1 and S2, two runs per binary, order head,
+overlay, overlay, head; save time 0.8 s on S1 and 2.8 s on S2 for both):
+
+| run | dataset | binary | saves | SETs/s | pullbacks / save | waits / save | waits per 1M SETs | wait mean | wait max | waits <1us / <10us / <100us / <1ms / >=1ms | thread stalls / save | SET p99 / p99.9 / p99.99 / max us |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| S1 | 1M keys x 64 B | overlay | 40 | 693k | 0 (806 overlay buckets) | 0 | 0 | - | - | - | 0 | 2 / 6 / 13 / 610 |
+| S1 | | overlay | 40 | 681k | 0 (800) | 0 | 0 | - | - | - | 0 | 2 / 6 / 13 / 676 |
+| S1 | | head | 40 | 706k | 697 | 36.1 | 62 | 1.0 us | 42 us | 1055 / 380 / 8 / 0 / 0 | 178 (33 ms) | 2 / 6 / 13 / 582 |
+| S1 | | head | 40 | 708k | 705 | 37.0 | 62 | 1.1 us | 19 us | 1048 / 421 / 10 / 0 / 0 | 179 (33 ms) | 2 / 6 / 14 / 602 |
+| S2 | 500k keys x 4000 B | overlay | 30 | 219k | 0 (1678) | 0 | 0 | - | - | - | 0 | 12 / 23 / 67 / 803 |
+| S2 | | overlay | 30 | 221k | 0 (1689) | 0 | 0 | - | - | - | 0 | 11 / 21 / 67 / 860 |
+| S2 | | head | 30 | 223k | 1471 | 69.9 | 137 | 10.7 us | 341 us | 211 / 1398 / 450 / 39 / 0 | 67 (21 ms) | 11 / 22 / 67 / 610 |
+| S2 | | head | 30 | 223k | 1459 | 66.9 | 131 | 10.7 us | 314 us | 229 / 1307 / 432 / 39 / 0 | 67 (21 ms) | 13 / 22 / 67 / 606 |
+
+- The committed code repeats Run 167's *bucket* build: the same wait counts, means of 1 us and
+  11 us, no wait of 1 ms or more, and the server's SET percentiles equal to the overlay's up to
+  p99.99. Throughput reads 3% (S1) and 1% (S2) higher on the head, as it did in Run 167; with
+  two runs per binary that is a reading, not a measured difference.
+
+**Is the dump still the fork-instant dataset?** (`wverify.sh`, `run168-verify.txt`, head only.)
+Standalone: 8 of 8 dumps equal (2,455 pullbacks, 206 waits, longest 4 us). Cluster mode with
+every slot on the node: 4 of 4 equal (1,512 pullbacks, 65 waits, longest 3 us).
+
+**Not measured:** Run 167's other stress settings (S3 to S8), the queue bound and the long script
+on the committed code; `hybrid-snapshot-epoch-prealloc no`; one core; full sync and slot
+migration; upstream and Valkey (not rerun: the two binaries here do not differ).
