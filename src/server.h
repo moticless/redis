@@ -2692,9 +2692,9 @@ struct redisServer {
     int hybrid_snapshot_allow_no_arena; /* Tests only: hybrid-snapshot yes is accepted on a build without the hybrid arena. Hidden. */
     int hybrid_snapshot_epoch_prealloc; /* Hybrid snapshot: every kvobj gets a save epoch at creation (else only where it is free). Hidden. */
     long long stat_hybsnap_saves;      /* Hybrid saves started (INFO hybrid_snapshot_saves). */
-    long long stat_hybsnap_inplace_writes;  /* Writes to already-scanned keys served in place (no clone). */
+    long long stat_hybsnap_inplace_writes;  /* Structural writes during a save that emitted nothing (key already scanned or emitted). */
     size_t hybrid_snapshot_small_max_bytes;    /* Max value size for HYBSNAP_NOFORK class (hybrid_snapshot.c). */
-    size_t hybrid_snapshot_max_retained_bytes; /* Hybrid save aborts when the overlay retains more than this (0 = no limit). */
+    size_t hybrid_snapshot_max_retained_bytes; /* Hybrid save aborts when the main thread holds more than this queued for the child (0 = no limit). */
     size_t hybrid_snapshot_max_queued_bytes;   /* Scan thread waits for the child past this much queued output (0 = no bound). */
     long long stat_hybsnap_retained_limit_aborts;    /* Hybrid saves aborted at the retained limit. */
     long long stat_hybsnap_retained_limit_fallbacks; /* Classic saves run in place of a hybrid save aborted at the retained limit. */

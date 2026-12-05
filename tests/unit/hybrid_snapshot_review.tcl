@@ -16,16 +16,13 @@ proc rv_wait_done {} {
 }
 
 start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot yes save "" appendonly no}} {
-    # B1: hybsnapOverlayFreeOriginal frees an original whatever its refcount.
-    # SET leaves the dict's kvobj in the queued command's argv (refcount 2)
-    # until the end of EXEC; a later statement overlays its bucket and a
-    # write-back inside the EXEC (a window grant between statements, before the
-    # window was held still for the whole section) freed the original under
-    # the argv.
+    # B1: SET leaves the dict's kvobj in the queued command's argv (refcount 2)
+    # until the end of EXEC. The overlay that freed it there is gone; the
+    # scenario stays: every key is emitted ahead, then rewritten in one section.
     test {B1: EXEC of SETs across the scan window does not free a kvobj the queued argv still holds} {
         set n 1000
-        # the EXEC outlasts the scan (1000 keys at 5 ms each), so every bucket
-        # is written ahead of the thread, then inside its window, then passed
+        # the EXEC outlasts the scan (1000 keys at 5 ms each): its first round
+        # writes buckets ahead of the thread and inside its window
         set rounds 70
         for {set i 0} {$i < $n} {incr i} { r set [format k%04d $i] [format init%04d $i] }
         r debug hybrid-snapshot window-buckets 16
@@ -44,14 +41,17 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         $rd exec
         set res [$rd read]
         assert_equal [expr {$queued - 1}] [llength $res]
-        set clones [hybsnap_stat hybrid_snapshot_save_overlay_clones]
         r config set rdb-key-save-delay 0
         rv_wait_done
         r debug hybrid-snapshot window-buckets 2048
-        # the scenario was reached: buckets were overlayed during the EXEC
-        puts "B1: $clones keys cloned inside the EXEC"
-        assert {$clones > 0}
-        # churn the allocator over the freed headers, then check every key
+        # the scenario was reached: the EXEC wrote buckets inside the thread's
+        # window, and rewrote in place the keys it had emitted (the counters
+        # outlive the save, which may end while the reply is parsed)
+        set yields [expr {[hybsnap_stat hybrid_snapshot_save_window_pullbacks] + [hybsnap_stat hybrid_snapshot_save_window_waits]}]
+        set inplace [hybsnap_stat hybrid_snapshot_last_save_inplace_writes]
+        puts "B1: $yields writes inside the window, $inplace in-place writes during the EXEC"
+        assert {$yields > 0 && $inplace > $n}
+        # churn the allocator, then check every key
         for {set i 0} {$i < 3000} {incr i} { r set [format n%04d $i] [format new%05d $i] }
         assert_equal PONG [r ping]
         for {set i 0} {$i < $n} {incr i} {
@@ -62,17 +62,16 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         r flushall
     } {OK} {needs:debug}
 
-    # B2: a key added to an empty bucket inside the window sits in an overlayed
-    # bucket with no originals; kvsoScan emits those only with the last batch,
-    # and the write-back moves the key behind the cursor before that.
-    test {B2: SCAN returns every key that exists from its first call to its last, across a write-back} {
+    # B2: the overlay hid keys added inside the window from SCAN across a
+    # write-back. It is gone; the scenario stays: SCAN over a frozen dict the
+    # save releases between two calls.
+    test {B2: SCAN returns every key that exists from its first call to its last, across the end of a save} {
         r debug populate 3000
         r config set rdb-key-save-delay 1000000
         r bgsave
         rv_wait_started
         after 500
         for {set i 0} {$i < 1000} {incr i} { r set new:$i v }
-        set overlayed [hybsnap_stat hybrid_snapshot_save_overlay_pending]
         set res [r scan 0 count 1500]
         set cur [lindex $res 0]
         set seen [lindex $res 1]
@@ -87,7 +86,6 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set new {}
         foreach k $seen { if {[string match new:* $k]} { dict set new $k 1 } }
         r flushall
-        assert {$overlayed > 0}
         assert_equal 1000 [dict size $new]
     } {} {needs:debug}
 
@@ -309,7 +307,6 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         }
         $rd close
         set queued1 [s hybrid_snapshot_save_queued_bytes]
-        set retained1 [s hybrid_snapshot_save_retained_bytes]
         set main1 [hybsnap_stat hybrid_snapshot_save_main_keys]
         set running [s hybrid_snapshot_save_in_progress]
         set digest [debug_digest]
@@ -325,7 +322,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         r config set hybrid-snapshot-max-queued-bytes 100mb
         r config set hybrid-snapshot-max-retained-bytes 256mb
         r config set rdbcompression yes
-        puts "B4: queue filled $filled ($queued0 bytes); after $written writes ($refused refused): queued $queued1, retained $retained1, [expr {$main1 - $main0}] keys emitted by the main thread, save running $running; retained limit aborts $aborts, classic fallbacks $fallbacks, rdb_last_bgsave_status $status"
+        puts "B4: queue filled $filled ($queued0 bytes); after $written writes ($refused refused): queued $queued1, [expr {$main1 - $main0}] keys emitted by the main thread, save running $running; retained limit aborts $aborts, classic fallbacks $fallbacks, rdb_last_bgsave_status $status"
         assert_equal 1 $filled
         assert_equal 0 $refused
         assert_equal $aborts $fallbacks
@@ -335,37 +332,38 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         assert_equal $digest [debug_digest]
     } {} {needs:debug}
 
-    # The retained limit is acted on from serverCron, which does not run inside a
-    # script: one long script can retain and queue far more than the mark.
-    # The abort follows the script, and the save runs again as the classic
-    # child. The overshoot itself is by design (an abort writes buckets back
-    # and frees originals, which must not happen inside a command).
-    test {A long script that passes the retained limit: the save is aborted after it and replaced by a classic save} {
+    # A long script emits every key it writes ahead of the scan thread, far
+    # more than the mark in total. The thread waits at hi for the script to
+    # end and keeps forwarding the main thread's queue: the save is not aborted.
+    test {A long script that emits more than the retained limit during a save does not abort it} {
         r flushall
-        r debug populate 20000 ls 100
-        # a mark that the originals the script's writes retain inside the scan
-        # window cross whatever part of the window the thread has done
-        r config set hybrid-snapshot-max-retained-bytes 4096
-        r config set rdb-key-save-delay 200   ;# 4 s of scan; the classic child sleeps it per key too
+        r debug populate 400000 ls 100
+        set ref [debug_digest]
+        r config set hybrid-snapshot-max-retained-bytes 16mb   ;# the script emits about 50 MB
+        r config set rdb-key-save-delay 200   ;# the scan outlasts the script
         set aborts0 [s hybrid_snapshot_retained_limit_aborts]
-        set fallbacks0 [s hybrid_snapshot_retained_limit_fallbacks]
+        set saves0 [s hybrid_snapshot_saves]
         r bgsave
         rv_wait_started
         r eval {
-            for i = 0, 19999 do redis.call('set', 'ls:' .. i, string.rep('s', 100)) end
+            for i = 0, 399999 do redis.call('set', 'ls:' .. i, string.rep('s', 100)) end
             return 1
         } 0
-        set digest [debug_digest]
-        wait_for_condition 100 50 {[s hybrid_snapshot_retained_limit_aborts] == $aborts0 + 1} else { fail "no retained limit abort after the script" }
+        set emitted [hybsnap_stat hybrid_snapshot_save_main_keys]
+        set running [s hybrid_snapshot_save_in_progress]   ;# the counter is the running save's
         r config set rdb-key-save-delay 0
-        wait_for_condition 100 50 {[s hybrid_snapshot_retained_limit_fallbacks] == $fallbacks0 + 1} else { fail "no classic save replaced the aborted one" }
         rv_wait_done
         set status [s rdb_last_bgsave_status]
         set peak [s hybrid_snapshot_last_save_retained_peak]
+        set aborts [expr {[s hybrid_snapshot_retained_limit_aborts] - $aborts0}]
         r config set hybrid-snapshot-max-retained-bytes 256mb
-        puts "long script: retained peak $peak (as seen by serverCron), mark 4096; rdb_last_bgsave_status $status"
+        puts "long script: $emitted keys emitted by the main thread, retained peak $peak (as seen by serverCron), mark 16mb; aborts $aborts, rdb_last_bgsave_status $status"
+        if {$running} { assert {$emitted > 300000} }
+        assert_equal 0 $aborts
+        assert_equal [expr {$saves0 + 1}] [s hybrid_snapshot_saves]
         assert_equal ok $status
+        # the file is the hybrid save's: the dataset as it was at the fork instant
         r debug reload nosave
-        assert_equal $digest [debug_digest]
+        assert_equal $ref [debug_digest]
     } {} {needs:debug}
 }

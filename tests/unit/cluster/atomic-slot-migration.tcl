@@ -4434,9 +4434,8 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
                 assert_equal 0 [status [Rn 0] hybrid_snapshot_arena_forkable]
             }
 
-            # Writes during the transfer: one to a migrating slot (through the
-            # overlay, streamed to the destination after the snapshot), one to a
-            # slot the save never froze.
+            # Writes during the transfer: one to a migrating slot (streamed to
+            # the destination after the snapshot), one to a slot the save never froze.
             R 0 set [slot_key 1 w] during-migrating
             R 0 set [slot_key 101 k] during-other
             R 0 config set rdb-key-save-delay 0
@@ -4454,8 +4453,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
             } else {
                 fail "hybrid save still running after the migration"
             }
-            assert_equal 0 [status [Rn 0] hybrid_snapshot_save_retained_bytes]
-            assert_equal 0 [hybsnap_stat hybrid_snapshot_save_overlay_pending [Rn 0]]
+            assert_equal 0 [status [Rn 0] hybrid_snapshot_save_queued_bytes]
         }
 
         test "Cancelling a migration mid slot snapshot ends the hybrid save cleanly" {
@@ -4480,8 +4478,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
             } else {
                 fail "hybrid save did not end after the cancel"
             }
-            assert_equal 0 [status [Rn 0] hybrid_snapshot_save_retained_bytes]
-            assert_equal 0 [hybsnap_stat hybrid_snapshot_save_overlay_pending [Rn 0]]
+            assert_equal 0 [status [Rn 0] hybrid_snapshot_save_queued_bytes]
 
             # The source's keyspace is intact: the migrating and the other slot.
             assert_equal keep-migrating [R 0 get $marker]

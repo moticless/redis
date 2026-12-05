@@ -3,6 +3,8 @@ start_server {tags {"snapshot"} overrides {hybrid-snapshot yes}} {
         assert_equal 4096 [lindex [r config get hybrid-snapshot-small-max-bytes] 1]
         r config set hybrid-snapshot-small-max-bytes 8kb
         assert_equal 8192 [lindex [r config get hybrid-snapshot-small-max-bytes] 1]
+        r config set hybrid-snapshot-small-max-bytes 64kb
+        assert_error {*must be between 0 and 65536*} {r config set hybrid-snapshot-small-max-bytes 65537}
         r config set hybrid-snapshot-small-max-bytes 4096
         assert_equal 4096 [lindex [r config get hybrid-snapshot-small-max-bytes] 1]
     }
@@ -287,8 +289,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
         }
 
         snap_arena_test {Hybrid snapshot: a held keyspace dict keeps table 0 during a save and grows into a table 1 at 1:1, rehashing afterwards} {
-            # a small window: inside it written buckets are overlayed, and the
-            # dict grows only while none is
+            # a small window: nearly every write meets a bucket ahead of it
             r debug hybrid-snapshot window-buckets 16
             set size0 [snap_start_held_save 2000 3000]   ;# 2000 keys x 3 ms: about 6 s
             assert_equal 2048 $size0
@@ -330,8 +331,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
         snap_arena_test {Hybrid snapshot: a held dict that grows a table 1 under adds, updates, deletes and renames saves the fork instant and keeps the live keyspace exact} {
             r debug hybrid-snapshot window-buckets 16
             r flushall
-            # 2048 buckets: about 950 adds before 1:1, some into overlayed
-            # buckets, which keep them across the expand
+            # 2048 buckets: about 950 adds before 1:1
             populate_fillers 1100
             wait_for_condition 100 20 {![string match "*rehashing target*" [r debug htstats 9]]} else { fail "rehash did not finish" }
             assert_equal 2048 [snap_main_table_size]
@@ -356,8 +356,8 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
                     incr n
                 }
             }
-            # after the expand: every added key again (some still in overlayed
-            # buckets of table 0), and keys of table 0 the thread has not read
+            # after the expand: every added key again, and keys of table 0 the
+            # thread has not read
             for {set i 0} {$i < 6000} {incr i} { $rd append grow:$i y; incr n }
             for {set f 1} {$f < 1100} {incr f 7} { $rd append filler:$f z; incr n }
             for {set i 0} {$i < $n} {incr i} { catch {$rd read} }
@@ -368,7 +368,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             r config set rdb-key-save-delay 0
             wait_hybrid_snapshot_done
             assert_equal ok [s rdb_last_bgsave_status]
-            snap_assert_grow_keys 6000 xy   ;# after the write-back of the overlayed buckets
+            snap_assert_grow_keys 6000 xy   ;# after the save
             r debug reload nosave
             assert_equal $ref [debug_digest]
             r debug hybrid-snapshot window-buckets 2048
@@ -390,7 +390,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             r flushall
         }
 
-        test {Hybrid snapshot: writes during the save land in the overlay, snapshot keeps the fork instant} {
+        test {Hybrid snapshot: writes during the save are applied in place, snapshot keeps the fork instant} {
             populate_all_types
             populate_fillers 3000
             set digest [debug_digest]
@@ -417,11 +417,11 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             r del filler:1
             r set filler:1 back
             r del filler:2
-            # header-only clones of HYBSNAP_FORK keys (value shared with the original)
+            # header-only changes of HYBSNAP_FORK keys (the TTL)
             r expire hash:ht 1000
             r expire list:ql 1000
             r persist list:ql
-            # encoding conversions on HYBSNAP_NOFORK clones of keys pending save
+            # encoding conversions of HYBSNAP_NOFORK keys pending save
             for {set i 0} {$i < 600} {incr i} { r hset hash:lp c$i v }
             assert_equal hashtable [r object encoding hash:lp]
             r sadd set:intset notanint
@@ -1140,7 +1140,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert {$raced >= 3}
         }
 
-        test {Hybrid snapshot: writes to keys the scan already passed are applied in place, not cloned} {
+        test {Hybrid snapshot: writes to keys the scan already passed are applied in place, the others are emitted first} {
             r flushall
             populate_fillers 3000
             set ref [debug_digest]
@@ -1156,8 +1156,8 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             set inplace [expr {$still_running ? [hybsnap_stat hybrid_snapshot_save_inplace_writes] : [hybsnap_stat hybrid_snapshot_last_save_inplace_writes]}]
             assert {$inplace > 500}
             assert {$inplace < 3000}
-            # the scanned half was written in place, only the rest is retained
-            if {$still_running} { assert {[s hybrid_snapshot_save_retained_bytes] > 0} }
+            # the scanned half was written in place, the rest was emitted by the main thread first
+            if {$still_running} { assert {[hybsnap_stat hybrid_snapshot_save_main_keys] > 0} }
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
@@ -1169,49 +1169,38 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             snap_assert_placement_clean
         }
 
-        test {Hybrid snapshot: writes inside the window go to overlayed buckets and are written back once the window has moved} {
+        test {Hybrid snapshot: a write inside the window lowers hi to its bucket or waits for the scan thread, and its key is saved once} {
             r flushall
             populate 10000 sd: 40
             wait_for_condition 100 20 {![string match "*rehashing target*" [r debug htstats 9]]} else { fail "rehash did not finish" }
             set size [snap_main_table_size]
-            # two windows over the whole table: the first half is read while
-            # the writes below run, the second half is ahead of the walker
+            # a window of half the table: about half of the writes below meet
+            # a bucket inside it, the rest one ahead of it
             r debug hybrid-snapshot window-buckets [expr {$size / 2}]
             set ref [debug_digest]
-            r config set rdb-key-save-delay 1000   ;# 1 ms x 5000 keys: about 5 s per window
+            r config set rdb-key-save-delay 1000   ;# 1 ms x 10000 keys: about 10 s
             r bgsave
             snap_wait_save_started
-            # write half of the keys by name: by hash about half of them sit
-            # in the first window (their buckets overlayed), the rest in
-            # the second (emitted ahead, written in place); the second window
-            # keeps the other 2500 or so unwritten keys to walk, so the save
-            # outlives the write-back by seconds
+            # write half of the keys by name, each once
             for {set i 0} {$i < 5000} {incr i} { r set sd:$i [string repeat d 40] }
             assert_equal 1 [s hybrid_snapshot_save_in_progress]
-            assert {[hybsnap_stat hybrid_snapshot_save_overlay_pending] > 0}
-            assert {[hybsnap_stat hybrid_snapshot_save_main_keys] > 0}
-            # the overlay's counters: buckets overlayed, keys cloned by them
-            # (at least one per bucket), most buckets at once (the pending ones
-            # are a lower bound), and the rehash held while any was overlayed
-            set ob [hybsnap_stat hybrid_snapshot_save_overlay_buckets]
-            assert {$ob > 0}
-            assert {[hybsnap_stat hybrid_snapshot_save_overlay_clones] >= $ob}
-            assert {[hybsnap_stat hybrid_snapshot_save_overlay_peak_buckets] >= [hybsnap_stat hybrid_snapshot_save_overlay_pending]}
-            assert {[hybsnap_stat hybrid_snapshot_save_overlay_peak_buckets] <= $ob}
-            assert {[hybsnap_stat hybrid_snapshot_save_overlay_paused_ms] >= 0}
-            # once the walker moves to the second window the overlayed buckets
-            # are written back (at the end of a write section or within a cron
-            # tick), while the save is still running
-            wait_for_condition 400 50 {[hybsnap_stat hybrid_snapshot_save_overlay_pending] == 0} else { fail "overlayed buckets were not written back" }
-            assert_equal 1 [s hybrid_snapshot_save_in_progress]
-            assert_equal 0 [s hybrid_snapshot_save_retained_bytes]
+            # a write inside the window lowers hi to its bucket (a pullback) or
+            # waits while the thread reads that one bucket; after a pullback
+            # the bucket is ahead, so the main thread emits the key
+            set pullbacks [hybsnap_stat hybrid_snapshot_save_window_pullbacks]
+            set waits [hybsnap_stat hybrid_snapshot_save_window_waits]
+            assert {$pullbacks > 0}
+            assert {[hybsnap_stat hybrid_snapshot_save_main_keys] >= $pullbacks}
+            assert {[hybsnap_stat hybrid_snapshot_save_window_waits_ahead] <= $waits}
+            set hist 0
+            foreach b {lt_1us lt_10us lt_100us lt_1ms ge_1ms} { incr hist [hybsnap_stat hybrid_snapshot_save_window_waits_$b] }
+            assert_equal $waits $hist
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
             assert_equal [string repeat d 40] [r get sd:0]
             # the counters describe the save that just ended until the next one starts
-            assert {[hybsnap_stat hybrid_snapshot_save_overlay_buckets] >= $ob}
-            assert {[hybsnap_stat hybrid_snapshot_save_overlay_peak_buckets] > 0}
+            assert {[hybsnap_stat hybrid_snapshot_save_window_pullbacks] >= $pullbacks}
             r debug reload nosave
             assert_equal $ref [debug_digest]
             r debug hybrid-snapshot window-buckets 2048
@@ -1347,8 +1336,8 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r bgsave
             snap_wait_save_started
             # overwrite a few thousand small keys ahead of the slow scan thread:
-            # each is serialized into the queue for the child (accounted like
-            # retained bytes) faster than the thread forwards it
+            # each is serialized into the queue for the child (what the
+            # retained limit bounds) faster than the thread forwards it
             for {set i 0} {$i < 3000} {incr i} { r set filler:$i [string repeat g 60] }
             set aborted 0
             for {set n 0} {$n < 200 && !$aborted} {incr n} {
@@ -1368,7 +1357,6 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert_equal [expr {$aborts0 + 1}] [s hybrid_snapshot_retained_limit_aborts]
             verify_log_message 0 "*aborted at the retained limit, this one runs as the classic fork child*" 0
             assert {[s hybrid_snapshot_last_save_retained_peak] > 8192}
-            assert_equal 0 [s hybrid_snapshot_save_retained_bytes]
             verify_log_message 0 "*hybrid-snapshot-max-retained-bytes*" 0
             assert_equal {} [r latency history command]
             assert_equal [string repeat g 60] [r get filler:2999]
@@ -1621,14 +1609,12 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 r bgsave
                 snap_wait_save_started
                 # distinct fork-instant keys, written in place by commands that
-                # keep the TTL: each is emitted ahead (one key, not its bucket)
-                # or, inside the window, overlayed
+                # keep the TTL: each is emitted ahead (one key, not its bucket),
+                # but for the few in buckets the walker has read
                 for {set i 0} {$i < 2000} {incr i 10} { r append ea:$i x }
                 for {set i 0} {$i < 200} {incr i 2} { r hset eh:$i g x }
                 assert_equal 1 [s hybrid_snapshot_save_in_progress]
-                # (two written keys may share one overlayed bucket: the hash
-                # seed is random and the window covers a few percent of the table)
-                set handled [expr {[hybsnap_stat hybrid_snapshot_save_main_keys] + [hybsnap_stat hybrid_snapshot_save_overlay_buckets]}]
+                set handled [hybsnap_stat hybrid_snapshot_save_main_keys]
                 assert {$handled <= 300 && $handled >= 295}
                 if {$prealloc} {
                     assert_equal 0 [hybsnap_stat hybrid_snapshot_save_epoch_reallocs]
@@ -1753,7 +1739,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                 for {set i [expr {$k * 100}]} {$i < $k * 100 + 100} {incr i 5} { r append ep:$i x }
                 for {set j 0} {$j < 20} {incr j} { r set new$k:$j v$k }
                 r del ep:[expr {$k * 100 + 1}]   ;# a pending key deleted
-                assert {[hybsnap_stat hybrid_snapshot_save_main_keys] >= 4}   ;# of 20: those inside the window (W of the table's buckets) are overlayed instead
+                assert {[hybsnap_stat hybrid_snapshot_save_main_keys] >= 18}   ;# of 21 fork-instant keys written: all but those in buckets the walker has read
                 if {$k % 3 == 2} {
                     r config set rdb-key-save-delay 0
                     snap_wait_bgsave_done
@@ -1864,7 +1850,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                     for {set i 0} {$i < 2000} {incr i 7} { $rd hset dh:$i f x; incr n }
                     for {set i 0} {$i < $n} {incr i} { $rd read }
                     assert_equal 1 [s hybrid_snapshot_save_in_progress]
-                    assert {[hybsnap_stat hybrid_snapshot_save_main_keys] >= $n / 2}   ;# the rest is inside the window: overlayed
+                    assert {[hybsnap_stat hybrid_snapshot_save_main_keys] >= $n * 9 / 10}   ;# all but those in buckets the walker has read
                     if {$prealloc eq "no"} { assert {[hybsnap_stat hybrid_snapshot_save_epoch_reallocs] > 0} }
                     r config set rdb-key-save-delay 0
                     snap_wait_bgsave_done

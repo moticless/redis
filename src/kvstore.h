@@ -20,14 +20,14 @@
  * struct.
  * This enables us to easily access all keys that map to a specific hash-slot.
  *
- * KVSTORE OVERLAY
- * ---------------
+ * SNAPSHOT HOOKS
+ * --------------
  * The hybrid snapshot (hybrid_snapshot.h) reads a store's dicts on a background
- * thread while the main thread keeps writing; the store's side of that contract,
- * the overlay, is kvstore_overlay.h. What stays here: the iterators' overlay
- * position, the dict metadata the overlay hangs off (kvstoreDictMetaBase) and dict
- * references (kvstoreDictRetain), by which a save keeps reading a dict its store
- * would have freed (an emptied dict): the store keeps it until the save is done with it.
+ * thread while the main thread keeps writing. The store's side of that contract:
+ * the snapshot hooks below, the dict metadata the snapshot's state hangs off
+ * (kvstoreDictMetaBase) and dict references (kvstoreDictRetain), by which a
+ * save keeps reading a dict its store would have freed (an emptied dict): the
+ * store keeps it until the save is done with it.
  *
  * Portions of this file are available under BSD3 terms; see REDISCONTRIBUTIONS for more information.
  */
@@ -40,15 +40,6 @@
 
 typedef struct _kvstore kvstore;
 
-/* Snapshot overlay: an iterator's position over a frozen dict and its overlayed buckets. */
-typedef struct kvstoreOvCursor {
-    int phase;                  /* 0 = frozen dict, 1 = a replaced bucket's chain, 2 = buckets the dict has no entry for */
-    int last, skipn;            /* phase 1: the replaced bucket ('bucket') and its originals handed out already */
-    long bucket;
-    void *ob;                   /* phase 2: the overlay's next bucket to look at */
-    dictEntry *next;
-} kvstoreOvCursor;
-
 /* Structure for kvstore iterator that allows iterating across multiple dicts. */
 typedef struct _kvstoreIterator {
     kvstore *kvs;
@@ -56,7 +47,6 @@ typedef struct _kvstoreIterator {
     long long next_didx;
     int prefetch;
     dictIterator di;
-    kvstoreOvCursor ov_cur;     /* snapshot overlay: position over a frozen dict */
 } kvstoreIterator;
 
 /* Structure for kvstore dict iterator that allows iterating the corresponding dict. */
@@ -64,10 +54,34 @@ typedef struct _kvstoreDictIterator {
     kvstore *kvs;
     long long didx;
     dictIterator di;
-    kvstoreOvCursor ov_cur;     /* snapshot overlay: position over a frozen dict */
 } kvstoreDictIterator;
 
-/* ---- Dict references (see KVSTORE OVERLAY above) ---------------------------- */
+/* ---- Snapshot hooks (see SNAPSHOT HOOKS above) ------------------------------
+ * Installed on a store while a scan runs over it:
+ *   guard    every access to a dict that is not attached asks it first (write =
+ *            structural); it may attach the dict (only one the snapshot froze)
+ *            and returns whether the dict is attached now.
+ *   enter    every access to an attached dict (optional).
+ *   prepare  before every structural write of 'key' to attached dict d: on
+ *            return the key's bucket may be written in place (optional).
+ * Reads and writes then work on the dict itself. A store without hooks pays
+ * one load per access. */
+typedef int (kvstoreSnapshotGuardFn)(void *privdata, kvstore *kvs, int didx, int write);
+typedef void (kvstoreSnapshotEnterFn)(void *privdata);
+typedef void (kvstoreSnapshotPrepareFn)(void *privdata, int didx, dict *d, const void *key);
+typedef struct kvstoreSnapshotHooks {
+    kvstoreSnapshotGuardFn *guard;
+    kvstoreSnapshotEnterFn *enter;
+    kvstoreSnapshotPrepareFn *prepare;
+} kvstoreSnapshotHooks;
+/* Install the hooks (one struct and one privdata, alive until they come off); NULL turns the snapshot off for the store. */
+void kvstoreSetSnapshotHooks(kvstore *kvs, const kvstoreSnapshotHooks *hooks, void *privdata);
+/* A dict of a store under hooks: attach it, is it attached, detach it (scan complete or save aborted). */
+void kvstoreDictSnapshotAttach(kvstore *kvs, int didx);
+int kvstoreDictSnapshotIsAttached(kvstore *kvs, int didx);
+void kvstoreDictSnapshotDetach(dict *d);
+
+/* ---- Dict references (see SNAPSHOT HOOKS above) ------------------------------ */
 
 /* References: one from the store, one more per holder (a running save); a held dict is not freed when it empties. */
 dict *kvstoreDictRetain(kvstore *kvs, int didx);
@@ -117,12 +131,10 @@ typedef struct {
      * builtins where two threads meet. */
     uint64_t ext_word;
     void *ext;
-    struct kvstoreDictOverlay *ov;  /* the dict's overlay while it is frozen (kvstore_overlay.c), else NULL;
-                                       main thread stores (release), scan thread loads (acquire) */
-    uint64_t ov_index_base;     /* overlay index: the dense scan index of the dict's first bucket (kvstoreOverlayIndexBase) */
 
     /* Dict identity and lifetime (set for every dict of the store). */
     int didx;                   /* the dict's index in its kvstore (for the snapshot hooks) */
+    int snapshot_attached;      /* attached to the running save: its accesses take the 'enter' and 'prepare' hooks (main thread) */
     int refcount;               /* holders: the owning store, a running save; atomic */
 } kvstoreDictMetaBase;
 

@@ -301,8 +301,8 @@ void dbgRunAssertions(redisDb *db) {
  * in the replication link. */
 kvobj *lookupKey(redisDb *db, robj *key, int flags, dictEntryLink *link) {
     /* Write intent matters during a hybrid snapshot: a link lookup on a key
-     * pending save prepares it for the write (emit-ahead or the overlay, see
-     * kvstoreDictFindLink), so reads use the plain find. Only writers pass a link. */
+     * pending save prepares it for the write (the key is emitted ahead of the
+     * scan, see kvstoreDictFindLink), so reads use the plain find. Only writers pass a link. */
     kvobj *val = (flags & LOOKUP_WRITE) ? dbFindByLink(db, key->ptr, link)
                                         : dbFind(db, key->ptr);
 
@@ -2764,7 +2764,7 @@ int dbSwapDatabases(int id1, int id2) {
     /* A hybrid snapshot scans kvstores, not db ids: the swap moves a scanned
      * kvstore to another db, its keys are still serialized under the db id
      * they had at the fork instant (stock and Valkey semantics), and the
-     * overlay hooks resolve the owning db at call time. No abort needed. */
+     * snapshot hooks resolve the owning db at call time. No abort needed. */
     if (id1 < 0 || id1 >= server.dbnum ||
         id2 < 0 || id2 >= server.dbnum) return C_ERR;
     if (id1 == id2) return C_OK;

@@ -12,9 +12,6 @@
  * Portions of this file are available under BSD3 terms; see REDISCONTRIBUTIONS for more information.
  */
 
-/* Opt in to the overlay header's INTERNALS. */
-#define INCLUDE_KVSTORE_OVERLAY_H
-
 #include "fmacros.h"
 #include "config.h"
 
@@ -22,7 +19,7 @@
 #include <stddef.h>
 
 #include "zmalloc.h"
-#include "kvstore_overlay.h"
+#include "kvstore.h"
 #include "fwtree.h"
 #include "redisassert.h"
 #include "monotonic.h"
@@ -43,55 +40,69 @@ struct _kvstore {
     unsigned long long bucket_count;       /* Total number of buckets in this kvstore across dictionaries. */
     fenwickTree *dict_sizes;               /* Binary indexed tree (BIT) that describes cumulative key frequencies up until given dict-index. */
     size_t overhead_hashtable_rehashing;   /* The overhead of dictionaries rehashing. */
-    const kvstoreOverlayHooks *overlay_hooks;    /* Non-NULL while a snapshot scan runs over this store. */
-    void *overlay_priv;
+    const kvstoreSnapshotHooks *snapshot_hooks;  /* Non-NULL while a snapshot scan runs over this store. */
+    void *snapshot_priv;
     void *metadata[];                      /* conditionally allocated based on "flags" */
 };
 
 /* Save state exists on a dict only while its store is under a save (the save
- * releases every state it attached before the hooks come off): no save, one
- * load. kvsoPeek: the attached overlay or NULL, no side effects. kvsoGet: what a
- * dict access must go through: the attached overlay (after the 'enter' hook,
- * so the snapshot sees every access, reads included), or whatever the guard
- * decides (it may attach one now). */
-static inline kvstoreDictOverlay *kvsoPeek(kvstore *kvs, int didx) {
-    if (likely(kvs->overlay_hooks == NULL)) return NULL;
+ * detaches every dict it attached before the hooks come off): no save, one
+ * load. kvsSnapPeek: is the dict attached, no side effects. kvsSnapGet: what a
+ * dict access must go through: the 'enter' hook of an attached dict (so the
+ * snapshot sees every access, reads included), or whatever the guard decides
+ * (it may attach the dict now). Returns whether the dict is attached. */
+static inline int kvsSnapPeek(kvstore *kvs, int didx) {
+    if (likely(kvs->snapshot_hooks == NULL)) return 0;
     dict *d = kvs->dicts[didx];
-    return d ? ((kvstoreDictMetaBase *)dictMetadata(d))->ov : NULL;
+    return d ? ((kvstoreDictMetaBase *)dictMetadata(d))->snapshot_attached : 0;
 }
 
-static inline kvstoreDictOverlay *kvsoGet(kvstore *kvs, int didx, int write) {
-    if (likely(kvs->overlay_hooks == NULL)) return NULL;
+static inline int kvsSnapGet(kvstore *kvs, int didx, int write) {
+    if (likely(kvs->snapshot_hooks == NULL)) return 0;
     dict *d = kvs->dicts[didx];
-    if (!d) return NULL;
-    kvstoreDictOverlay *ov = ((kvstoreDictMetaBase *)dictMetadata(d))->ov;
-    if (ov) {
-        if (kvs->overlay_hooks->enter) kvs->overlay_hooks->enter(kvs->overlay_priv);
-        return ov;
+    if (!d) return 0;
+    if (((kvstoreDictMetaBase *)dictMetadata(d))->snapshot_attached) {
+        if (kvs->snapshot_hooks->enter) kvs->snapshot_hooks->enter(kvs->snapshot_priv);
+        return 1;
     }
-    return kvs->overlay_hooks->guard(kvs->overlay_priv, kvs, didx, write);
+    return kvs->snapshot_hooks->guard(kvs->snapshot_priv, kvs, didx, write);
 }
 
 /* The interception points of kvstore.c. Every public entry point that
  * touches a dict's content starts with exactly one of these three (grep
  * them to list every place the snapshot may step in):
- *   kvsoRead(kvs, didx)    reads and enumeration: the overlay only while its
- *                        a bucket is overlayed, a plain dict read otherwise;
- *   kvsoWrite(kvs, didx)   structural writes: the overlay of a frozen dict,
- *                        attached through the guard on first touch;
- *   kvsoAttached(kvs, didx)  layout decisions (expand): is the dict frozen. */
-static inline kvstoreDictOverlay *kvsoRead(kvstore *kvs, int didx) {
-    kvstoreDictOverlay *ov = kvsoGet(kvs, didx, 0);
-    return kvsoActive(ov) ? ov : NULL;
-}
-static inline kvstoreDictOverlay *kvsoWrite(kvstore *kvs, int didx) { return kvsoGet(kvs, didx, 1); }
-static inline int kvsoAttached(kvstore *kvs, int didx) { return kvsoGet(kvs, didx, 0) != NULL; }
+ *   kvsSnapRead(kvs, didx)      reads and enumeration: the hooks see the
+ *                               access, then a plain dict read;
+ *   kvsSnapWrite(kvs, didx)     structural writes: is the dict attached (the
+ *                               guard attaches a frozen dict on first touch);
+ *                               then kvsSnapPrepare() and a plain write;
+ *   kvsSnapAttached(kvs, didx)  layout decisions (expand): is the dict frozen. */
+static inline void kvsSnapRead(kvstore *kvs, int didx) { (void)kvsSnapGet(kvs, didx, 0); }
+static inline int kvsSnapWrite(kvstore *kvs, int didx) { return kvsSnapGet(kvs, didx, 1); }
+static inline int kvsSnapAttached(kvstore *kvs, int didx) { return kvsSnapGet(kvs, didx, 0); }
 
-/* Debug-build check at the entry points that bypass the overlay on purpose:
- * none of them may meet a frozen dict. Side-effect free (kvsoPeek: no guard
- * call), so it never attaches an overlay itself. The reason each site is
+/* Inside the write section, before a structural write of 'key' to an attached
+ * dict: the 'prepare' hook, with the layout held (it decides by the key's
+ * bucket, and a lookup steps a rehash). A key the dict lacks needs nothing unless it is added. */
+static void kvsSnapPrepare(kvstore *kvs, int didx, const void *key, int miss_ok) {
+    if (!kvs->snapshot_hooks->prepare) return;
+    dict *d = kvs->dicts[didx];
+    dictPauseRehashing(d);
+    if (miss_ok || dictFind(d, key) != NULL) kvs->snapshot_hooks->prepare(kvs->snapshot_priv, didx, d, key);
+    dictResumeRehashing(d);
+}
+
+/* The same before a stored key is added. */
+static void kvsSnapPrepareAdd(kvstore *kvs, int didx, const void *stored) {
+    const dictType *type = kvs->dicts[didx]->type;
+    kvsSnapPrepare(kvs, didx, type->keyFromStoredKey ? type->keyFromStoredKey(stored) : stored, 1);
+}
+
+/* Debug-build check at the entry points that bypass the hooks on purpose:
+ * none of them may meet a frozen dict. Side-effect free (kvsSnapPeek: no guard
+ * call), so it never attaches a dict itself. The reason each site is
  * exempt is stated at the site. */
-#define kvstoreDebugAssertNotAttached(kvs, didx) debugAssert(kvsoPeek((kvs), (didx)) == NULL)
+#define kvstoreDebugAssertNotAttached(kvs, didx) debugAssert(!kvsSnapPeek((kvs), (didx)))
 
 
 #define UNUSED(V) ((void) V)
@@ -140,7 +151,7 @@ static int getAndClearDictIndexFromCursor(kvstore *kvs, unsigned long long *curs
  * (Fenwick tree) for a change of 'delta' keys in dict didx whose logical size
  * is now 'after' (kvstore.h). The dict became non-empty when it had none
  * before and empty when it has none now. */
-void kvstoreKeyCountAdd(kvstore *kvs, int didx, long delta, unsigned long after) {
+static void kvstoreKeyCountAdd(kvstore *kvs, int didx, long delta, unsigned long after) {
     kvs->key_count += delta;
     unsigned long before = (unsigned long)((long)after - delta);
     if (before == 0 && after > 0) kvs->non_empty_dicts++;
@@ -239,23 +250,29 @@ static void kvstoreDictRehashingCompleted(dict *d) {
     kvs->overhead_hashtable_rehashing -= from;
 }
 
-/* The snapshot's hooks on this store (kvstore_overlay.h kvstoreOverlayHooks). NULL hooks
- * turn the snapshot off for the store. While hooks are set, every access to a
- * dict of the store that meets no overlay asks the guard (write = 1 for
- * structural writes); the guard may attach an overlay (kvstoreOverlayAttach)
- * and return it, or return NULL when the dict needs none (its scan is
- * complete, or a read on a dict the scan thread is not reading). The overlays
- * attached meanwhile call back with the same privdata, so the hooks struct
- * must outlive every overlay attached while it was installed. With no hooks the fast path is one
- * load. */
-void kvstoreOverlaySetHooks(kvstore *kvs, const kvstoreOverlayHooks *hooks, void *privdata) {
-    kvs->overlay_hooks = hooks;
-    kvs->overlay_priv = privdata;
+/* The snapshot's hooks on this store (kvstore.h, SNAPSHOT HOOKS); NULL turns
+ * the snapshot off for the store. */
+void kvstoreSetSnapshotHooks(kvstore *kvs, const kvstoreSnapshotHooks *hooks, void *privdata) {
+    kvs->snapshot_hooks = hooks;
+    kvs->snapshot_priv = privdata;
 }
 
-const kvstoreOverlayHooks *kvstoreOverlayGetHooks(kvstore *kvs, void **privdata) {
-    if (privdata) *privdata = kvs->overlay_priv;
-    return kvs->overlay_hooks;
+void kvstoreDictSnapshotAttach(kvstore *kvs, int didx) {
+    dict *d = kvstoreGetDict(kvs, didx);
+    assert(d != NULL && kvs->snapshot_hooks != NULL);   /* only an existing dict can be frozen; it stays alive while frozen */
+    kvstoreDictMetaBase *meta = (kvstoreDictMetaBase *)dictMetadata(d);
+    assert(!meta->snapshot_attached);
+    meta->snapshot_attached = 1;
+}
+
+int kvstoreDictSnapshotIsAttached(kvstore *kvs, int didx) {
+    dict *d = kvstoreGetDict(kvs, didx);
+    return d && ((kvstoreDictMetaBase *)dictMetadata(d))->snapshot_attached;
+}
+
+/* The save is finished with the dict (its scan completed or the save was aborted). */
+void kvstoreDictSnapshotDetach(dict *d) {
+    ((kvstoreDictMetaBase *)dictMetadata(d))->snapshot_attached = 0;
 }
 
 /* Updates the bucket count for the given dictionary in a DB. It adds the new ht size
@@ -351,9 +368,9 @@ dict *kvstoreDictRetain(kvstore *kvs, int didx) {
 void kvstoreDictRelease(dict *d) {
     if (__atomic_sub_fetch(&dictMeta(d)->refcount, 1, __ATOMIC_ACQ_REL) != 0) return;
     /* A save releases its state before its reference. */
-    if (dictMeta(d)->ov != NULL || dictMeta(d)->ext != NULL)
-        _serverPanic(__FILE__, __LINE__, "dict of slot %d freed with save state: ov=%p ext=%p ext_word=%llx size=%lu",
-                     dictMeta(d)->didx, (void *)dictMeta(d)->ov, dictMeta(d)->ext,
+    if (dictMeta(d)->snapshot_attached || dictMeta(d)->ext != NULL)
+        _serverPanic(__FILE__, __LINE__, "dict of slot %d freed with save state: attached=%d ext=%p ext_word=%llx size=%lu",
+                     dictMeta(d)->didx, dictMeta(d)->snapshot_attached, dictMeta(d)->ext,
                      (unsigned long long)__atomic_load_n(&dictMeta(d)->ext_word, __ATOMIC_RELAXED),
                      dictSize(d));
     dictRelease(d);
@@ -497,12 +514,10 @@ unsigned long long kvstoreScan(kvstore *kvs, unsigned long long cursor,
     }
 
     dict *d = kvstoreGetDict(kvs, didx);
-    kvstoreDictOverlay *ov = kvsoRead(kvs, didx);
+    kvsSnapRead(kvs, didx);
 
     int skip = !d || (skip_cb && skip_cb(d, didx));
-    if (!skip && ov) {
-        _cursor = kvsoScan(kvs, ov, d, cursor, scan_cb, privdata);
-    } else if (!skip) {
+    if (!skip) {
         _cursor = dictScan(d, cursor, scan_cb, privdata);
         /* In dictScan, scan_cb may delete entries (e.g., in active expire case). */
         freeDictIfNeeded(kvs, didx);
@@ -535,8 +550,8 @@ int kvstoreExpand(kvstore *kvs, uint64_t newsize, int try_expand, kvstoreExpandS
         if (skip_cb && skip_cb(i)) continue;
         dict *d = createDictIfNeeded(kvs, i);
         if (!d) continue;
-        /* Paused by a snapshot (the scan is on the dict or about to reach it,
-         * or one of its buckets is overlayed): the layout must not change.
+        /* Paused by a snapshot (the scan is on the dict or about to reach
+         * it): the layout must not change.
          * Read here without the guard call (expand runs at load and full sync,
          * on fresh stores after the save's detach, so it never meets one in
          * practice). */
@@ -741,7 +756,6 @@ void kvstoreMoveDict(kvstore *kvs, kvstore *dst, int didx) {
 void kvstoreIteratorInit(kvstoreIterator *kvs_it, kvstore *kvs) {
     kvs_it->kvs = kvs;
     kvs_it->didx = -1;
-    memset(&kvs_it->ov_cur, 0, sizeof(kvs_it->ov_cur));
     kvs_it->next_didx = kvstoreGetFirstNonEmptyDictIndex(kvs_it->kvs); /* Finds first non-empty dict index. */
     kvs_it->prefetch = 0;
     dictInitSafeIterator(&kvs_it->di, NULL);
@@ -780,7 +794,6 @@ dict *kvstoreIteratorNextDict(kvstoreIterator *kvs_it) {
 
     kvs_it->didx = kvs_it->next_didx;
     kvs_it->next_didx = kvstoreGetNextNonEmptyDictIndex(kvs_it->kvs, kvs_it->didx);
-    memset(&kvs_it->ov_cur, 0, sizeof(kvs_it->ov_cur));
     return kvs_it->kvs->dicts[kvs_it->didx];
 }
 
@@ -792,9 +805,8 @@ int kvstoreIteratorGetCurrentDictIndex(kvstoreIterator *kvs_it) {
 /* Returns next entry. */
 dictEntry *kvstoreIteratorNext(kvstoreIterator *kvs_it) {
     for (;;) {
-        kvstoreDictOverlay *ov = (kvs_it->didx >= 0) ? kvsoRead(kvs_it->kvs, kvs_it->didx) : NULL;
-        dictEntry *de = ov ? kvsoIteratorNext(ov, &kvs_it->di, &kvs_it->ov_cur)
-                           : (kvs_it->di.d ? dictNext(&kvs_it->di) : NULL);
+        if (kvs_it->didx >= 0) kvsSnapRead(kvs_it->kvs, kvs_it->didx);
+        dictEntry *de = kvs_it->di.d ? dictNext(&kvs_it->di) : NULL;
         if (de) return de;
         /* No current dict or reached the end of the dictionary.
          * Before we move to the next dict, function kvstoreIteratorNextDict()
@@ -813,7 +825,7 @@ dictEntry *kvstoreIteratorNext(kvstoreIterator *kvs_it) {
 void kvstoreTryResizeDicts(kvstore *kvs, int limit, kvstoreResizeShouldSkipDictIndex *skip_cb) {
     /* Bypasses the guard: never on a store a snapshot holds (the caller,
      * databasesCron, runs it only without a child, and a hybrid save has one). */
-    debugAssert(kvs->overlay_hooks == NULL);
+    debugAssert(kvs->snapshot_hooks == NULL);
     if (limit > kvs->num_dicts)
         limit = kvs->num_dicts;
 
@@ -836,7 +848,7 @@ void kvstoreTryResizeDicts(kvstore *kvs, int limit, kvstoreResizeShouldSkipDictI
  * The function returns the amount of microsecs spent if some rehashing was
  * performed, otherwise 0 is returned. */
 uint64_t kvstoreIncrementallyRehash(kvstore *kvs, uint64_t threshold_us) {
-    debugAssert(kvs->overlay_hooks == NULL);   /* as kvstoreTryResizeDicts() */
+    debugAssert(kvs->snapshot_hooks == NULL);   /* as kvstoreTryResizeDicts() */
     if (listLength(kvs->rehashing) == 0)
         return 0;
 
@@ -871,7 +883,6 @@ unsigned long kvstoreDictRehashingCount(kvstore *kvs) {
 
 unsigned long kvstoreDictSize(kvstore *kvs, int didx)
 {
-    if (kvsoRead(kvs, didx)) return kvsoDictSize(kvs, didx);
     dict *d = kvstoreGetDict(kvs, didx);
     if (!d)
         return 0;
@@ -882,7 +893,6 @@ void kvstoreInitDictIterator(kvstoreDictIterator *kvs_di, kvstore *kvs, int didx
 {
     kvs_di->kvs = kvs;
     kvs_di->didx = didx;
-    memset(&kvs_di->ov_cur, 0, sizeof(kvs_di->ov_cur));
     dict *d = kvstoreGetDict(kvs, didx);
     dictInitIterator(&kvs_di->di, d);
 }
@@ -891,7 +901,6 @@ void kvstoreInitDictSafeIterator(kvstoreDictIterator *kvs_di, kvstore *kvs, int 
 {
     kvs_di->kvs = kvs;
     kvs_di->didx = didx;
-    memset(&kvs_di->ov_cur, 0, sizeof(kvs_di->ov_cur));
     dict *d = kvstoreGetDict(kvs, didx);
     dictInitSafeIterator(&kvs_di->di, d);
 }
@@ -917,16 +926,14 @@ dictEntry *kvstoreDictIteratorNext(kvstoreDictIterator *kvs_di)
 {
     /* The dict may be deleted during the iteration process, so here need to check for NULL. */
     if (!kvs_di->di.d) return NULL;
-    kvstoreDictOverlay *ov = kvsoRead(kvs_di->kvs, kvs_di->didx);
-    if (ov) return kvsoIteratorNext(ov, &kvs_di->di, &kvs_di->ov_cur);
+    kvsSnapRead(kvs_di->kvs, kvs_di->didx);
     if (!kvstoreGetDict(kvs_di->kvs, kvs_di->didx)) return NULL;
     return dictNext(&kvs_di->di);
 }
 
 dictEntry *kvstoreDictGetRandomKey(kvstore *kvs, int didx)
 {
-    kvstoreDictOverlay *ov = kvsoRead(kvs, didx);
-    if (ov) return kvsoRandomEntry(kvs, didx, ov, 0);
+    kvsSnapRead(kvs, didx);
     dict *d = kvstoreGetDict(kvs, didx);
     if (!d)
         return NULL;
@@ -935,8 +942,7 @@ dictEntry *kvstoreDictGetRandomKey(kvstore *kvs, int didx)
 
 dictEntry *kvstoreDictGetFairRandomKey(kvstore *kvs, int didx)
 {
-    kvstoreDictOverlay *ov = kvsoRead(kvs, didx);
-    if (ov) return kvsoRandomEntry(kvs, didx, ov, 1);
+    kvsSnapRead(kvs, didx);
     dict *d = kvstoreGetDict(kvs, didx);
     if (!d)
         return NULL;
@@ -945,8 +951,7 @@ dictEntry *kvstoreDictGetFairRandomKey(kvstore *kvs, int didx)
 
 unsigned int kvstoreDictGetSomeKeys(kvstore *kvs, int didx, dictEntry **des, unsigned int count)
 {
-    kvstoreDictOverlay *ov = kvsoRead(kvs, didx);
-    if (ov) return kvsoGetSomeKeys(ov, des, count);
+    kvsSnapRead(kvs, didx);
     dict *d = kvstoreGetDict(kvs, didx);
     if (!d)
         return 0;
@@ -955,7 +960,7 @@ unsigned int kvstoreDictGetSomeKeys(kvstore *kvs, int didx, dictEntry **des, uns
 
 int kvstoreDictExpand(kvstore *kvs, int didx, unsigned long size)
 {
-    if (kvsoAttached(kvs, didx)) return DICT_OK;   /* frozen: never resize the scanned dict */
+    if (kvsSnapAttached(kvs, didx)) return DICT_OK;   /* frozen: never resize the scanned dict */
     dict *d = createDictIfNeeded(kvs, didx);
     if (!d)
         return DICT_ERR;
@@ -967,7 +972,7 @@ unsigned long kvstoreDictScanDefrag(kvstore *kvs, int didx, unsigned long v, dic
     dict *d = kvstoreGetDict(kvs, didx);
     if (!d)
         return 0;
-    /* Bypasses the overlay: active defrag does not run while a child process
+    /* Bypasses the snapshot hooks: active defrag does not run while a child process
      * exists (defrag.c), and a frozen dict only exists during a save. */
     kvstoreDebugAssertNotAttached(kvs, didx);
     return dictScanDefrag(d, v, fn, defragfns, privdata);
@@ -988,7 +993,7 @@ unsigned long kvstoreDictLUTDefrag(kvstore *kvs, unsigned long cursor, kvstoreDi
         dict **d = kvstoreGetDictRef(kvs, didx), *newd;
         if (!*d)
             continue;
-        /* Bypasses the overlay (moves the dict struct): same child-exists rule
+        /* Bypasses the snapshot hooks (moves the dict struct): same child-exists rule
          * as kvstoreDictScanDefrag; a frozen dict is also referenced by the save. */
         kvstoreDebugAssertNotAttached(kvs, didx);
         if ((newd = defragfn(*d))) {
@@ -1011,15 +1016,14 @@ void *kvstoreDictFetchValue(kvstore *kvs, int didx, const void *key)
     if (!d)
         return NULL;
     assert(d->type->no_value == 0);
-    /* Bypasses the overlay: only the pubsub channel stores (no_value == 0)
+    /* Bypasses the snapshot hooks: only the pubsub channel stores (no_value == 0)
      * call this, and the save freezes keyspace stores (db->keys) only. */
     kvstoreDebugAssertNotAttached(kvs, didx);
     return dictFetchValue(d, key);
 }
 
 dictEntry *kvstoreDictFind(kvstore *kvs, int didx, void *key) {
-    kvstoreDictOverlay *ov = kvsoRead(kvs, didx);
-    if (unlikely(ov != NULL)) return kvsoDictFind(ov, key);
+    kvsSnapRead(kvs, didx);
     dict *d = kvstoreGetDict(kvs, didx);
     if (!d)
         return NULL;
@@ -1054,8 +1058,7 @@ dictEntry *kvstoreDictFind(kvstore *kvs, int didx, void *key) {
  */
 dictEntryLink kvstoreDictFindLink(kvstore *kvs, int didx, void *key, dictEntryLink *bucket) {
     if (bucket) *bucket = NULL;    
-    kvstoreDictOverlay *ov = kvsoWrite(kvs, didx);
-    if (unlikely(ov != NULL)) return kvsoDictFindLink(kvs, didx, ov, key, bucket);
+    if (unlikely(kvsSnapWrite(kvs, didx))) kvsSnapPrepare(kvs, didx, key, 1);
     dict *d = kvstoreGetDict(kvs, didx);
     if (!d) return NULL;
     return dictFindLink(d, key, bucket);
@@ -1076,8 +1079,8 @@ dictEntryLink kvstoreDictFindLink(kvstore *kvs, int didx, void *key, dictEntryLi
  */
 void kvstoreDictSetAtLink(kvstore *kvs, int didx, void *kv, dictEntryLink *link, int newItem) {
     dict *d;
-    kvstoreDictOverlay *ov = kvsoWrite(kvs, didx);
-    if (unlikely(ov != NULL)) { kvsoDictSetAtLink(kvs, didx, ov, kv, link, newItem); return; }
+    /* A new item with no bucket from kvstoreDictFindLink(), which asks the snapshot itself. */
+    if (unlikely(kvsSnapWrite(kvs, didx)) && newItem && !(link && *link)) kvsSnapPrepareAdd(kvs, didx, kv);
     if (newItem) {
         d = createDictIfNeeded(kvs, didx);
         dictSetKeyAtLink(d, kv, link, newItem);
@@ -1089,8 +1092,7 @@ void kvstoreDictSetAtLink(kvstore *kvs, int didx, void *kv, dictEntryLink *link,
 }
 
 dictEntry *kvstoreDictAddRaw(kvstore *kvs, int didx, void *key, dictEntry **existing) {
-    kvstoreDictOverlay *ov = kvsoWrite(kvs, didx);
-    if (unlikely(ov != NULL)) return kvsoDictAddRaw(kvs, didx, ov, key, existing);
+    if (unlikely(kvsSnapWrite(kvs, didx))) kvsSnapPrepareAdd(kvs, didx, key);
     dict *d = createDictIfNeeded(kvs, didx);
     dictEntry *ret = dictAddRaw(d, key, existing);
     if (ret)
@@ -1100,7 +1102,7 @@ dictEntry *kvstoreDictAddRaw(kvstore *kvs, int didx, void *key, dictEntry **exis
 
 void kvstoreDictSetKey(kvstore *kvs, int didx, dictEntry* de, void *key) {
     dict *d = kvstoreGetDict(kvs, didx);
-    /* Bypasses the overlay: defrag's pubsub-channel key move only; never a
+    /* Bypasses the snapshot hooks: defrag's pubsub-channel key move only; never a
      * keyspace store (keyspace key moves go through kvstoreDictSetAtLink). */
     kvstoreDebugAssertNotAttached(kvs, didx);
     dictSetKey(d, de, key);
@@ -1109,15 +1111,14 @@ void kvstoreDictSetKey(kvstore *kvs, int didx, dictEntry* de, void *key) {
 void kvstoreDictSetVal(kvstore *kvs, int didx, dictEntry *de, void *val) {
     dict *d = kvstoreGetDict(kvs, didx);
     assert(d->type->no_value == 0);
-    /* Bypasses the overlay: pubsub client dicts, blessed_keys and defrag's
+    /* Bypasses the snapshot hooks: pubsub client dicts, blessed_keys and defrag's
      * channel stores, all no_value == 0; the save freezes db->keys only. */
     kvstoreDebugAssertNotAttached(kvs, didx);
     dictSetVal(d, de, val);
 }
 
 dictEntryLink kvstoreDictTwoPhaseUnlinkFind(kvstore *kvs, int didx, const void *key, int *table_index) {
-    kvstoreDictOverlay *ov = kvsoWrite(kvs, didx);
-    if (unlikely(ov != NULL)) return kvsoDictTwoPhaseUnlinkFind(kvs, didx, ov, key, table_index);
+    if (unlikely(kvsSnapWrite(kvs, didx))) kvsSnapPrepare(kvs, didx, key, 0);
     dict *d = kvstoreGetDict(kvs, didx);
     if (!d)
         return NULL;
@@ -1125,8 +1126,7 @@ dictEntryLink kvstoreDictTwoPhaseUnlinkFind(kvstore *kvs, int didx, const void *
 }
 
 void kvstoreDictTwoPhaseUnlinkFree(kvstore *kvs, int didx, dictEntryLink link, int table_index) {
-    kvstoreDictOverlay *ov = kvsoWrite(kvs, didx);
-    if (unlikely(ov != NULL)) { kvsoDictTwoPhaseUnlinkFree(kvs, didx, ov, link, table_index); return; }
+    (void)kvsSnapWrite(kvs, didx);   /* the snapshot was asked at the find */
     dict *d = kvstoreGetDict(kvs, didx);
     dictTwoPhaseUnlinkFree(d, link, table_index);
     cumulativeKeyCountAdd(kvs, didx, -1);
@@ -1134,8 +1134,7 @@ void kvstoreDictTwoPhaseUnlinkFree(kvstore *kvs, int didx, dictEntryLink link, i
 }
 
 int kvstoreDictDelete(kvstore *kvs, int didx, const void *key) {
-    kvstoreDictOverlay *ov = kvsoWrite(kvs, didx);
-    if (unlikely(ov != NULL)) return kvsoDictDelete(kvs, didx, ov, key);
+    if (unlikely(kvsSnapWrite(kvs, didx))) kvsSnapPrepare(kvs, didx, key, 0);
     dict *d = kvstoreGetDict(kvs, didx);
     if (!d)
         return DICT_ERR;

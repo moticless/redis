@@ -1497,7 +1497,7 @@ void checkChildrenDone(void) {
                 strChildType(server.child_type),
                 (int) server.child_pid);
         } else if (pid == server.child_pid) {
-            /* Hybrid snapshot: release the save (scan thread, overlays) before
+            /* Hybrid snapshot: release the save (scan thread, frozen dicts) before
              * the type's done handler does the stock bookkeeping. */
             hybsnapOnChildEnd(exitcode, bysignal);
             if (server.child_type == CHILD_TYPE_RDB) {

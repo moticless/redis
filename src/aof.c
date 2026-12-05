@@ -1252,7 +1252,7 @@ void killAppendOnlyChild(void) {
     serverLog(LL_NOTICE,"Killing running AOF rewrite child: %ld",
         (long) server.child_pid);
 
-    /* Hybrid snapshot: stop scan thread and the overlay must be merged back */
+    /* Hybrid snapshot: stop the scan thread and unfreeze the keyspace */
     hybsnapSaveAbort();
 
     /* No done handler runs on this path: the child-end hook runs here. */
@@ -2538,9 +2538,8 @@ int rewriteHashObject(rio *r, robj *key, robj *o, int dbid) {
     long long count = 0, items = hashTypeLength(o, 0);
 
     /* Decide from the hash's own content (accurate), not from the ExpireMeta
-     * registered in the db's ebuckets: a hybrid BGREWRITEAOF serializes the
-     * fork-instant original of a hash written during the rewrite, whose meta
-     * the live clone took over (the scan thread). */
+     * registered in the db's ebuckets: a hybrid BGREWRITEAOF runs this on the
+     * scan thread, and the main thread writes ExpireMeta meanwhile. */
     int isHFE = hashTypeGetMinExpire(o, 1) != EB_EXPIRE_TIME_INVALID;
     hashTypeInitIterator(&hi, o);
 

@@ -5599,7 +5599,7 @@ void backgroundSaveDoneHandler(int exitcode, int bysignal) {
  * the child did not exit for an error, but because we wanted), and performs
  * the cleanup needed. */
 void killRDBChild(void) {
-    /* Hybrid snapshot: stop scan thread and the overlay must be merged back */
+    /* Hybrid snapshot: stop the scan thread and unfreeze the keyspace */
     hybsnapSaveAbort();
     kill(server.child_pid, SIGUSR1);
     /* Because we are not using here waitpid (like we have in killAppendOnlyChild

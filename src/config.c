@@ -4413,7 +4413,7 @@ standardConfig static_configs[] = {
     createSizeTConfig("set-max-intset-entries", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.set_max_intset_entries, 512, INTEGER_CONFIG, NULL, NULL),
     createSizeTConfig("set-max-listpack-entries", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.set_max_listpack_entries, 128, INTEGER_CONFIG, NULL, NULL),
     createSizeTConfig("set-max-listpack-value", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.set_max_listpack_value, 64, INTEGER_CONFIG, NULL, NULL),
-    createSizeTConfig("hybrid-snapshot-small-max-bytes", NULL, MODIFIABLE_CONFIG, 0, 1<<30, server.hybrid_snapshot_small_max_bytes, 4096, MEMORY_CONFIG, NULL, NULL),
+    createSizeTConfig("hybrid-snapshot-small-max-bytes", NULL, MODIFIABLE_CONFIG, 0, 64*1024, server.hybrid_snapshot_small_max_bytes, 4096, MEMORY_CONFIG, NULL, NULL), /* 64 KB at most: a write may wait while the scan thread serializes one such value */
     createSizeTConfig("hybrid-snapshot-max-retained-bytes", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.hybrid_snapshot_max_retained_bytes, 256*1024*1024, MEMORY_CONFIG, NULL, NULL),
     createSizeTConfig("hybrid-snapshot-max-queued-bytes", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.hybrid_snapshot_max_queued_bytes, 100*1024*1024, MEMORY_CONFIG, NULL, NULL),
     createSizeTConfig("zset-max-listpack-entries", "zset-max-ziplist-entries", MODIFIABLE_CONFIG, 0, LONG_MAX, server.zset_max_listpack_entries, 128, INTEGER_CONFIG, NULL, NULL),

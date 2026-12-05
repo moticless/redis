@@ -21,12 +21,37 @@
  * reads at or past hi, which the main thread caps W buckets past lo while a
  * write section is open. The zone of the bucket a command writes decides how:
  *   behind  below lo      in place.
- *   inside  in [lo, hi)   to a private copy of the bucket (the overlay,
- *                         kvstore_overlay.h), written back once lo passes it.
+ *   inside  in [lo, hi)   the main thread lowers hi to the bucket, or waits
+ *                         until the thread has read it or given it up (see
+ *                         below): the bucket is then ahead or behind.
  *   ahead   hi and above  the main thread emits the key first, stamps it with
  *                         the save's epoch (the thread skips it), then in place.
- * So every fork-instant key is written exactly once and the main thread never
- * waits.
+ * So every fork-instant key is written exactly once, and a write waits at most
+ * for the thread to read one bucket.
+ *
+ * A WRITE INSIDE THE WINDOW
+ * -------------------------
+ * The two threads meet on three atomic words, without a lock. Besides lo, the
+ * thread publishes cur, the last bucket it announced: it reads a bucket only
+ * after storing cur at or past it and then loading hi, and it loads hi again
+ * before every bucket. The main thread, to write bucket p in [lo, hi), stores
+ * hi = p and then loads cur:
+ *   cur < p    p is not announced, and the thread's next announcement sees
+ *              hi = p and stays below it: p is ahead, no wait (a pullback).
+ *   cur >= p   p is announced. The main thread spins (CPU pause, then
+ *              sched_yield) until one of:
+ *                lo > p    the thread read p: behind, hi is restored.
+ *                cur < p   the thread saw hi = p before its next bucket and
+ *                          gave up the buckets from p on: ahead, hi stays.
+ * Each side stores and then loads (seq_cst), so at least one sees the other:
+ * the thread never reads a bucket the main thread took for ahead. The thread
+ * lowers cur below its next bucket before it blocks (a full queue, the stall
+ * at hi), so the wait is at most the rest of the bucket it is reading: its
+ * small values, each at most hybrid-snapshot-small-max-bytes, and a header
+ * copy per big key. That bounds the work, not the time: the thread can be
+ * descheduled inside a bucket.
+ * Code: hybsnapWindowYield (main thread), hybsnapScanReach and
+ * hybsnapScanHiPulledBack (scan thread).
  *
  * rdbSaveBackground(), rdbSaveToSlavesSockets(), rewriteAppendOnlyFileBackground():
  * Ask hybsnapSaveEligible() and, on yes, call one of the hybsnapStart*() functions
@@ -35,7 +60,7 @@
  * The design, with its invariants, memory bounds, interactions and module
  * contract: docs/hybrid-snapshot.md. Implementation: hybrid_snapshot.c (its
  * head lists its sections; unit tests: redis-server test hybrid_snapshot),
- * kvstore_overlay.c (the overlay), zmalloc.c (the arena).
+ * kvstore.c (the snapshot hooks), zmalloc.c (the arena).
  */
 
 #ifndef __HYBRID_SNAPSHOT_H
@@ -108,8 +133,8 @@ extern uint32_t hybsnap_epoch_stamp;
 
 /* ---- Window and write sections ------------------------------------ */
 
-/* End the open write section, if any: write back the overlayed buckets the
- * thread has passed and lift the cap. Called where the main thread holds no
+/* End the open write section, if any: free what the section retired and
+ * lift the cap. Called where the main thread holds no
  * link or kvobj pointer into the keyspace: just before the event loop sleeps
  * (beforeSleep, after its early return for processEventsWhileBlocked) and
  * when a module thread releases the GIL. A no-op outside a section: one
@@ -165,7 +190,7 @@ void hybsnapSaveCron(void);
 /* Read paths: is 'kv' a fork-instant original the save has not serialized yet (opens the command's write section). */
 int hybsnapKvobjIsPendingSave(redisDb *db, kvobj *kv);
 
-/* A read path about to write 'kv' in place: the object to write (the clone when the key was pending save). */
+/* A read path about to write 'kv' in place: the object to write (the key's kvobj after a write lookup, when it was pending save). */
 kvobj *hybsnapPrepareMutation(redisDb *db, robj *key, kvobj *kv);
 
 /* Debug-build check at the write funnels (debugServerAssert): 'kv' is safe to

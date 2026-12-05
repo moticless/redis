@@ -1113,38 +1113,6 @@ dictEntry *dictGetNext(const dictEntry *de) {
     return de->next;
 }
 
-/* Detached side-chain entries (dict.h). */
-dictEntry *dictEntryCreateDetached(dict *d, void *key __stored_key, dictEntry *next) {
-    if (d->type->no_value) return createEntryNoValue(d, key, next);
-    dictEntry *entry = dictAlloc(d->type, zmalloc, sizeof(*entry));
-    assert(entryIsNormal(entry));
-    entry->key = key;
-    entry->v.val = NULL;
-    entry->next = next;
-    return entry;
-}
-
-void dictEntryFreeDetached(dict *d, dictEntry *de, int freeKey) {
-    assert(!entryIsKey(de));
-    if (freeKey) dictFreeKey(d, de);
-    zfree(decodeMaskedPtr(de));
-}
-
-/* Free the allocated nodes of a bucket chain that was replaced (not the keys; a bare key at the tail is not a node). */
-void dictChainFreeNodes(dict *d, dictEntry *head) {
-    dictEntry *de = head;
-    while (de && !entryIsKey(de)) {
-        dictEntry *next = de->next;
-        dictEntryFreeDetached(d, de, 0);
-        de = next;
-    }
-}
-
-dictEntryLink dictEntryNextLink(dictEntry *de) {
-    assert(!entryIsKey(de));
-    return &de->next;
-}
-
 /* Returns a pointer to the 'next' field in the entry or NULL if the entry
  * doesn't have a next field. */
 static dictEntryLink dictGetNextLink(dictEntry *de) {
