@@ -25,7 +25,7 @@ dataset keeps growing, and so does the pause.
 
 The obvious escape is to not fork at all: walk the keyspace, serialize each key, and
 make sure a key about to be modified is serialized first. Valkey recently landed a forkless
-BGSAVE on this idea, and values are small the headline is real: a save under writes adds almost
+BGSAVE on this idea, and when values are small the headline is real: a save under writes adds almost
 no memory, where a fork-based save adds a large share of the dataset.
 
 But once the kernel stops doing the snapshotting, every guarantee it gave for free has to be
@@ -75,39 +75,46 @@ pre-encoded small records on one pipe; for a big key it sends a copy of the key'
 second pipe, and the child follows the value pointer into its own snapshot. The output is an
 ordinary RDB file.
 
-**Consistency without blocking.** The scan thread walks the hash tables bucket by bucket and
-publishes the window of buckets it is reading. What a write does depends on where its bucket is:
+**Consistency without blocked clients.** The scan thread walks the hash tables bucket by bucket
+and publishes the window of buckets it is reading. What a write does depends on where its bucket
+is:
 
 - **Behind the window:** already saved. Just a write.
 - **Ahead of it:** the main thread first serializes that one key (a bounded memcpy, or a header
   copy for a big value) and stamps it with the save's epoch so the scan skips it, then writes in
   place.
-- **Inside it:** the write goes to a copy of the bucket, installed once the scan has passed; the
-  scan reads the originals.
+- **Inside it:** the main thread pulls the end of the window back to that bucket, which puts the
+  bucket ahead. Only when the scan thread has already claimed that bucket does the write wait,
+  and then only until the thread finishes the bucket it is reading.
 
-The main thread never waits and no client is ever blocked. The stamp is a 4-byte epoch at the end
-of the key object, which mostly fits in allocator slack: about 1% more memory on our 4 GB
-datasets.
+No client is ever blocked. The most a write waits for is one bucket: its small values, each at
+most the size cap, and a header copy per big key. In our 4 GB runs a save had 1 to 12 such waits,
+the longest 30 microseconds; under a stress of maximum-rate SETs on 4 KB values the longest was
+341 microseconds. The stamp is a 4-byte epoch at the end of the key object, which mostly fits in
+allocator slack: about 1% more memory on our 4 GB datasets.
 
 ![One hybrid save in flight](../../docs/images/hybrid-snapshot-flow.png)
 
 *Figure 1. One hybrid save in flight. Blue memory is the DONTFORK arena, never mapped in the
-child; pink is forkable. Behind the window writes go in place. Inside it, writes and deletes go
-to the overlay while the scan reads the fork-instant originals: small values are serialized by
-the scan thread onto the small pipe, big values travel as header copies on the big pipe and the
-child serializes them from its own snapshot. Ahead of the window the main thread emits kv9 and
-stamps it with the save's epoch before writing in place. Keys deleted during the save still reach
-the file: the snapshot is the fork instant.*
+child; pink is forkable. Behind the window writes go in place. Inside it the scan reads the
+fork-instant keys: small values are serialized by the scan thread onto the small pipe, big values
+travel as header copies on the big pipe and the child serializes them from its own snapshot.
+Ahead of the window the main thread emits kv9 and stamps it with the save's epoch before writing
+in place. Keys deleted during the save still reach the file: the snapshot is the fork instant.
+The figure predates the removal of the bucket overlay and still draws one ("dup", "tomb") for
+writes inside the window; such a write now pulls the window back to its bucket or waits for that
+one bucket.*
 
 **What it buys.**
 
 - **Against fork():** the stall shrinks to the page tables of the big values (1.6 ms instead of
-  34-40 ms on 4 GB of small values), and copy-on-write for the small class is gone, since its
-  pages are not in the child: 8 MB instead of 3.3 GB in the same save. What remains is fork's
+  31-32 ms on 4 GB of small values), and copy-on-write for the small class is gone, since its
+  pages are not in the child: 7 MB instead of 3.3 GB in the same save. What remains is fork's
   cost on big values actually written during the save.
-- **Against forkless:** nobody waits. No blocked clients, no atomic-serialization requirement on
-  hash tables or streams, and a runtime switch in both directions. The copy-before-write line
-  sits where the encodings put it, not at 512-byte strings.
+- **Against forkless:** no blocked clients. A write waits at most for one bucket of small values,
+  never for a big key to be serialized. No atomic-serialization requirement on hash tables or
+  streams, and a runtime switch in both directions. The copy-before-write line sits where the
+  encodings put it, not at 512-byte strings.
 - **Against both:** module save callbacks still run in a child, single-threaded (section 5).
 
 **Why the cut is natural, and why it can move.** Redis already switches encoding at a size
@@ -267,9 +274,9 @@ values and headers are placed; turning it off makes the next save an ordinary fo
 before, since a child still writes the RDB. Three knobs:
 
 - `hybrid-snapshot-small-max-bytes` (4 KB): the size line within the eligible encodings.
-- `hybrid-snapshot-max-retained-bytes` (256 MB): bounds what a save may hold in the parent for
-  buckets written inside the window. Past it the hybrid save is aborted and a save to a file runs
-  once more as a stock fork save.
+- `hybrid-snapshot-max-retained-bytes` (256 MB): bounds the records the main thread has
+  serialized ahead of the scan and still holds for the child. Past it the hybrid save is aborted
+  and a save to a file runs once more as a stock fork save.
 - `hybrid-snapshot-max-queued-bytes` (100 MB): bounds the records queued while the child is busy
   with a large value; past it the scan thread waits.
 
@@ -312,8 +319,8 @@ mixed data they are halved; on big-value data nothing changes.
 | | fork() | Valkey forkless | hybrid |
 |---|---|---|---|
 | Peak memory during a save | up to 2x: 7.3 GB to save 4 GB at 50k writes/s | baseline | baseline plus copy-on-write on written big values: 4.0 GB for the same save |
-| Main-thread pause at start | page-table copy: 34-40 ms on 4 GB | none | page tables of big values only: 1.6 ms on 4 GB of small values |
-| Writes during a save | a page fault per first-written page | first writer of a non-string key blocked until the save thread returns it; 20-35 s on 1M-field hashes | microseconds per first write to a key; never blocked |
+| Main-thread pause at start | page-table copy: 29-36 ms on 4 GB | none | page tables of big values only: 1.6 ms on 4 GB of small values |
+| Writes during a save | a page fault per first-written page | first writer of a non-string key blocked until the save thread returns it; 20-35 s on 1M-field hashes | microseconds per first write to a key; no blocked clients, at most a wait for one bucket |
 | Main-thread CPU during a save | none | the whole coordination: 1.6-2.7x | written keys only: at or below fork |
 | Big values | copy-on-write per page | client blocked | as fork |
 | A slow disk or replica stalls | the child | the save thread and every client blocked behind it | the child |
