@@ -428,7 +428,7 @@ kvobj *kvobjSet(sds key, robj *val, uint32_t keyMetaBits) {
     
     decrRefCount(val);
     
-    hybsnapPlaceValue(kv); /* move across arena by need */
+    hybsnapEnsureValueArena(kv); /* move across arena by need */
     return kv;
 }
 

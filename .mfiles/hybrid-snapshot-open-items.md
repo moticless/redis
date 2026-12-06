@@ -100,7 +100,7 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
 - **S5, one placement point.** The review proposed calling placement from `updateSlotAllocSize`.
   On a closer look that does not work as is: every caller guards it with
   `server.memory_tracking_enabled` (off by default), and it would move `o->ptr` inside an
-  accounting call. If drift matters, add explicit `hybsnapPlaceValue` calls at the listpack and
+  accounting call. If drift matters, add explicit `hybsnapEnsureValueArena` calls at the listpack and
   intset growth sites instead.
 - **S6 leftovers.** `ext_word` / `ext`. The three class predicates were looked at and kept: they
   answer different questions (may, should by size, is) and merging two saves about three lines.

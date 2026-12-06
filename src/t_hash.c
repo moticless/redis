@@ -1606,7 +1606,7 @@ static void hashTypeTmplDeleteFields(robj *o, robj **argv, int n, vec *vdeleted,
 #define HASH_LP_NO_TTL 0
 
 struct listpackEx *listpackExCreate(void) {
-    /* Hybrid snapshot: born in the arena; hybsnapPlaceValue() moves it out
+    /* Hybrid snapshot: born in the arena; hybsnapEnsureValueArena() moves it out
      * with a listpack over the threshold. */
     listpackEx *lpt = zcalloc_hybrid(sizeof(*lpt));
     lpt->meta.trash = 1;
@@ -3271,7 +3271,7 @@ static void hashTypeConvertTmplToListpackOrHT(robj *o, int lp_enc, int with_hfe)
 
     o->ptr = new_ptr;
     o->encoding = target_enc;
-    hybsnapPlaceValue(o);   /* move across arena by need */
+    hybsnapEnsureValueArena(o);   /* move across arena by need */
 }
 
 /* TMPL_LP -> TMPL_ARRAY */
@@ -3328,7 +3328,7 @@ void hashTypeConvertListpack(robj *o, int enc) {
         lpt->lp = o->ptr;
         o->encoding = OBJ_ENCODING_LISTPACK_EX;
         o->ptr = lpt;
-        hybsnapPlaceValue(o);   /* struct and listpack on one side of the arena, by size */
+        hybsnapEnsureValueArena(o);   /* struct and listpack on one side of the arena, by size */
     } else if (enc == OBJ_ENCODING_HT) {
         hashTypeIterator hi;
         dict *dict;

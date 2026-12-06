@@ -751,11 +751,11 @@ static void *hybsnapBlobMove(void *p, size_t bytes, int to_arena) {
 /* Apply the placement policy to a value: move a single-allocation value into
  * the arena when hybsnapClassify() says HYBSNAP_NOFORK and it is outside, or out of
  * the arena when it says HYBSNAP_FORK and it is inside. Called (through the
- * inline hybsnapPlaceValue) at every keyspace insertion (kvobjSet, dbSetValue),
+ * inline hybsnapEnsureValueArena) at every keyspace insertion (kvobjSet, dbSetValue),
  * after in-place growth of a string and after an encoding conversion produced
  * a single-allocation value. Only the value moves; the header (and thus every
  * pointer to it) stays. */
-void hybsnapPlaceValueSlow(robj *o) {
+void _hybsnapEnsureValueArena(robj *o) {
     if (!hybsnapEncodingIsNoforkClass(o->type, o->encoding)) return;
     /* nothing to do if inline. kvobj already in no_fork arena */
     if (hybsnapValueIsInline(o->type, o->encoding)) return;
@@ -4697,8 +4697,8 @@ static void hybsnapPlacementTests(void) {
         /* Unbounded in-place growth keeps the arena; the policy hook moves it out. */
         kv->ptr = sdscatlen(kv->ptr, buf, 10000);
         test_cond("grown string still in the arena before the policy hook", zmalloc_in_hybrid_arena(sdsAllocPtr(kv->ptr)));
-        hybsnapPlaceValue(kv);
-        test_cond("hybsnapPlaceValue() moves a string over the threshold out of the arena",
+        hybsnapEnsureValueArena(kv);
+        test_cond("hybsnapEnsureValueArena() moves a string over the threshold out of the arena",
                   !zmalloc_in_hybrid_arena(sdsAllocPtr(kv->ptr)) && zmalloc_in_hybrid_arena(kv) && hybsnapKeyClass(kv) == HYBSNAP_FORK);
         test_cond("content preserved after moving out", sdslen(kv->ptr) == 10100 && memcmp(kv->ptr, buf, 100) == 0);
         decrRefCount(kv);
@@ -4732,7 +4732,7 @@ static void hybsnapPlacementTests(void) {
         /* Grow in place past the threshold: stays in the arena, class stays NOFORK by placement. */
         kv->ptr = lpAppend(kv->ptr, (unsigned char*)buf, 6000);
         test_cond("listpack grown in place stays in the arena", zmalloc_in_hybrid_arena(kv->ptr) && hybsnapKeyClass(kv) == HYBSNAP_NOFORK);
-        hybsnapPlaceValue(kv);
+        hybsnapEnsureValueArena(kv);
         test_cond("policy hook moves an oversized listpack out", !zmalloc_in_hybrid_arena(kv->ptr) && hybsnapKeyClass(kv) == HYBSNAP_FORK);
         decrRefCount(kv);
     }
@@ -4748,7 +4748,7 @@ static void hybsnapPlacementTests(void) {
         test_cond("small listpackEx hash: struct and listpack in the arena, class NOFORK",
                   zmalloc_in_hybrid_arena(lpt) && zmalloc_in_hybrid_arena(lpt->lp) && hybsnapKeyClass(kv) == HYBSNAP_NOFORK);
         lpt->lp = lpAppend(lpt->lp, (unsigned char*)buf, 6000);
-        hybsnapPlaceValue(kv);
+        hybsnapEnsureValueArena(kv);
         lpt = kv->ptr;
         test_cond("policy hook moves an oversized listpackEx out, struct and listpack",
                   !zmalloc_in_hybrid_arena(lpt) && !zmalloc_in_hybrid_arena(lpt->lp) && hybsnapKeyClass(kv) == HYBSNAP_FORK);

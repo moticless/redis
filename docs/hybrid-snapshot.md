@@ -37,7 +37,7 @@ cap is a knob (`hybrid-snapshot-small-max-bytes`); the encoding list is `hybsnap
 
 **Placement.** The class is applied to the value allocation when a key is inserted (`kvobjSet`,
 `dbSetValue`), after an in-place growth of a string, and after an encoding conversion produced a
-single-allocation value (`hybsnapPlaceValue`). A value that crosses the cap or converts to a
+single-allocation value (`hybsnapEnsureValueArena`). A value that crosses the cap or converts to a
 multi-allocation encoding is moved out of the arena; a listpack adopted as the first node of a
 quicklist is detached from the arena first. Only the value moves; the header, and every pointer
 to it, stays. `DEBUG hybrid-snapshot PLACEMENT` and `DEBUG hybrid-snapshot DRIFT` report where values are versus where

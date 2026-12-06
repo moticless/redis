@@ -636,7 +636,7 @@ void setrangeCommand(client *c) {
         if (server.memory_tracking_enabled)
             oldsize = kvobjAllocSize(kv);
         kv->ptr = sdsgrowzero(kv->ptr,offset+value_len);
-        hybsnapPlaceValue(kv); /* may leave the hybrid arena when crossing the threshold */
+        hybsnapEnsureValueArena(kv); /* may leave the hybrid arena when crossing the threshold */
         if (server.memory_tracking_enabled)
             updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), kv, oldsize, kvobjAllocSize(kv));
         memcpy((char*)kv->ptr+offset,value,value_len);
@@ -1410,7 +1410,7 @@ void appendCommand(client *c) {
         if (server.memory_tracking_enabled)
             oldsize = kvobjAllocSize(o);
         o->ptr = sdscatlen(o->ptr,append->ptr,append_len);
-        hybsnapPlaceValue(o); /* may move value in/out hybrid arena when cross threshold */
+        hybsnapEnsureValueArena(o); /* may move value in/out hybrid arena when cross threshold */
         if (server.memory_tracking_enabled)
             updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldsize, kvobjAllocSize(o));
         totlen = sdslen(o->ptr);

@@ -698,7 +698,7 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
         /* Set new to old to keep the old object. Set old to val to be freed below. */
         kvNew = old;
         old = val;
-        hybsnapPlaceValue(kvNew); /* move across arena if threshold crossed */
+        hybsnapEnsureValueArena(kvNew); /* move across arena if threshold crossed */
 
         /* Handle TTL in the optimization path */
         if ((!keepTTL) && (oldExpire >= 0))
