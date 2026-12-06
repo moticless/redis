@@ -28,10 +28,9 @@
  * So every fork-instant key is written exactly once and the main thread never
  * waits.
  *
- * rdbSaveBackground(), rdbSaveToSlavesSockets() and
- * rewriteAppendOnlyFileBackground() ask hybsnapSaveEligible() and, on yes, call
- * one of the hybsnapStart*() functions below; otherwise they run the classic
- * child, for which the arena is made forkable.
+ * rdbSaveBackground(), rdbSaveToSlavesSockets(), rewriteAppendOnlyFileBackground():
+ * Ask hybsnapSaveEligible() and, on yes, call one of the hybsnapStart*() functions
+ * below; otherwise they run the classic child, for which the arena is made forkable.
  *
  * The design, with its invariants, memory bounds, interactions and module
  * contract: docs/hybrid-snapshot.md. Implementation: hybrid_snapshot.c (its
