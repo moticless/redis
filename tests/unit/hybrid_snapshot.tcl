@@ -1452,7 +1452,9 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             exec kill -CONT $child
             r config set rdb-key-save-delay 0
             assert_equal 1 $reached
-            assert {$max_queued <= 262144 + 2 * 81920}
+            # the thread waits at its next bucket boundary: under the delay each
+            # key of that bucket is one 80 KB buffer (8 keys in one bucket: never)
+            assert {$max_queued <= 262144 + 8 * 81920}
             # what the save allocates while stalled: the queue at its bound plus
             # the pooled staging buffers, not hundreds of MB of pinned buffers
             assert {$max_used - $used0 < 8 * 1024 * 1024}
