@@ -143,7 +143,6 @@ static inline kvBits *kvobjBits(const kvobj *kv) {
  * embedded value (whose sds alloc excludes them). 0 when there is none. */
 uint32_t kvobjGetEpoch(const kvobj *kv);
 void kvobjSetEpoch(kvobj *kv, uint32_t epoch);
-kvobj *kvobjAddEpoch(kvobj *kv, uint32_t epoch);
 
 kvobj *kvobjCreate(int type, const sds key, void *ptr, uint32_t keyMetaBits);
 kvobj *kvobjSet(sds key, robj *val, uint32_t keyMetaBits);

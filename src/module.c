@@ -2608,10 +2608,9 @@ void RM_Yield(RedisModuleCtx *ctx, int flags, const char *busy_reply) {
  * that has no keyspace mapped; a module that registers a data type, aux
  * callbacks or such an event handler without this flag makes hybrid saves fall
  * back to the classic fork child while it is loaded.
- * With hybrid snapshot enabled two more rules hold for every module, declared
- * or not: a key is not read through a REDISMODULE_READ handle after the same
- * key was looked up for write in the same command, and a module thread does
- * not keep a key open or a scan in progress while it gives up the GIL. */
+ * With hybrid snapshot enabled one more rule holds for every module, declared
+ * or not: a module thread does not keep a key open or a scan in progress
+ * while it gives up the GIL. */
 void RM_SetModuleOptions(RedisModuleCtx *ctx, int options) {
     ctx->module->options = options;
 }

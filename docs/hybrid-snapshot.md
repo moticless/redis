@@ -210,10 +210,9 @@ replica version loads a hybrid dump.
 2. The thread reads chain pointers only below `hi` and after announcing them in `cur`; the main
    thread writes chains only outside `[lo, hi)` and only inside a write section; a key's epoch is
    written only at or beyond `hi`, before `hi` is raised over it; inside a section `hi` only comes
-   down (a lowering for a wait that ended behind is undone), and it is lifted, and a kvobj a
-   stamped copy replaced freed, only when the section closes, where no command is running, so a
-   bucket a command found ahead stays ahead and a kvobj it refers to stays allocated until the
-   command returns.
+   down (a lowering for a wait that ended behind is undone), and it is lifted only when the
+   section closes, where no command is running, so a bucket a command found ahead stays ahead
+   until the command returns.
 3. Every fork-instant key reaches the output exactly once: by the thread, by the main thread's
    emit-ahead (key stamped, thread skips), or by the child from a header copy.
 4. The snapshot is the fork instant: a key's record is its state at the fork, under its
@@ -249,26 +248,19 @@ the dict's state and the window (below):
 | inside | `lo <= p < hi` | **yield** before touching the bucket: store `hi = p`, load `cur`. If the thread has not announced `p` (`cur < p`) it now stays below it: the bucket is ahead (a *pullback*). Else *wait*, spinning, until the thread has read the bucket (`lo > p`: behind, `hi` is restored) or has given it up at its next bucket boundary (`cur < p`: ahead) |
 | ahead | dict PENDING and not paused (wholly beyond `hi`), or `p >= hi` | if the key exists and its epoch is older than the save's, **emit it first**: serialize that key alone on the main thread (a HYBSNAP_NOFORK record into the staging area, a HYBSNAP_FORK key as a header copy) into `mq` and stamp it with the save's epoch; then write in place. The bucket's other keys stay for the thread; a key the write adds is newer than the fork instant (stamped at creation) |
 
-**Save epochs.** Every save takes the next 32-bit epoch at its freeze. A kvobj may carry a 4-byte
-epoch at the end of its allocation (`kvBits.has_epoch`; after the embedded key, or after an EMBSTR
-value whose sds `alloc` stops 4 bytes short; `kvobjGetEpoch`). The thread skips a key whose epoch is
-at least the save's: the main thread emitted it ahead (and stamped it before writing it in place),
-or it was created after the fork instant (every kvobj created while a save runs gets the save's
-epoch). A key with an older epoch, or none, is fork-instant; stamps of earlier saves are never
-cleared. Only the main thread writes epochs, only at or beyond `hi` inside a write section, so the
-thread's acquire of a `hi` past the bucket orders the stamp before its read: no atomics on the key.
-Which kvobjs get an epoch at creation outside a save is `hybrid-snapshot-epoch-prealloc` (hidden,
-default yes): every one while the feature is on, else only those with 4 free bytes in their
-allocation. A key written ahead without one gets it in place when its allocation has room, else in
-a copy that takes over the dict entry, `db->expires`, `db->subexpires` and the slot accounting; the
-old allocation is freed when the write section closes (`hybrid_snapshot_save_epoch_reallocs`). A
-string that something else still references (a GET reply that points at it instead of copying it,
-SORT) is not freed there: the copy gets its own value and the old object stays with its other
-holders, as in `kvobjSet`. A kvobj
-recreated by any flow (`kvobjSet`: overwrite, the expire slot, RENAME/MOVE/COPY/RESTORE, encoding
-changes) gets an epoch by the same rule, so a stamp the running save needs is never lost, and an
-older one is dropped unless the policy keeps it. Active defrag and in-place writes keep the 4
-bytes as they are.
+**Save epochs.** Every save takes the next 32-bit epoch at its freeze. While the feature is on
+every kvobj carries a 4-byte epoch at the end of its allocation (`kvBits.has_epoch`; after the
+embedded key, or after an EMBSTR value whose sds `alloc` stops 4 bytes short; `kvobjGetEpoch`),
+set at creation to the current epoch. The thread skips a key whose epoch is at least the save's:
+the main thread emitted it ahead (and stamped it before writing it in place), or it was created
+after the fork instant. A key with an older epoch is fork-instant; stamps of earlier saves are
+never cleared. Only the main thread writes epochs, only at or beyond `hi` inside a write section,
+so the thread's acquire of a `hi` past the bucket orders the stamp before its read: no atomics on
+the key. The feature is on from startup, so every key of a hybrid save has the 4 bytes and a
+stamp is always written in place: it never moves a key. A kvobj recreated by any flow
+(`kvobjSet`: overwrite, the expire slot, RENAME/MOVE/COPY/RESTORE, encoding changes) gets the
+current epoch, so a stamp the running save needs is never lost. Active defrag and in-place writes
+keep the 4 bytes as they are.
 
 **The window.** The scan visits a fixed order, and each bucket has a position in it: a
 64-bit integer packing the dict's ordinal (its store's base plus the slot, so a slot filter's
@@ -301,11 +293,10 @@ is not reading. The main thread:
   in place through the links and kvobj pointers its lookups handed out ahead of `hi`, and may
   keep a reference to a kvobj beyond the statement that looked it up (`SET` leaves the dict's
   kvobj in the argv of a queued command until the EXEC ends; a module may hold a key open), so
-  those buckets stay out of the thread's reach, and no replaced kvobj is freed, until the event loop
+  those buckets stay out of the thread's reach until the event loop
   is about to sleep, where nothing of a command is left. The thread reads at most `W` buckets
   (default 2048) per section and then waits; every write beyond them is emitted ahead.
-- **Section close.** Free the allocations that stamped copies replaced, then set `hi`
-  unlimited. A command that lets the event loop run while it executes (a busy script, `RM_Yield`)
+- **Section close.** Set `hi` unlimited. A command that lets the event loop run while it executes (a busy script, `RM_Yield`)
   does not close the section, and dict completions wait for it to return.
 
 `advance(p, W)` walks the scan order counting only buckets the thread will read (table 0 from
@@ -365,8 +356,7 @@ A dict beyond `hi` may keep growing and shrinking, attached or not: what the mai
 ahead is recorded in the keys' epochs, which move with the keys.
 
 **Field TTLs.** The scan thread never reads a hash's registered `ExpireMeta`: the main thread
-writes it while the save runs (the sub-expiry buckets link their items through it, and a key
-stamped into a new allocation is registered again). The minimum field TTL of a fork-instant hash is
+writes it while the save runs (the sub-expiry buckets link their items through it). The minimum field TTL of a fork-instant hash is
 recomputed from the value.
 
 **Completion.** When the thread publishes SCANNED for a dict, the main thread resumes rehashing
@@ -394,7 +384,7 @@ What a hybrid save holds beyond the dataset, and what bounds it:
 | emit-ahead records queued by the main thread (`mq`) | parent | forwarded within the thread's next `W` buckets, at the end of its dict, and about once a millisecond while it waits at `hi`; the retained limit |
 | the scan thread's queues to the child (`oq` + `bq`) | parent | `hybrid-snapshot-max-queued-bytes` (default 100 MB): past it the thread waits for the child, never aborts. It waits at its next bucket boundary, so the queues may pass the bound by the output of one bucket (`hybrid_snapshot_save_scan_queue_over_max`) |
 | the save's tables | parent | a pointer per dict slot of each frozen store, 8 bytes per frozen dict (the completion ring), the layout state of each paused dict |
-| save epochs | parent, permanent | 4 bytes at the end of a kvobj: every kvobj created while the feature is on (`hybrid-snapshot-epoch-prealloc yes`), or only those with room for it and those written ahead of the thread or created during a save (`no`); a jemalloc size class step only when the 4 bytes cross one |
+| save epochs | parent, permanent | 4 bytes at the end of every kvobj created while the feature is on; a jemalloc size class step only when the 4 bytes cross one |
 
 The **retained limit**, `hybrid-snapshot-max-retained-bytes` (default 256 MB, 0 unlimited), covers the
 bytes the main thread has queued and the thread has not yet handed to its own queues (the name
@@ -521,19 +511,12 @@ A module is compatible with `hybrid-snapshot yes` when:
 3. On the main thread it mutates a key only through a handle opened with `REDISMODULE_WRITE`, and
    from a module thread only under the GIL. The write lookup emits the key or finds its bucket
    read, so a later in-place write through a DMA pointer or a type API is covered.
-4. It does not read a key through a handle opened with `REDISMODULE_READ` (or a DMA pointer from
-   it) after the same key was looked up for write in the same command, by a second
-   `RM_OpenKey(..., REDISMODULE_WRITE)` or by an `RM_Call` of a write command. During a save the
-   write lookup may move the key to a new allocation (to give it an epoch), and the first
-   handle then points at the old one, which is freed when the write section closes. Open the key for write
-   first, or close the READ handle before the write.
-5. A module thread does not keep a key open, a DMA pointer, or an `RM_Scan` / `RM_ScanKey` in
+4. A module thread does not keep a key open, a DMA pointer, or an `RM_Scan` / `RM_ScanKey` in
    progress across a point where it gives up the GIL (`RM_ThreadSafeContextUnlock`, `RM_Yield`).
    While the GIL is released the main thread runs ordinary event loop iterations and closes write
-   sections there, which lets the scan thread into the buckets the module still points at and
-   frees the allocations that stamped copies replaced.
+   sections there, which lets the scan thread into the buckets the module still points at.
 
-Rules 3 to 5 are about command-side code, not save callbacks, so they hold for every loaded module
+Rules 3 and 4 are about command-side code, not save callbacks, so they hold for every loaded module
 while `hybrid-snapshot` is `yes`, with or without the declaration below. The server cannot detect a
 violation of them.
 
@@ -570,7 +553,6 @@ the single-child rule applies as for any fork.
 | `hybrid-snapshot-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values, at most 64 KB; affects values placed from then on |
 | `hybrid-snapshot-max-retained-bytes` | 256mb | the retained limit over the bytes the main thread has queued for the child; 0 unlimited |
 | `hybrid-snapshot-max-queued-bytes` | 100mb | the bound over the scan thread's two queues (passed by at most one bucket's output); 0 unbounded |
-| `hybrid-snapshot-epoch-prealloc` (hidden) | yes | which kvobjs get the 4-byte save epoch at creation outside a save (section 4, save epochs) |
 
 **INFO memory**
 
@@ -606,7 +588,6 @@ and benchmarks; not a stable interface.
 | `hybrid_snapshot_save_bytes_sent` | bytes the scan thread queued for the child |
 | `hybrid_snapshot_save_main_keys` | keys the main thread emitted ahead of the window |
 | `hybrid_snapshot_save_scan_stamped_keys` | keys the scan thread skipped for their epoch (emitted ahead, or created after the fork instant) |
-| `hybrid_snapshot_save_epoch_reallocs` | keys written ahead that got their epoch in a new allocation (no room in theirs) |
 | `hybrid_snapshot_save_scan_stalls`, `hybrid_snapshot_save_scan_stall_ms` | times the scan thread waited at `hi`, and the time it spent waiting, in the current or last save |
 | `hybrid_snapshot_save_sections`, `hybrid_snapshot_save_section_open_ms`, `hybrid_snapshot_save_section_max_us` | write sections opened while the scan thread ran, the time they stayed open in total and the longest one, in the current or last save |
 | `hybrid_snapshot_save_section_buckets`, `hybrid_snapshot_save_section_crossed` | buckets the thread read while sections were open (of the `W` each one allows), and sections during which it moved to another table (not counted in the buckets) |
@@ -670,7 +651,7 @@ MADV_DONTFORK`, `Hybrid snapshot: the hybrid arena is full (...)`.
   after a yield when the bucket was inside the window.
 - **emit-ahead**: serializing a fork-instant key on the main thread before writing it in place,
   stamping it with the save's epoch so the thread skips it.
-- **save epoch**: a 32-bit number per save, taken at the freeze; a kvobj's optional 4-byte epoch
+- **save epoch**: a 32-bit number per save, taken at the freeze; a kvobj's 4-byte epoch
   at the end of its allocation says the save of that epoch, or a later one, must not serialize it
   from the scan.
 - **queued**: records waiting for the child. **retained limit**:

@@ -2688,9 +2688,8 @@ struct redisServer {
     int sort_bypattern;
     int sort_store;
     /* Zip structure config, see redis.conf for more information  */
-    int hybrid_snapshot;              /* Hybrid snapshot: hybrid arena + background scan (hybrid_snapshot.c). Runtime switch. */
+    int hybrid_snapshot;              /* Hybrid snapshot: hybrid arena + background scan (hybrid_snapshot.c). On at startup only; CONFIG SET can turn it off. */
     int hybrid_snapshot_allow_no_arena; /* Tests only: hybrid-snapshot yes is accepted on a build without the hybrid arena. Hidden. */
-    int hybrid_snapshot_epoch_prealloc; /* Hybrid snapshot: every kvobj gets a save epoch at creation (else only where it is free). Hidden. */
     long long stat_hybsnap_saves;      /* Hybrid saves started (INFO hybrid_snapshot_saves). */
     long long stat_hybsnap_inplace_writes;  /* Structural writes during a save that emitted nothing (key already scanned or emitted). */
     size_t hybrid_snapshot_small_max_bytes;    /* Max value size for HYBSNAP_NOFORK class (hybrid_snapshot.c). */

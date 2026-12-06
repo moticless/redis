@@ -117,24 +117,14 @@ void hybsnapValueDetachFromArena(robj *o);
 
 /* ---- Save epochs (object.h kvobjGetEpoch) ---------------------------------- */
 
-/* Which kvobjs get a save epoch when they are created (kvobjCreate*): every
- * one while a save runs (a key born after the fork instant must be skipped by
- * the scan), else per hybrid-snapshot-epoch-prealloc: every one (ALWAYS) or
- * those whose allocation has 4 free bytes anyway (IF_FREE); none while the
- * feature is off. New kvobjs are stamped with hybsnap_epoch_stamp: the running
- * save's epoch, else the last save's (older than the next one). Main thread. */
-typedef enum hybsnapEpochMode {
-    HYBSNAP_EPOCH_NONE    = 0,
-    HYBSNAP_EPOCH_IF_FREE = 1,
-    HYBSNAP_EPOCH_ALWAYS  = 2,
-} hybsnapEpochMode;
-extern int hybsnap_epoch_mode;
+/* While the feature is on every kvobj gets a save epoch when it is created
+ * (kvobjCreate*), stamped with hybsnap_epoch_stamp: the running save's epoch,
+ * else the last save's (older than the next one). Main thread. */
 extern uint32_t hybsnap_epoch_stamp;
 
 /* ---- Window and write sections ------------------------------------ */
 
-/* End the open write section, if any: free what the section retired and
- * lift the cap. Called where the main thread holds no
+/* End the open write section, if any: lift the cap. Called where the main thread holds no
  * link or kvobj pointer into the keyspace: just before the event loop sleeps
  * (beforeSleep, after its early return for processEventsWhileBlocked) and
  * when a module thread releases the GIL. A no-op outside a section: one
@@ -170,7 +160,6 @@ int hybsnapStartRewriteAofBackground(void);
 
 int hybsnapConfigIsValid(int val, const char **err);
 int hybsnapConfigApply(const char **err);
-int hybsnapEpochConfigApply(const char **err);
 
 int hybsnapIsEnabled(void);
 void hybsnapArenaCron(void);    /* serverCron: says once that the arena was found full */

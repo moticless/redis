@@ -29,10 +29,9 @@ start_server {tags {"snapshot"} overrides {hybrid-snapshot yes}} {
     }
 
     # The layouts of type/string.tcl's embedded key strings test, with the 4
-    # epoch bytes: always with epoch-prealloc yes; with no, only when the size
-    # class has 4 bytes to spare. An EMBSTR value gives them up from its slack.
+    # epoch bytes every key has. An EMBSTR value gives them up from its slack.
     if {[string match {*jemalloc*} [s mem_allocator]] && [s arch_bits] == 64} {
-        test {MEMORY USAGE and the value's slack of embedded key strings with a save epoch (epoch-prealloc yes and no)} {
+        test {MEMORY USAGE and the value's slack of embedded key strings with a save epoch} {
             proc snap_expected_mem {key val with_expire mem val_avail} {
                 r del $key
                 r set $key $val
@@ -40,17 +39,10 @@ start_server {tags {"snapshot"} overrides {hybrid-snapshot yes}} {
                 assert_equal $mem [r memory usage $key]
                 assert_equal "key_sds_len:4, key_sds_avail:0, key_zmalloc: $mem, val_sds_len:[string length $val], val_sds_avail:$val_avail, val_zmalloc: 0" [r debug sdslen $key]
             }
-            r config set hybrid-snapshot-epoch-prealloc yes
             snap_expected_mem x234 y2345 0 40 4            ;# 32 + 4: the next class
             snap_expected_mem x234 y23456 0 40 3           ;# 33 + 4
             snap_expected_mem x234 y234561234567 0 48 4    ;# 40 + 4: the next class
             snap_expected_mem x234 y234561234567 1 56 4    ;# 48 + 4: the next class
-            r config set hybrid-snapshot-epoch-prealloc no
-            snap_expected_mem x234 y2345 0 32 0            ;# no room: no epoch
-            snap_expected_mem x234 y23456 0 40 3           ;# 7 to spare: the epoch takes 4
-            snap_expected_mem x234 y234561234567 0 40 0
-            snap_expected_mem x234 y234561234567 1 48 0
-            assert_equal OK [r config set hybrid-snapshot-epoch-prealloc yes]
         } {} {needs:debug}
     }
 }
@@ -1665,209 +1657,90 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert_equal $digest [debug_digest]
         }
 
-        foreach prealloc {yes no} {
-            test "Hybrid snapshot: emit-ahead serializes only the written key, the scan skips it by its epoch (epoch-prealloc $prealloc)" {
-                r config set hybrid-snapshot-epoch-prealloc $prealloc
-                r flushall
-                # created under the policy: with prealloc every key has an
-                # epoch, without it only those with 4 free bytes in their
-                # allocation; the others get one in a new allocation when
-                # written ahead of the walker, with their TTL and field TTLs
-                # repointed to it
-                populate 20000 ea: 20
-                for {set i 0} {$i < 20000} {incr i 7} { r pexpire ea:$i 100000000 }
-                for {set i 0} {$i < 200} {incr i} {
-                    r hset eh:$i f v g w
-                    r hpexpire eh:$i 100000000 FIELDS 1 f
-                }
-                wait_for_condition 100 20 {![string match "*rehashing target*" [r debug htstats 9]]} else { fail "rehash did not finish" }
-                set ref [debug_digest]
-                r config set rdb-key-save-delay 1000000   ;# the walker stays on its first key
-                r bgsave
-                snap_wait_save_started
-                # distinct fork-instant keys, written in place by commands that
-                # keep the TTL: each is emitted ahead (one key, not its bucket),
-                # but for the few in buckets the walker has read
-                for {set i 0} {$i < 2000} {incr i 10} { r append ea:$i x }
-                for {set i 0} {$i < 200} {incr i 2} { r hset eh:$i g x }
-                assert_equal 1 [s hybrid_snapshot_save_in_progress]
-                set handled [hybsnap_stat hybrid_snapshot_save_main_keys]
-                assert {$handled <= 300 && $handled >= 295}
-                if {$prealloc} {
-                    assert_equal 0 [hybsnap_stat hybrid_snapshot_save_epoch_reallocs]
-                } else {
-                    assert {[hybsnap_stat hybrid_snapshot_save_epoch_reallocs] > 0}
-                }
-                # the TTLs follow a key given an epoch in a new allocation
-                assert {[r pttl ea:0] > 0}
-                assert {[r hpttl eh:0 FIELDS 1 f] > 0}
-                r pexpire ea:0 200000000
-                r hpexpire eh:0 200000000 FIELDS 1 f
-                r config set rdb-key-save-delay 0
-                snap_wait_bgsave_done
-                assert_equal ok [s rdb_last_bgsave_status]
-                assert {[r pttl ea:0] > 100000000}
-                r debug reload nosave
-                assert_equal $ref [debug_digest]
-                r config set hybrid-snapshot-epoch-prealloc yes
-            }
-        }
-
-        test {Hybrid snapshot: keys given an epoch in a new allocation keep their TTL and field TTLs, active expiry reaches them after the save} {
-            # without prealloc a key written ahead of the walker may move to a
-            # new allocation; db->expires and db->subexpires must follow it.
-            # Only active expiry walks those structures, so the keys are not
-            # touched again after the save
-            r config set hybrid-snapshot-epoch-prealloc no
+        test {Hybrid snapshot: emit-ahead serializes only the written key, the scan skips it by its epoch} {
             r flushall
-            set at [expr {[clock milliseconds] + 8000}]
-            populate 5000 xa: 20
-            for {set i 0} {$i < 5000} {incr i 5} { r pexpireat xa:$i $at }
-            for {set i 0} {$i < 300} {incr i} {
-                r hset xh:$i f v g w
-                r hpexpireat xh:$i $at FIELDS 1 f
+            populate 20000 ea: 20
+            for {set i 0} {$i < 20000} {incr i 7} { r pexpire ea:$i 100000000 }
+            for {set i 0} {$i < 200} {incr i} {
+                r hset eh:$i f v g w
+                r hpexpire eh:$i 100000000 FIELDS 1 f
             }
-            for {set i 0} {$i < 20} {incr i} {
-                r hset xhb:$i {*}[snap_seq_pairs f 200]   ;# hashtable encoding
-                r hpexpireat xhb:$i $at FIELDS 1 f1
-            }
-            set keys0 [s expired_keys]
-            set subkeys0 [s expired_subkeys]
+            wait_for_condition 100 20 {![string match "*rehashing target*" [r debug htstats 9]]} else { fail "rehash did not finish" }
+            set ref [debug_digest]
             r config set rdb-key-save-delay 1000000   ;# the walker stays on its first key
             r bgsave
             snap_wait_save_started
-            for {set i 0} {$i < 5000} {incr i 5} { r append xa:$i x }
-            for {set i 0} {$i < 300} {incr i} { r hset xh:$i g x }
-            for {set i 0} {$i < 20} {incr i} { r hset xhb:$i f0 y }
+            # distinct fork-instant keys, written in place by commands that
+            # keep the TTL: each is emitted ahead (one key, not its bucket),
+            # but for the few in buckets the walker has read
+            for {set i 0} {$i < 2000} {incr i 10} { r append ea:$i x }
+            for {set i 0} {$i < 200} {incr i 2} { r hset eh:$i g x }
             assert_equal 1 [s hybrid_snapshot_save_in_progress]
-            assert {[hybsnap_stat hybrid_snapshot_save_epoch_reallocs] > 0}
+            set handled [hybsnap_stat hybrid_snapshot_save_main_keys]
+            assert {$handled <= 300 && $handled >= 295}
+            # a key stamped ahead of the walker keeps its TTL and field TTLs
+            assert {[r pttl ea:0] > 0}
+            assert {[r hpttl eh:0 FIELDS 1 f] > 0}
+            r pexpire ea:0 200000000
+            r hpexpire eh:0 200000000 FIELDS 1 f
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
-            wait_for_condition 200 100 {
-                [s expired_keys] - $keys0 == 1000 && [s expired_subkeys] - $subkeys0 == 320
-            } else {
-                fail "active expiry missed keys: [expr {[s expired_keys] - $keys0}] of 1000 keys, [expr {[s expired_subkeys] - $subkeys0}] of 320 fields"
-            }
-            assert_equal [expr {5000 - 1000 + 320}] [r dbsize]
-            r config set hybrid-snapshot-epoch-prealloc yes
+            assert {[r pttl ea:0] > 100000000}
+            r debug reload nosave
+            assert_equal $ref [debug_digest]
         }
 
-        test {Hybrid snapshot: a string that a reply still references gets its epoch in a new allocation and keeps one owner} {
-            # a GET reply of 16 KB and up references the key's object instead of
-            # copying it; a write of the key during a save emits it ahead and,
-            # with no room for the epoch, moves it to a copy
-            r config set hybrid-snapshot-epoch-prealloc no
-            r config set hybrid-snapshot-small-max-bytes 32768
+        test {Hybrid snapshot: keys rebuilt during the save (RENAME, MOVE, COPY, RESTORE, SET, EXPIRE) reload with the fork instant, none twice} {
             r flushall
-            # a command sent in several writes stalls 40 ms on a delayed ACK
-            fconfigure [r channel] -buffersize 1000000
-            populate 20000 rf: 20
-            set val [string repeat abcdefgh 2500]    ;# 20000 bytes: in the arena
-            set big [string repeat ABCDEFGH 64000]   ;# 512000 bytes: outside it
-            # key names of 6..21 bytes: some allocations have no room for the epoch
-            set fast {}
-            set slow {}
-            for {set i 0} {$i < 64} {incr i} {
-                lappend fast [format "rc%0*d" [expr {4 + $i % 16}] $i]
-                lappend slow [format "rs%0*d" [expr {4 + $i % 16}] $i]
+            set multidb [expr {!$::singledb}]
+            if {$multidb} {
+                # db 12 is scanned after db 9: a key moved or copied there
+                # during the save must be skipped by its epoch
+                r select 12
+                for {set i 0} {$i < 20} {incr i} { r set seed:$i v }
+                r select 9
             }
-            foreach k $fast { r set $k $val }
-            foreach k $slow { r set $k $big }
+            populate 20000 rb: 20
+            for {set i 0} {$i < 20000} {incr i 50} { r pexpire rb:$i 100000000 }
+            wait_for_condition 100 20 {![string match "*rehashing target*" [r debug htstats 9]]} else { fail "rehash did not finish" }
             set ref [debug_digest]
-            # 10 ms a key: the walker stays near its start, and the child, which
-            # sleeps the same for each big value, still ends in time
-            r config set rdb-key-save-delay 10000
+            set refkeys [snap_key_digests]
+            r config set rdb-key-save-delay 1000000   ;# the walker stays on its first key
             r bgsave
             snap_wait_save_started
-            # the reply and the write in one EXEC: the reply still holds its reference
-            foreach k $fast {
-                r multi
-                r get $k
-                r persist $k
-                assert {[lindex [r exec] 0] eq $val}
+            # rb:$i is stamped first (emitted ahead, then written in place);
+            # its neighbour rb:$p is still pending save when it is rebuilt
+            for {set i 0} {$i < 1200} {incr i 10} { r append rb:$i x }
+            for {set i 0} {$i < 1200} {incr i 10} {
+                set p [expr {$i + 5}]
+                foreach k [list rb:$i rb:$p] {
+                    switch [expr {($i / 10) % 6}] {
+                        0 { r rename $k rn:$k }
+                        1 { if {$multidb} { r move $k 12 } else { r del $k } }
+                        2 {
+                            r copy $k cp:$k
+                            if {$multidb} { r copy $k $k db 12 }
+                        }
+                        3 { r restore $k 0 [r dump $k] replace }
+                        4 { r set $k y ex 100000 }
+                        5 { r expire $k 200000 }
+                    }
+                }
             }
-            # a client that does not read: 32 MB of replies stay queued with their references
-            set rd [redis_deferring_client]
-            r config resetstat
-            foreach k $slow { $rd get $k }
-            wait_for_condition 100 20 {[string match "calls=64,*" [cmdrstat get r]]} else { fail "the GETs were not served" }
-            foreach k $slow { r persist $k }
             assert_equal 1 [s hybrid_snapshot_save_in_progress]
-            assert {[hybsnap_stat hybrid_snapshot_save_epoch_reallocs] > 0}
-            # new keys of the same sizes would take an allocation freed under a reply
-            for {set i 0} {$i < 256} {incr i} { r set [format "rn%0*d" [expr {4 + $i % 16}] $i] $val }
-            foreach k $slow { assert {[$rd read] eq $big} }
-            $rd close
-            # one owner again: 2 here is a reference nobody will drop
-            wait_for_condition 50 20 {[r object refcount [lindex $slow end]] == 1} else { fail "a reply reference was not dropped" }
-            foreach k [concat $fast $slow] { assert_equal 1 [r object refcount $k] }
+            assert {[hybsnap_stat hybrid_snapshot_save_main_keys] >= 120}
             r config set rdb-key-save-delay 0
             snap_wait_bgsave_done
             assert_equal ok [s rdb_last_bgsave_status]
             r debug reload nosave
-            assert_equal $ref [debug_digest]
-            fconfigure [r channel] -buffersize 4096
-            r config set hybrid-snapshot-small-max-bytes 4096
-            r config set hybrid-snapshot-epoch-prealloc yes
-        }
-
-        foreach prealloc {yes no} {
-            test "Hybrid snapshot: keys rebuilt during the save (RENAME, MOVE, COPY, RESTORE, SET, EXPIRE) reload with the fork instant, none twice (epoch-prealloc $prealloc)" {
-                r config set hybrid-snapshot-epoch-prealloc $prealloc
-                r flushall
-                set multidb [expr {!$::singledb}]
-                if {$multidb} {
-                    # db 12 is scanned after db 9: a key moved or copied there
-                    # during the save must be skipped by its epoch
-                    r select 12
-                    for {set i 0} {$i < 20} {incr i} { r set seed:$i v }
-                    r select 9
-                }
-                populate 20000 rb: 20
-                for {set i 0} {$i < 20000} {incr i 50} { r pexpire rb:$i 100000000 }
-                wait_for_condition 100 20 {![string match "*rehashing target*" [r debug htstats 9]]} else { fail "rehash did not finish" }
-                set ref [debug_digest]
-                set refkeys [snap_key_digests]
-                r config set rdb-key-save-delay 1000000   ;# the walker stays on its first key
-                r bgsave
-                snap_wait_save_started
-                # rb:$i is stamped first (emitted ahead, then written in place);
-                # its neighbour rb:$p is still pending save when it is rebuilt
-                for {set i 0} {$i < 1200} {incr i 10} { r append rb:$i x }
-                for {set i 0} {$i < 1200} {incr i 10} {
-                    set p [expr {$i + 5}]
-                    foreach k [list rb:$i rb:$p] {
-                        switch [expr {($i / 10) % 6}] {
-                            0 { r rename $k rn:$k }
-                            1 { if {$multidb} { r move $k 12 } else { r del $k } }
-                            2 {
-                                r copy $k cp:$k
-                                if {$multidb} { r copy $k $k db 12 }
-                            }
-                            3 { r restore $k 0 [r dump $k] replace }
-                            4 { r set $k y ex 100000 }
-                            5 { r expire $k 200000 }
-                        }
-                    }
-                }
-                assert_equal 1 [s hybrid_snapshot_save_in_progress]
-                assert {[hybsnap_stat hybrid_snapshot_save_main_keys] >= 120}
-                r config set rdb-key-save-delay 0
-                snap_wait_bgsave_done
-                assert_equal ok [s rdb_last_bgsave_status]
-                r debug reload nosave
-                if {[debug_digest] ne $ref} { snap_fail_with_diff $refkeys [snap_key_digests] "keys rebuilt during the save" }
-                r config set hybrid-snapshot-epoch-prealloc yes
-            }
+            if {[debug_digest] ne $ref} { snap_fail_with_diff $refkeys [snap_key_digests] "keys rebuilt during the save" }
         }
 
         test {Hybrid snapshot: epochs left by ten earlier saves (seven aborted) are fork-instant to the next one, reload equal} {
             r flushall
             populate 5000 ep: 20
             for {set k 0} {$k < 10} {incr k} {
-                # alternate the policies: stamps in place and in new allocations
-                r config set hybrid-snapshot-epoch-prealloc [expr {$k % 2 ? "no" : "yes"}]
                 r config set rdb-key-save-delay 1000000   ;# the walker stays on its first key
                 r bgsave
                 snap_wait_save_started
@@ -1887,7 +1760,6 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
                     assert_equal err [s rdb_last_bgsave_status]
                 }
             }
-            r config set hybrid-snapshot-epoch-prealloc yes
             set ref [debug_digest]
             set refkeys [snap_key_digests]
             # the next save must take every earlier stamp for fork-instant: the
@@ -1967,79 +1839,74 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
         # at the tail must move with it, or the next save reads garbage there
         # and skips the key.
         if {[string match {*jemalloc*} [s mem_allocator]] && [r debug mallctl arenas.page] <= 8192} {
-            foreach prealloc {yes no} {
-                test "Hybrid snapshot: active defrag moves stamped keys between saves and pauses during one; the next save under writes reloads equal (epoch-prealloc $prealloc)" {
-                    r config set hybrid-snapshot-epoch-prealloc $prealloc
-                    r config set activedefrag no
-                    r flushall
-                    populate 100000 df: 20    ;# EMBSTR
-                    populate 40000 dr: 150    ;# RAW: a separate value
-                    for {set i 0} {$i < 2000} {incr i} { r hset dh:$i f v g w }
-                    # the first save stamps every 7th key ahead of the walker
-                    r config set rdb-key-save-delay 1000000   ;# the walker stays on its first key
-                    r bgsave
-                    snap_wait_save_started
-                    set rd [redis_deferring_client]
-                    set n 0
-                    for {set i 0} {$i < 100000} {incr i 7} { $rd append df:$i x; incr n }
-                    for {set i 0} {$i < 40000} {incr i 7} { $rd append dr:$i x; incr n }
-                    for {set i 0} {$i < 2000} {incr i 7} { $rd hset dh:$i f x; incr n }
-                    for {set i 0} {$i < $n} {incr i} { $rd read }
-                    assert_equal 1 [s hybrid_snapshot_save_in_progress]
-                    assert {[hybsnap_stat hybrid_snapshot_save_main_keys] >= $n * 9 / 10}   ;# all but those in buckets the walker has read
-                    if {$prealloc eq "no"} { assert {[hybsnap_stat hybrid_snapshot_save_epoch_reallocs] > 0} }
-                    r config set rdb-key-save-delay 0
-                    snap_wait_bgsave_done
-                    assert_equal ok [s rdb_last_bgsave_status]
-                    # fragment: keep one key in four, stamped ones among them
-                    set n 0
-                    for {set i 0} {$i < 100000} {incr i} { if {$i % 4} { $rd del df:$i; incr n } }
-                    for {set i 0} {$i < 40000} {incr i} { if {$i % 4} { $rd del dr:$i; incr n } }
-                    for {set i 0} {$i < $n} {incr i} { $rd read }
-                    after 120   ;# serverCron updates the info every 100 ms
-                    assert {[s allocator_frag_ratio] >= 1.3}
-                    set hits0 [s active_defrag_hits]
-                    set hz [lindex [r config get hz] 1]
-                    r config set hz 100
-                    r config set active-defrag-threshold-lower 5
-                    r config set active-defrag-ignore-bytes 1mb
-                    r config set active-defrag-cycle-min 65
-                    r config set active-defrag-cycle-max 75
-                    r config set activedefrag yes
-                    wait_for_condition 100 50 {[s active_defrag_hits] - $hits0 > 1000} else { fail "defrag moved nothing: [s active_defrag_hits]" }
-                    # the second save starts while defrag may still run; the
-                    # stamps of the first are fork-instant to it
-                    set ref [debug_digest]
-                    set refkeys [snap_key_digests]
-                    r config set rdb-key-save-delay 100
-                    r bgsave
-                    snap_wait_save_started
-                    set hits1 [s active_defrag_hits]
-                    set n 0
-                    for {set i 0} {$i < 100000} {incr i 4} {
-                        switch [expr {$i % 5}] {
-                            0 { $rd append df:$i y }
-                            1 { $rd del df:$i }
-                            2 { $rd set df:$i [string repeat z 150] }
-                            3 { $rd expire df:$i 100000 }
-                            4 { $rd rename df:$i dn:$i }
-                        }
-                        incr n
+            test {Hybrid snapshot: active defrag moves stamped keys between saves and pauses during one; the next save under writes reloads equal} {
+                r config set activedefrag no
+                r flushall
+                populate 100000 df: 20    ;# EMBSTR
+                populate 40000 dr: 150    ;# RAW: a separate value
+                for {set i 0} {$i < 2000} {incr i} { r hset dh:$i f v g w }
+                # the first save stamps every 7th key ahead of the walker
+                r config set rdb-key-save-delay 1000000   ;# the walker stays on its first key
+                r bgsave
+                snap_wait_save_started
+                set rd [redis_deferring_client]
+                set n 0
+                for {set i 0} {$i < 100000} {incr i 7} { $rd append df:$i x; incr n }
+                for {set i 0} {$i < 40000} {incr i 7} { $rd append dr:$i x; incr n }
+                for {set i 0} {$i < 2000} {incr i 7} { $rd hset dh:$i f x; incr n }
+                for {set i 0} {$i < $n} {incr i} { $rd read }
+                assert_equal 1 [s hybrid_snapshot_save_in_progress]
+                assert {[hybsnap_stat hybrid_snapshot_save_main_keys] >= $n * 9 / 10}   ;# all but those in buckets the walker has read
+                r config set rdb-key-save-delay 0
+                snap_wait_bgsave_done
+                assert_equal ok [s rdb_last_bgsave_status]
+                # fragment: keep one key in four, stamped ones among them
+                set n 0
+                for {set i 0} {$i < 100000} {incr i} { if {$i % 4} { $rd del df:$i; incr n } }
+                for {set i 0} {$i < 40000} {incr i} { if {$i % 4} { $rd del dr:$i; incr n } }
+                for {set i 0} {$i < $n} {incr i} { $rd read }
+                after 120   ;# serverCron updates the info every 100 ms
+                assert {[s allocator_frag_ratio] >= 1.3}
+                set hits0 [s active_defrag_hits]
+                set hz [lindex [r config get hz] 1]
+                r config set hz 100
+                r config set active-defrag-threshold-lower 5
+                r config set active-defrag-ignore-bytes 1mb
+                r config set active-defrag-cycle-min 65
+                r config set active-defrag-cycle-max 75
+                r config set activedefrag yes
+                wait_for_condition 100 50 {[s active_defrag_hits] - $hits0 > 1000} else { fail "defrag moved nothing: [s active_defrag_hits]" }
+                # the second save starts while defrag may still run; the
+                # stamps of the first are fork-instant to it
+                set ref [debug_digest]
+                set refkeys [snap_key_digests]
+                r config set rdb-key-save-delay 100
+                r bgsave
+                snap_wait_save_started
+                set hits1 [s active_defrag_hits]
+                set n 0
+                for {set i 0} {$i < 100000} {incr i 4} {
+                    switch [expr {$i % 5}] {
+                        0 { $rd append df:$i y }
+                        1 { $rd del df:$i }
+                        2 { $rd set df:$i [string repeat z 150] }
+                        3 { $rd expire df:$i 100000 }
+                        4 { $rd rename df:$i dn:$i }
                     }
-                    for {set i 0} {$i < 40000} {incr i 4} { $rd append dr:$i y; $rd set dnew:$i v; incr n 2 }
-                    for {set i 0} {$i < $n} {incr i} { $rd read }
-                    $rd close
-                    assert_equal 1 [s hybrid_snapshot_save_in_progress]
-                    assert_equal $hits1 [s active_defrag_hits]   ;# paused while the save runs
-                    r config set rdb-key-save-delay 0
-                    snap_wait_bgsave_done
-                    assert_equal ok [s rdb_last_bgsave_status]
-                    r config set activedefrag no
-                    r config set hz $hz
-                    r debug reload nosave
-                    if {[debug_digest] ne $ref} { snap_fail_with_diff $refkeys [snap_key_digests] "save after defrag" }
-                    r config set hybrid-snapshot-epoch-prealloc yes
+                    incr n
                 }
+                for {set i 0} {$i < 40000} {incr i 4} { $rd append dr:$i y; $rd set dnew:$i v; incr n 2 }
+                for {set i 0} {$i < $n} {incr i} { $rd read }
+                $rd close
+                assert_equal 1 [s hybrid_snapshot_save_in_progress]
+                assert_equal $hits1 [s active_defrag_hits]   ;# paused while the save runs
+                r config set rdb-key-save-delay 0
+                snap_wait_bgsave_done
+                assert_equal ok [s rdb_last_bgsave_status]
+                r config set activedefrag no
+                r config set hz $hz
+                r debug reload nosave
+                if {[debug_digest] ne $ref} { snap_fail_with_diff $refkeys [snap_key_digests] "save after defrag" }
             }
         }
 

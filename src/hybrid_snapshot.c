@@ -290,7 +290,6 @@ struct hybsnapSave {
     sds mscratch;                       /* main thread only: one record at a time */
     redisAtomic size_t mq_bytes;        /* allocation bytes of the messages in mq, not yet forwarded */
     redisAtomic size_t mstage_bytes;    /* room of mstage, set under mq_lock (hybsnapSaveOverheadBytes, the retained limit) */
-    int64_t epoch_reallocs;           /* main thread only: keys given an epoch in a new allocation (no room in theirs) */
     redisAtomic int64_t main_keys;    /* keys the main thread emitted ahead (read by the scan thread: their save delay is due on it) */
     int64_t delayed_main_keys;        /* scan thread only: main-emitted keys it has slept the key-save delay for */
     /* Outbound queue: every message the scan thread produces or
@@ -395,17 +394,11 @@ static unsigned long hybsnapGetWindowBuckets(void);
 
 /* Begin and end a scan's epoch (freeze, release); give a frozen key the save's epoch before an in-place write. */
 static void hybsnapEpochBegin(hybsnapSave *sv);
-static void hybsnapEpochEnd(void);
-static void hybsnapEpochModeUpdate(void);
-static kvobj *hybsnapKvobjStamp(hybsnapSave *sv, int s, int didx, dict *d, dictEntryLink link);
-static void hybsnapRetiredFree(void);
 
 /* ---- Stores and dbs --------------------------------------------------- */
 
 /* The db that owns a store. */
-static redisDb *hybsnapStoreOwnerDb(hybsnapSave *sv, int s);
 /* A replacement kvobj (a copy with an epoch) takes over db->expires, db->subexpires and the slot accounting. */
-static void hybsnapKeyRepoint(redisDb *db, int didx, kvobj *from, kvobj *to);
 
 /* ---- Messages to the child -------------------------------------------- */
 
@@ -426,17 +419,12 @@ static size_t hybsnapSaveLastRetainedPeak(void);
 /* Bytes queued for the child (main-thread queue plus the thread's outbound queue); the peak over the last save. */
 static size_t hybsnapSaveQueuedBytes(void);
 static size_t hybsnapSaveLastQueuedPeak(void);
-/* Main-thread work: keys emitted ahead of the window, of which given an epoch in a new allocation; keys the thread
+/* Main-thread work: keys emitted ahead of the window; keys the thread
  * skipped for their epoch; in-place writes behind it (this save, last save). */
 static int64_t hybsnapSaveMainKeys(void);
-static int64_t hybsnapSaveEpochReallocs(void);
 static int64_t hybsnapSaveKeysStamped(void);
 static int64_t hybsnapSaveInplaceWrites(void);
 static int64_t hybsnapSaveLastInplaceWrites(void);
-
-/* ---- Defined elsewhere ------------------------------------------------ */
-
-void updateSlotAllocSize(redisDb *db, int didx, kvobj *kv, int64_t oldsize, int64_t newsize);   /* db.c */
 
 /* ----------------------------------------------------------------------- */
 
@@ -462,11 +450,9 @@ static void hybsnapArenaMissing(void) {
         server.hybrid_snapshot = 0;
     }
     hybsnap_on = server.hybrid_snapshot;
-    hybsnapEpochModeUpdate();
 }
 
 void hybsnapArenaInit(void) {
-    hybsnapEpochModeUpdate();
 #ifdef HAVE_HYBRID_ARENA
     if (!zmalloc_hybrid_arena_init()) {
         serverLog(LL_WARNING, "Hybrid arena disabled: could not reserve a DONTFORK address "
@@ -615,7 +601,6 @@ int hybsnapConfigApply(const char **err) {
         hybsnap_arena_fallback = 0;
     }
     hybsnap_on = 0;
-    hybsnapEpochModeUpdate();
     serverLog(LL_NOTICE, "Hybrid snapshot switched off at runtime%s",
               hybsnapArenaExists() ? "" : " (no hybrid arena: test configuration)");
     return 1;
@@ -1278,8 +1263,6 @@ void hybsnapSectionClose(void) {
     uint64_t v;
     atomicGet(hybsnap_section_seq, v);
     if (likely(!(v & 1))) return;    /* outside a section */
-    /* At a point where no caller holds a link: let the thread run free. */
-    hybsnapRetiredFree();
     if (hybsnap_sec.counting) {
         hybsnap_sec.counting = 0;
         int64_t us = (int64_t)elapsedUs(hybsnap_sec.t_open);
@@ -1340,62 +1323,22 @@ static void hybsnapWindowReset(hybsnapSave *live) {
  * whose epoch is at least the save's is not the save's to serialize by the
  * scan thread: the main thread emitted it ahead of the thread (and stamped
  * it before writing it in place), or it was created after the fork instant
- * (every kvobj created while a save runs gets the save's epoch). A key with
- * an older epoch, or none, is fork-instant. Stamps of earlier saves are
- * never cleared: they are older than the next save's epoch. 2^32 saves
- * would wrap it.
+ * (a new kvobj gets the current epoch). A key with an older epoch is
+ * fork-instant. Stamps of earlier saves are never cleared: they are older
+ * than the next save's epoch. 2^32 saves would wrap it.
+ *
+ * Every kvobj has the epoch's 4 bytes: the feature is on from startup
+ * (kvobjCreate*), so a stamp never moves a key.
  *
  * Only the main thread writes epochs, and only of keys in buckets at or
  * beyond hi, inside a write section: the thread reads a bucket only after
  * loading a hi past it, which orders the stamp before its read. */
 
-int hybsnap_epoch_mode = HYBSNAP_EPOCH_NONE;
 uint32_t hybsnap_epoch_stamp = 0;
-static int hybsnap_epoch_live = 0;   /* a scan holds the current epoch (freeze to release) */
 
-/* Main thread: which new kvobjs get an epoch (hybsnapEpochMode). */
-static void hybsnapEpochModeUpdate(void) {
-    if (hybsnap_epoch_live) hybsnap_epoch_mode = HYBSNAP_EPOCH_ALWAYS;
-    else if (!server.hybrid_snapshot) hybsnap_epoch_mode = HYBSNAP_EPOCH_NONE;
-    else hybsnap_epoch_mode = server.hybrid_snapshot_epoch_prealloc ? HYBSNAP_EPOCH_ALWAYS : HYBSNAP_EPOCH_IF_FREE;
-}
-
-/* Main thread, at the freeze: the scan's epoch, the stamp of new kvobjs until it is released. */
+/* Main thread, at the freeze: the scan's epoch, the stamp of new kvobjs from here on. */
 static void hybsnapEpochBegin(hybsnapSave *sv) {
     sv->epoch = ++hybsnap_epoch_stamp;
-    hybsnap_epoch_live = 1;
-    hybsnapEpochModeUpdate();
-}
-
-static void hybsnapEpochEnd(void) {
-    hybsnap_epoch_live = 0;
-    hybsnapEpochModeUpdate();
-}
-
-/* CONFIG SET hybrid-snapshot-epoch-prealloc. */
-int hybsnapEpochConfigApply(const char **err) {
-    UNUSED(err);
-    hybsnapEpochModeUpdate();
-    return 1;
-}
-
-/* kvobj allocations replaced by a copy with an epoch (hybsnapKvobjStamp),
- * freed when the write section closes: a caller of the command that still
- * holds the old pointer reads valid memory until then. Main thread. */
-static void **hybsnap_retired = NULL;
-static size_t hybsnap_retired_n = 0, hybsnap_retired_cap = 0;
-
-static void hybsnapRetire(void *alloc) {
-    if (hybsnap_retired_n == hybsnap_retired_cap) {
-        hybsnap_retired_cap = hybsnap_retired_cap ? hybsnap_retired_cap * 2 : 64;
-        hybsnap_retired = zrealloc(hybsnap_retired, hybsnap_retired_cap * sizeof(void *));
-    }
-    hybsnap_retired[hybsnap_retired_n++] = alloc;
-}
-
-static void hybsnapRetiredFree(void) {
-    for (size_t i = 0; i < hybsnap_retired_n; i++) zfree(hybsnap_retired[i]);
-    hybsnap_retired_n = 0;
 }
 
 /* ---- Per-dict save state (the kvstore extension slot: kvstoreDictMetaBase.ext_word / ext) ----
@@ -1974,7 +1917,6 @@ static void hybsnapScanRelease(hybsnapSave *sv) {
     for (int s = 0; s < sv->dbnum; s++)
         serverAssert(!sv->store[s].frozen);   /* every dict completed: the guard is already off */
     for (int s = 0; s < sv->dbnum; s++) zfree(sv->store[s].dicts);
-    if (sv->frozen_all) hybsnapEpochEnd();
     zfree(sv->store);
     sv->store = NULL;
     zfree(sv->ring);
@@ -2092,7 +2034,6 @@ static size_t hybsnapSaveQueuedBytes(void) {
     return n + o;
 }
 static size_t hybsnapSaveLastQueuedPeak(void) { return hybsnap_last_queued_peak; }
-static int64_t hybsnapSaveEpochReallocs(void) { return hybsnap_save ? hybsnap_save->epoch_reallocs : 0; }
 static int64_t hybsnapSaveKeysStamped(void) { int64_t n = 0; if (hybsnap_save) atomicGet(hybsnap_save->keys_stamped, n); return n; }
 static int64_t hybsnapSaveMainKeys(void) { int64_t n = 0; if (hybsnap_save) atomicGet(hybsnap_save->main_keys, n); return n; }
 
@@ -2180,7 +2121,6 @@ static sds hybsnapDebugStats(sds info) {
         "hybrid_snapshot_save_section_crossed:%" PRId64 "\r\n", hybsnap_sec.crossed,
         "hybrid_snapshot_save_main_keys:%" PRId64 "\r\n", hybsnapSaveMainKeys(),
         "hybrid_snapshot_save_scan_stamped_keys:%" PRId64 "\r\n", hybsnapSaveKeysStamped(),
-        "hybrid_snapshot_save_epoch_reallocs:%" PRId64 "\r\n", hybsnapSaveEpochReallocs(),
         "hybrid_snapshot_save_inplace_writes:%" PRId64 "\r\n", hybsnapSaveInplaceWrites(),
         "hybrid_snapshot_last_save_inplace_writes:%" PRId64 "\r\n", hybsnapSaveLastInplaceWrites(),
         "hybrid_snapshot_inplace_writes_total:%lld\r\n", server.stat_hybsnap_inplace_writes,
@@ -2443,75 +2383,6 @@ static void hybsnapSaveWindowDone(hybsnapSave *sv) {
     }
 }
 
-/* Main thread: the keyspace's other references to a kvobj now go to 'to', its
- * replacement for the same key in slot didx of db (a copy with an
- * epoch): db->expires, db->subexpires and the slot's size accounting. The
- * db->keys entry is the caller's. */
-static void hybsnapKeyRepoint(redisDb *db, int didx, kvobj *from, kvobj *to) {
-    if (server.memory_tracking_enabled)
-        updateSlotAllocSize(db, didx, to, kvobjAllocSize(from), kvobjAllocSize(to));
-    sds key = kvobjGetKey(from);
-    if (kvobjGetExpire(from) != -1) {
-        dictEntryLink link = kvstoreDictFindLink(db->expires, didx, key, NULL);
-        if (link) kvstoreDictSetAtLink(db->expires, didx, to, &link, 0);
-    }
-    if (from->type == OBJ_HASH || from->type == OBJ_SET) {
-        /* A hash with field TTLs or a set with member TTLs is registered by
-         * its kvobj. Writes trash=1 into the original's ExpireMeta; the scan
-         * thread never reads meta (it recomputes the min field TTL of a hash
-         * from the listpack; a set with member TTLs is HYBSNAP_FORK and its
-         * value is shared with the replacement), so this is tolerated. */
-        uint64_t sub = estoreRemove(db->subexpires, didx, from);
-        if (sub != EB_EXPIRE_TIME_INVALID) estoreAdd(db->subexpires, didx, to, sub);
-    }
-}
-
-/* Main thread: 'nkv' is the copy with an epoch of 'kv', which has other holders
- * besides the keyspace (a reply that references it, SORT). As in kvobjSet():
- * the copy becomes the key's own object and 'kv' stays with the others. */
-static void hybsnapKvobjUnshare(kvobj *kv, kvobj *nkv) {
-    serverAssert(kv->type == OBJ_STRING);   /* nothing else is shared (kvobjSet) */
-    nkv->refcount = 1;
-    /* An embedded or integer value came with the copy; a raw one is duplicated
-     * on its side of the arena. */
-    if (kv->encoding == OBJ_ENCODING_RAW)
-        nkv->ptr = hybsnapSdsCopy(kv->ptr, zmalloc_in_hybrid_arena(sdsAllocPtr(kv->ptr)));
-    if (getModuleMetaBits(kv->metabits)) keyMetaTransition(kv, nkv);
-}
-
-/* Main thread, inside a write section: the frozen key at 'link' of dict d,
- * slot (s, didx), in a bucket ahead of the thread and just emitted, gets the
- * save's epoch, so the thread will skip it. In place when its allocation has
- * room; else the key moves to a copy with the epoch (the value is not
- * copied), every reference is repointed and the old allocation is freed at
- * the end of the section, so a caller still holding the old pointer reads
- * valid memory meanwhile (a write through it would be lost: writes go
- * through the funnel). A shared original is not freed: see
- * hybsnapKvobjUnshare(). Returns the kvobj at the link now. */
-static kvobj *hybsnapKvobjStamp(hybsnapSave *sv, int s, int didx, dict *d, dictEntryLink link) {
-    kvobj *kv = dictGetKV(*link);
-    if (kvobjBits(kv)->has_epoch) {
-        kvobjSetEpoch(kv, sv->epoch);
-        return kv;
-    }
-    redisDb *db = hybsnapStoreOwnerDb(sv, s);
-    size_t oldsize = (db && server.memory_tracking_enabled) ? kvobjAllocSize(kv) : 0;
-    kvobj *nkv = kvobjAddEpoch(kv, sv->epoch);
-    if (nkv == kv) {
-        /* In place: the accounted size grew by the epoch (not for an EMBSTR, whose value gave up the bytes). */
-        if (db && server.memory_tracking_enabled) updateSlotAllocSize(db, didx, kv, oldsize, kvobjAllocSize(kv));
-        return kv;
-    }
-    sv->epoch_reallocs++;
-    int shared = kv->refcount > 1;
-    if (shared) hybsnapKvobjUnshare(kv, nkv);
-    dictSetKeyAtLink(d, nkv, &link, 0);
-    if (db) hybsnapKeyRepoint(db, didx, kv, nkv);
-    if (shared) decrRefCount(kv);   /* the keyspace's reference */
-    else hybsnapRetire(kvobjGetAllocPtr(kv));
-    return nkv;
-}
-
 /* The 'prepare' hook (privdata = the store's hybsnapGuardPriv): make the
  * bucket of 'key' writable in place. Inside the window: pull hi back to the
  * bucket, or wait until the thread is past it (hybsnapWindowYield). Ahead of
@@ -2536,7 +2407,8 @@ static void hybsnapHookPrepare(void *privdata, int didx, dict *d, const void *ke
         dictEntryLink link = dictFindLink(d, key, NULL);
         if (link && kvobjGetEpoch(dictGetKV(*link)) < sv->epoch) {
             hybsnapSaveEmitKey(sv, s, didx, dictGetKV(*link));
-            hybsnapKvobjStamp(sv, s, didx, d, link);
+            serverAssert(kvobjBits(dictGetKV(*link))->has_epoch);
+            kvobjSetEpoch(dictGetKV(*link), sv->epoch);   /* the thread will skip it */
             return;
         }
     }
@@ -2552,14 +2424,6 @@ static int hybsnapStoreIndexOf(hybsnapSave *sv, kvstore *kvs) {
     for (int s = 0; s < sv->dbnum; s++)
         if (sv->stores[s] && sv->stores[s] == kvs) return s;
     return -1;
-}
-
-/* The db that holds store s right now, NULL when none (FLUSHDB detached it). */
-static redisDb *hybsnapStoreOwnerDb(hybsnapSave *sv, int s) {
-    if (!sv->stores[s]) return NULL;   /* flushed and already freed */
-    for (int j = 0; j < server.dbnum; j++)
-        if (server.db[j].keys == sv->stores[s]) return &server.db[j];
-    return NULL;
 }
 
 /* FLUSHDB and SWAPDB during a save. A store is a kvstore the save is
@@ -5072,19 +4936,17 @@ static int hybsnapTestEpochLayoutOk(kvobj *kv, const char *key, const char *val,
 }
 
 static void hybsnapEpochLayoutTests(void) {
-    int saved_mode = hybsnap_epoch_mode;
+    int saved_on = server.hybrid_snapshot;
     uint32_t saved_stamp = hybsnap_epoch_stamp;
     hybsnap_epoch_stamp = 77;
     char longkey[201];
     memset(longkey, 'L', 200);
     longkey[200] = '\0';
     const char *keys[2] = { "k", longkey };
-    int modes[3] = { HYBSNAP_EPOCH_NONE, HYBSNAP_EPOCH_ALWAYS, HYBSNAP_EPOCH_IF_FREE };
-    int ok_layout = 1, ok_mode = 1, ok_add = 1, saw_embstr_epoch = 0, saw_raw_epoch = 0;
-    int add_in_place = 0, add_moved = 0;
+    int ok_layout = 1, ok_mode = 1, ok_set = 1, saw_embstr_epoch = 0, saw_raw_epoch = 0;
     char val[41];
-    for (int m = 0; m < 3; m++) {
-        hybsnap_epoch_mode = modes[m];
+    for (int on = 0; on < 2; on++) {
+        server.hybrid_snapshot = on;
         for (int k = 0; k < 2; k++) {
             for (int vlen = 1; vlen <= 40; vlen++) {
                 memset(val, 'a' + (vlen % 26), vlen);
@@ -5093,55 +4955,38 @@ static void hybsnapEpochLayoutTests(void) {
                 /* EMBSTR when the key and value fit a cache line, else RAW. */
                 kvobj *kv = kvobjSet(key, createStringObject(val, vlen), 0);
                 int has = kvobjBits(kv)->has_epoch;
-                if (modes[m] == HYBSNAP_EPOCH_NONE && has) ok_mode = 0;
-                if (modes[m] == HYBSNAP_EPOCH_ALWAYS && !has) ok_mode = 0;
+                if (has != on) ok_mode = 0;
                 if (has && kv->encoding == OBJ_ENCODING_EMBSTR) saw_embstr_epoch = 1;
                 if (has && kv->encoding == OBJ_ENCODING_RAW) saw_raw_epoch = 1;
                 if (!hybsnapTestEpochLayoutOk(kv, keys[k], val, 77)) ok_layout = 0;
-                /* Without an epoch: add one, in place or into a new allocation. */
-                if (!has) {
-                    kvobj *nkv = kvobjAddEpoch(kv, 99);
-                    if (nkv == kv) {
-                        add_in_place++;
-                    } else {
-                        add_moved++;
-                        zfree(kvobjGetAllocPtr(kv));   /* the old allocation alone: the value is the new one's */
-                    }
-                    kv = nkv;
-                    if (!kvobjBits(kv)->has_epoch || !hybsnapTestEpochLayoutOk(kv, keys[k], val, 99)) ok_add = 0;
+                if (has) {
+                    kvobjSetEpoch(kv, 123);
+                    if (kvobjGetEpoch(kv) != 123 || strcmp(kv->ptr, val) != 0) ok_set = 0;
                 }
-                kvobjSetEpoch(kv, 123);
-                if (kvobjGetEpoch(kv) != 123 || strcmp(kv->ptr, val) != 0) ok_add = 0;
                 decrRefCount(kv);
                 sdsfree(key);
             }
         }
     }
-    test_cond("epoch: NONE creates no epoch, ALWAYS always one, for EMBSTR and RAW, short and long keys", ok_mode && saw_embstr_epoch && saw_raw_epoch);
+    test_cond("epoch: none with the feature off, always one with it on, for EMBSTR and RAW, short and long keys", ok_mode && saw_embstr_epoch && saw_raw_epoch);
     test_cond("epoch: the epoch, the key and the embedded value fit the allocation; the accounted size too", ok_layout);
-    /* The in-place case needs 4 spare usable bytes in the allocation: jemalloc's
-     * size classes leave them for some of these keys, libc malloc (sanitizer
-     * builds) reports none, so it is required only where the arena exists. */
-    test_cond("epoch: kvobjAddEpoch works in place and into a new allocation, keeping key and value",
-              ok_add && add_moved > 0 && (add_in_place > 0 || !hybsnapArenaExists()));
-    hybsnap_epoch_mode = saved_mode;
+    test_cond("epoch: a stamp is written in place and leaves the value as it was", ok_set);
+    server.hybrid_snapshot = saved_on;
     hybsnap_epoch_stamp = saved_stamp;
 }
 
 /* The accounted size (kvobjAllocSize, what MEMORY USAGE reports) with an
  * epoch: an EMBSTR accounts its whole allocation with or without one (its
- * value gives the 4 bytes up); any other kvobj accounts exactly 4 bytes more.
- * The same for kvobjAddEpoch, in place or into a new allocation, which keeps
- * the expire slot, the key and the value. */
+ * value gives the 4 bytes up); any other kvobj accounts exactly 4 bytes more. */
 static void hybsnapEpochAccountingTests(void) {
-    int saved_mode = hybsnap_epoch_mode;
+    int saved_on = server.hybrid_snapshot;
     uint32_t saved_stamp = hybsnap_epoch_stamp;
     hybsnap_epoch_stamp = 55;
     char longkey[201];
     memset(longkey, 'L', 200);
     longkey[200] = '\0';
     const char *keys[2] = { "k", longkey };
-    int ok_embstr = 1, ok_other = 1, ok_add = 1, n_embstr = 0, n_other = 0, n_moved = 0;
+    int ok_embstr = 1, ok_other = 1, n_embstr = 0, n_other = 0;
     char val[41];
     for (int meta = 0; meta < 2; meta++) {
         uint32_t mbits = meta ? KEY_META_MASK_EXPIRE : 0;
@@ -5150,7 +4995,7 @@ static void hybsnapEpochAccountingTests(void) {
                 sds key = sdsnew(keys[k]);
                 kvobj *kv[2];
                 for (int e = 0; e < 2; e++) {
-                    hybsnap_epoch_mode = e ? HYBSNAP_EPOCH_ALWAYS : HYBSNAP_EPOCH_NONE;
+                    server.hybrid_snapshot = e;
                     robj *v;
                     if (vlen == 41) {
                         v = createHashObject();   /* a separate value of another type */
@@ -5163,30 +5008,16 @@ static void hybsnapEpochAccountingTests(void) {
                     if (meta) kv[e] = kvobjSetExpire(kv[e], 1234);
                 }
                 if (kvobjBits(kv[0])->has_epoch || !kvobjBits(kv[1])->has_epoch || kv[0]->encoding != kv[1]->encoding) ok_other = 0;
-                int embstr = kv[0]->encoding == OBJ_ENCODING_EMBSTR;
-                size_t before = kvobjAllocSize(kv[0]);
-                if (embstr) {
+                if (kvobjGetExpire(kv[1]) != (meta ? 1234 : -1) || kvobjGetEpoch(kv[1]) != 55) ok_other = 0;
+                if (kv[0]->encoding == OBJ_ENCODING_EMBSTR) {
                     n_embstr++;
                     for (int e = 0; e < 2; e++)
                         if (kvobjAllocSize(kv[e]) != zmalloc_size(kvobjGetAllocPtr(kv[e]))) ok_embstr = 0;
                 } else {
                     n_other++;
-                    if (kvobjAllocSize(kv[1]) != before + sizeof(uint32_t)) ok_other = 0;
+                    if (kvobjAllocSize(kv[1]) != kvobjAllocSize(kv[0]) + sizeof(uint32_t)) ok_other = 0;
                 }
-                /* The one without: add an epoch. */
-                void *valptr = kv[0]->ptr;
-                kvobj *nkv = kvobjAddEpoch(kv[0], 66);
-                if (nkv != kv[0]) {
-                    n_moved++;
-                    zfree(kvobjGetAllocPtr(kv[0]));   /* the old allocation alone: the value is the new one's */
-                }
-                size_t after = kvobjAllocSize(nkv);
-                if (embstr ? after != zmalloc_size(kvobjGetAllocPtr(nkv)) : after != before + sizeof(uint32_t)) ok_add = 0;
-                if (!embstr && nkv->ptr != valptr) ok_add = 0;
-                if (embstr && (sdslen(nkv->ptr) != (size_t)vlen || memcmp(nkv->ptr, val, vlen) != 0)) ok_add = 0;
-                if (kvobjGetEpoch(nkv) != 66 || strcmp(kvobjGetKey(nkv), keys[k]) != 0) ok_add = 0;
-                if (kvobjGetExpire(nkv) != (meta ? 1234 : -1)) ok_add = 0;
-                decrRefCount(nkv);
+                decrRefCount(kv[0]);
                 decrRefCount(kv[1]);
                 sdsfree(key);
             }
@@ -5194,8 +5025,7 @@ static void hybsnapEpochAccountingTests(void) {
     }
     test_cond("epoch: an EMBSTR accounts its whole allocation with and without an epoch", ok_embstr && n_embstr > 0);
     test_cond("epoch: RAW strings and other types account exactly 4 bytes more with an epoch, with and without an expire slot", ok_other && n_other > 0);
-    test_cond("epoch: kvobjAddEpoch accounts the same way and keeps the expire slot, the key and the value", ok_add && n_moved > 0);
-    hybsnap_epoch_mode = saved_mode;
+    server.hybrid_snapshot = saved_on;
     hybsnap_epoch_stamp = saved_stamp;
 }
 
@@ -5212,11 +5042,11 @@ static void hybsnapTestEpochDispatch(void *priv, int s, int didx, kvobj *kv) {
     atomicIncr(et->dispatched, 1);
 }
 
-/* The scan over kvobj keys: those with no epoch or an older one are
- * dispatched, those stamped with the save's epoch (emitted ahead, in place or
- * moved to a new allocation) and those created after the freeze are not. */
+/* The scan over kvobj keys: those with an older epoch are dispatched, those
+ * stamped with the save's epoch (emitted ahead) and those created after the
+ * freeze are not. */
 static void hybsnapEpochScanTests(void) {
-    int saved_mode = hybsnap_epoch_mode;
+    int saved_on = server.hybrid_snapshot;
     dictType kvt = dbDictType;
     kvt.keyDestructor = NULL;   /* the keys are freed below */
     kvt.resizeAllowed = NULL;
@@ -5224,9 +5054,8 @@ static void hybsnapEpochScanTests(void) {
     kvt.prefetchEntryValue = NULL;
     kvstore *ks[1] = { kvstoreCreate(&KvstoreTestType, &kvt, 0, KVSTORE_ALLOCATE_DICTS_ON_DEMAND) };
     kvobj *kv[HYBSNAP_TEST_EPOCH_KEYS + 1];
-    hybsnap_epoch_mode = HYBSNAP_EPOCH_ALWAYS;   /* the first half: an earlier save's epoch */
+    server.hybrid_snapshot = 1;   /* every key: an earlier save's epoch */
     for (int i = 0; i < HYBSNAP_TEST_EPOCH_KEYS; i++) {
-        if (i == HYBSNAP_TEST_EPOCH_KEYS / 2) hybsnap_epoch_mode = HYBSNAP_EPOCH_NONE;   /* the rest: none */
         sds key = sdscatfmt(sdsempty(), "e:%i", i);
         kv[i] = kvobjCreate(OBJ_STRING, key, sdsnew("v"), 0);
         sdsfree(key);
@@ -5236,20 +5065,12 @@ static void hybsnapEpochScanTests(void) {
     hybsnapSave *sv = hybsnapTestScanCreate(ks, 1, hybsnapTestEpochDispatch, NULL, et);
     sv->skip_stamped = 1;
     hybsnapScanFreeze(sv);
-    int fresh_stamped = hybsnap_epoch_mode == HYBSNAP_EPOCH_ALWAYS;
     /* Every third key is emitted ahead and stamped, as the prepare hook does. */
     dict *d = kvstoreGetDict(ks[0], 0);
-    int stamped = 0, moved = 0;
+    int stamped = 0, older = 1;
     for (int i = 0; i < HYBSNAP_TEST_EPOCH_KEYS; i += 3) {
-        dictEntryLink link = dictFindLink(d, kvobjGetKey(kv[i]), NULL);
-        serverAssert(link && dictGetKV(*link) == kv[i]);
-        kvobj *n = kvobjAddEpoch(kv[i], sv->epoch);
-        if (n != kv[i]) {
-            dictSetKeyAtLink(d, n, &link, 0);
-            zfree(kvobjGetAllocPtr(kv[i]));
-            moved++;
-        }
-        kv[i] = n;
+        if (kvobjGetEpoch(kv[i]) >= sv->epoch) older = 0;
+        kvobjSetEpoch(kv[i], sv->epoch);
         stamped++;
     }
     /* A key born after the fork instant. */
@@ -5257,7 +5078,7 @@ static void hybsnapEpochScanTests(void) {
     kv[HYBSNAP_TEST_EPOCH_KEYS] = kvobjCreate(OBJ_STRING, key, sdsnew("v"), 0);
     sdsfree(key);
     serverAssert(dictAdd(d, kv[HYBSNAP_TEST_EPOCH_KEYS], NULL) == DICT_OK);
-    test_cond("epoch: while a scan holds an epoch every new kvobj gets it", fresh_stamped &&
+    test_cond("epoch: a key from before the freeze is older than the scan's epoch, a new kvobj gets it", older &&
               kvobjGetEpoch(kv[HYBSNAP_TEST_EPOCH_KEYS]) == sv->epoch);
     serverAssert(hybsnapScanStartThread(sv) == C_OK);
     while (!hybsnapScanIsFinished(sv)) usleep(100);
@@ -5272,15 +5093,13 @@ static void hybsnapEpochScanTests(void) {
     atomicGet(et->bad, bad);
     atomicGet(et->dispatched, dispatched);
     atomicGet(sv->keys_stamped, skipped);
-    test_cond("epoch: the thread dispatched the unstamped keys once (older epochs and none), skipped the stamped and the new",
-              ok && bad == 0 && dispatched == HYBSNAP_TEST_EPOCH_KEYS - stamped && skipped == stamped + 1 && moved > 0);
+    test_cond("epoch: the thread dispatched the unstamped keys once (older epochs), skipped the stamped and the new",
+              ok && bad == 0 && dispatched == HYBSNAP_TEST_EPOCH_KEYS - stamped && skipped == stamped + 1);
     hybsnapTestScanRelease(sv);
-    test_cond("epoch: released with the scan (new kvobjs per the mode again)", hybsnap_epoch_mode != HYBSNAP_EPOCH_ALWAYS ||
-              saved_mode == HYBSNAP_EPOCH_ALWAYS || server.hybrid_snapshot_epoch_prealloc);
     kvstoreRelease(ks[0]);
     for (int i = 0; i <= HYBSNAP_TEST_EPOCH_KEYS; i++) decrRefCount(kv[i]);
     zfree(et);
-    hybsnap_epoch_mode = saved_mode;
+    server.hybrid_snapshot = saved_on;
 }
 
 static uint64_t hybsnapTestOneBucketHash(const void *key) {
@@ -5295,8 +5114,7 @@ static uint64_t hybsnapTestOneBucketHash(const void *key) {
  * others, once each, and skips the stamped one. */
 #define HYBSNAP_TEST_BUCKET_KEYS 6
 static void hybsnapEpochEmitAheadTests(void) {
-    int saved_mode = hybsnap_epoch_mode, saved_dbnum = server.dbnum;
-    server.dbnum = 0;   /* no db owns the test store: hybsnapStoreOwnerDb() finds none */
+    int saved_on = server.hybrid_snapshot;
     dictType kvt = dbDictType;
     kvt.hashFunction = hybsnapTestOneBucketHash;
     kvt.keyDestructor = NULL;   /* the keys are freed below */
@@ -5304,7 +5122,7 @@ static void hybsnapEpochEmitAheadTests(void) {
     kvt.prefetchEntryKey = NULL;
     kvt.prefetchEntryValue = NULL;
     kvstore *ks[1] = { kvstoreCreate(&KvstoreTestType, &kvt, 0, KVSTORE_ALLOCATE_DICTS_ON_DEMAND) };
-    hybsnap_epoch_mode = HYBSNAP_EPOCH_NONE;   /* fork-instant keys without an epoch */
+    server.hybrid_snapshot = 1;   /* fork-instant keys: an earlier save's epoch */
     for (int i = 0; i < HYBSNAP_TEST_BUCKET_KEYS; i++) {
         sds key = sdscatfmt(sdsempty(), "e:%i", i);
         kvobj *kv = kvobjCreate(OBJ_STRING, key, sdsnew("v"), 0);
@@ -5362,7 +5180,6 @@ static void hybsnapEpochEmitAheadTests(void) {
     test_cond("emit-ahead: a second write to the stamped key and an insert into the bucket emit nothing",
               emitted == 1 &&
               sdslen(sv->mstage) == staged && listLength(sv->mq) == msgs && sv->inplace_writes == inplace0 + 2);
-    hybsnapRetiredFree();   /* as at the end of the section */
     serverAssert(hybsnapScanStartThread(sv) == C_OK);
     while (!hybsnapScanIsFinished(sv)) usleep(100);
     hybsnapScanHandleCompletions(sv);
@@ -5392,8 +5209,7 @@ static void hybsnapEpochEmitAheadTests(void) {
     pthread_mutex_destroy(&sv->mq_lock);
     zfree(sv);
     zfree(et);
-    hybsnap_epoch_mode = saved_mode;
-    server.dbnum = saved_dbnum;
+    server.hybrid_snapshot = saved_on;
 }
 
 /* As the save's dispatch: the key's rdb-key-save-delay is due on the thread. */

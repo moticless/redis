@@ -4210,7 +4210,6 @@ standardConfig static_configs[] = {
     createBoolConfig("rdb-del-sync-files", NULL, MODIFIABLE_CONFIG, server.rdb_del_sync_files, 0, NULL, NULL),
     createBoolConfig("hybrid-snapshot", NULL, MODIFIABLE_CONFIG, server.hybrid_snapshot, 0, hybsnapConfigIsValid, hybsnapConfigApply),
     createBoolConfig("hybrid-snapshot-allow-no-arena", NULL, IMMUTABLE_CONFIG | HIDDEN_CONFIG, server.hybrid_snapshot_allow_no_arena, 0, NULL, NULL),
-    createBoolConfig("hybrid-snapshot-epoch-prealloc", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.hybrid_snapshot_epoch_prealloc, 1, NULL, hybsnapEpochConfigApply),
     createBoolConfig("activerehashing", NULL, MODIFIABLE_CONFIG, server.activerehashing, 1, NULL, NULL),
     createBoolConfig("stop-writes-on-bgsave-error", NULL, MODIFIABLE_CONFIG, server.stop_writes_on_bgsave_err, 1, NULL, NULL),
     createBoolConfig("set-proc-title", NULL, IMMUTABLE_CONFIG, server.set_proc_title, 1, NULL, NULL), /* Should setproctitle be used? */
