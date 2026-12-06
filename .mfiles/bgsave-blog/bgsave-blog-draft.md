@@ -115,8 +115,7 @@ fork-instant keys: small values are serialized by the scan thread onto the small
 travel as header copies on the big pipe and the child serializes them from its own snapshot.
 Ahead of the window the main thread emits kv9 and stamps it with the save's epoch before writing
 in place. Keys deleted during the save still reach the file: the snapshot is the fork instant.
-The figure predates the removal of the bucket overlay and still draws one ("dup", "tomb") for
-writes inside the window; such a write now pulls the window back to its bucket or waits for that
+A write inside the window (orange Y) first pulls the window back to its bucket or waits for that
 one bucket.*
 
 **What it buys.**

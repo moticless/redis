@@ -68,7 +68,8 @@ looking, and every new save uses the classic fork child (`hybsnapSaveEligible`),
 arena like any other classic child and reads values wherever they are. A save that is running at
 that moment finishes as hybrid: its child holds the fork instant, and the scan thread reads the
 parent's memory inside the arena or outside it. Like a runtime `hybrid-snapshot no`, the latch
-ends only with a restart. `hybrid_snapshot_arena_full` reports it and a warning is logged once.
+ends only with a restart. Emptying the keyspace later does not clear it either: an empty server
+loses nothing by restarting. `hybrid_snapshot_arena_full` reports it and a warning is logged once.
 
 ## 2. One save, end to end
 
@@ -192,11 +193,9 @@ Ahead of the window an update to kv9, whose epoch (3) is older than the save's, 
 alone on the main thread and stamps it with epoch 7, so the thread skips it; then the write goes in
 place. The emitted record is a serialized small value (yellow D), or a header copy of a big one
 (stream) that the child serializes; the thread forwards it. The child drains the small pipe first.
-
-The figure predates the removal of the bucket overlay and still draws one ("dup", "tomb") for
-writes inside the window. No overlay exists: such a write lowers `hi` to its bucket or waits for
-the thread to finish that one bucket, and is then a write ahead of the window or behind it
-(section 4).*
+A write inside the window (orange Y) first yields: it lowers `hi` to its bucket or waits for the
+thread to finish that one bucket, and is then a write ahead of the window or behind it
+(section 4). The figure's source is `images/hybrid-snapshot-flow.svg`.*
 
 **Replication offset.** The snapshot is point in time at the fork instant, so the offset is the
 one a classic save records before forking; the wire protocol and the RDB format are unchanged, and any
@@ -387,8 +386,8 @@ What a hybrid save holds beyond the dataset, and what bounds it:
 | save epochs | parent, permanent | 4 bytes at the end of every kvobj created while the feature is on; a jemalloc size class step only when the 4 bytes cross one |
 
 The **retained limit**, `hybrid-snapshot-max-retained-bytes` (default 256 MB, 0 unlimited), covers the
-bytes the main thread has queued and the thread has not yet handed to its own queues (the name
-dates from the overlay, which also retained fork-instant originals). `hybsnapSaveCron` aborts the hybrid save when it is exceeded (`hybrid_snapshot_retained_limit_aborts`).
+bytes the main thread retains for the child: the records it has queued and the thread has not yet
+handed to its own queues, and the buffer it is filling. `hybsnapSaveCron` aborts the hybrid save when it is exceeded (`hybrid_snapshot_retained_limit_aborts`).
 A save to a file (RDB or AOF base) is not reported as failed: the same save runs once more as the
 classic fork child (`hybrid_snapshot_retained_limit_fallbacks`), which holds nothing in the parent and pays
 copy-on-write instead; the save after it is hybrid again. A transfer to sockets ends, and its
