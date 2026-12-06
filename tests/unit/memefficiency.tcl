@@ -238,9 +238,23 @@ run_solo {defrag} {
     # interleaving keys with them cannot arise (the ratio stays near 1.0).
     # Those tests run with the feature switched off at runtime (values
     # allocated afterwards live in the default arena); tests that fragment the
-    # keyspace itself run with it on, which is the interesting case.
+    # keyspace itself run with it on, which is the interesting case. On is a
+    # startup choice: back on is a restart, which loads the AOF. A test may
+    # have turned the AOF off, so it is first made the dataset as it is now.
     proc defrag_hybrid_arena {mode} {
-        if {$::defrag_hybrid_started eq "yes"} { r config set hybrid-snapshot [expr {$mode eq "on" ? "yes" : "no"}] }
+        if {$::defrag_hybrid_started ne "yes"} return
+        set now [lindex [r config get hybrid-snapshot] 1]
+        if {$mode eq "off" && $now eq "yes"} { r config set hybrid-snapshot no }
+        if {$mode eq "on" && $now eq "no"} {
+            set aof [lindex [r config get appendonly] 1]
+            if {$aof eq "yes"} { r bgrewriteaof } else { r config set appendonly yes }
+            waitForBgrewriteaof r
+            restart_server 0 true false
+            wait_for_condition 100 100 {![catch {r set __defrag_restart 1}]} else { fail "server not writable after the restart" }
+            r del __defrag_restart
+            r config set appendonly $aof
+            r config set lookahead 1
+        }
     }
 
     proc test_active_defrag {type} {

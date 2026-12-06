@@ -36,6 +36,9 @@
  *
  * - Ownership is an address test (zmalloc_in_hybrid_arena): zfree() and
  *   zrealloc() keep an arena block there; sds, listpack, dict never know.
+ * - A full arena (its range used up, no free block of the size) is not an
+ *   error: the request gets a default-arena block, forkable like any other,
+ *   and placement goes off until restart (zmalloc_hybrid_arena_is_full).
  * - New arena allocations come only from zmalloc_hybrid*(), and only while
  *   hybrid-snapshot is on (zmalloc_hybrid_arena_enabled); off, plain zmalloc().
  * - DONTFORK is a flag on the mapping; the extent hooks never unmap or remap:
@@ -187,7 +190,7 @@ void zfree_with_flags(void *ptr, int flags);
  * them. Cold callers use zmalloc_hybrid_arena_range(). */
 extern char *zmalloc_hybrid_arena_lo;    /* [lo, hi) reserved range; both NULL when unavailable. */
 extern char *zmalloc_hybrid_arena_hi;
-extern int zmalloc_hybrid_arena_active;  /* 1 while NEW HYBSNAP_NOFORK requests go to the arena (hybrid-snapshot on) */
+extern int zmalloc_hybrid_arena_active;  /* 1 while NEW HYBSNAP_NOFORK requests go to the arena: on, and not found full */
 /* hi is NULL while there is no arena: the first compare decides. */
 static inline int zmalloc_in_hybrid_arena(const void *p) {
     return (const char *)p < zmalloc_hybrid_arena_hi && (const char *)p >= zmalloc_hybrid_arena_lo;
@@ -219,6 +222,8 @@ void *zrealloc_hybrid(void *ptr, size_t size);   /* zrealloc, which keeps an are
 __attribute__((malloc)) void *zmalloc_hybrid_arena_no_tcache(size_t size);
 void *ztrycalloc_hybrid(size_t size);           /* NULL on OOM */
 void zmalloc_hybrid_arena_va_stats(size_t *reserved, size_t *used);
+int zmalloc_hybrid_arena_is_full(void);                 /* latched until restart: a request found the arena full */
+void zmalloc_hybrid_arena_set_va_limit(size_t bytes);   /* test aid: no new extent past 'bytes' (0: whole range, latch cleared) */
 /* Allocate 'size' bytes in the same arena as 'like' (default or HYBSNAP_NOFORK),
  * for containers that replace a buffer instead of reallocating it in place. */
 static inline void *zmalloc_usable_like(const void *like, size_t size, size_t *usable) {
@@ -238,6 +243,8 @@ static inline void *zmalloc_usable_like(const void *like, size_t size, size_t *u
 #define ztrycalloc_hybrid(size) ztrycalloc(size)
 static inline int zmalloc_hybrid_arena_enabled(void) { return 0; }
 static inline unsigned zmalloc_hybrid_arena_index(void) { return UINT_MAX; }
+static inline int zmalloc_hybrid_arena_is_full(void) { return 0; }
+static inline void zmalloc_hybrid_arena_set_va_limit(size_t bytes) { (void)bytes; }
 void zmalloc_hybrid_arena_set_active(int active);   /* no-op stubs in zmalloc.c: nothing to gate, no arena tcache to flush */
 void zmalloc_hybrid_arena_tcache_flush(void);
 #endif

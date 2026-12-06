@@ -47,14 +47,28 @@ their class says they should be.
 the extent hooks on allocation and recommit. Allocation goes through `zmalloc_hybrid*` with
 `MALLOCX_ARENA` and a per-thread explicit tcache; `zfree()` and `zrealloc()` recognise arena
 blocks by address range, so no caller needs to know the class to free. The arena exists whenever
-the platform supports it (64-bit Linux, jemalloc) so the switch can change at runtime; while
-`hybrid-snapshot` is off it is forkable and nothing new is placed in it. Without an arena (other
-platforms, `MALLOC=libc`) `hybrid-snapshot yes` is refused: `CONFIG SET` returns an error, and at
-startup the server logs a warning and runs with it off. The hidden `hybrid-snapshot-allow-no-arena
+the platform supports it (64-bit Linux, jemalloc); while `hybrid-snapshot` is off it is forkable
+and nothing new is placed in it. The feature is turned on at startup only, so the keyspace is
+placed and stamped for it from the first key. At runtime `CONFIG SET hybrid-snapshot no` turns it
+off, and it stays off until restart: `CONFIG SET hybrid-snapshot yes` returns an error. Without
+an arena (other platforms, `MALLOC=libc`) `hybrid-snapshot yes` at startup logs a warning and the
+server runs with it off. The hidden `hybrid-snapshot-allow-no-arena
 yes` (startup only, set by the test suite's default configuration) lifts the refusal: the hybrid
 then runs with the class as a pure size decision and the child mapping everything, so it has no
 memory benefit. It exists so that sanitizer builds, which use libc malloc, exercise the scan thread
 and the window.
+
+**A full arena.** The range is 16 TB, or less when that much cannot be reserved (4 TB, 1 TB,
+256 GB, 64 GB; the startup log names the size), and address space taken from it is never returned
+to the OS. When a request finds no room (the range is used up and the arena holds no free block
+of the size) it gets default-arena memory instead: `zmalloc_hybrid*()`, the defrag request, and
+`zrealloc()` of an arena block, which then moves out. That first request latches the arena as
+full until restart: placement goes off, so later requests take the default arena without
+looking, and every new save uses the classic fork child (`hybsnapSaveEligible`), which maps the
+arena like any other classic child and reads values wherever they are. A save that is running at
+that moment finishes as hybrid: its child holds the fork instant, and the scan thread reads the
+parent's memory inside the arena or outside it. Like a runtime `hybrid-snapshot no`, the latch
+ends only with a restart. `hybrid_snapshot_arena_full` reports it and a warning is logged once.
 
 ## 2. One save, end to end
 
@@ -422,7 +436,7 @@ copy-on-write on the arena.
 | BACKUP | through BGREWRITEAOF | |
 | `RedisModule_Fork`, Lua debugger fork | classic child, arena flipped | |
 | `RedisModule_ForkWithFlags` with `REDISMODULE_FORK_NO_KEYSPACE` | module child forked like the hybrid child: arena not flipped, its range reserved in the child, keyspace APIs refused there | for module children that work on module memory only, such as a search index GC; see section 9 |
-| `CONFIG SET hybrid-snapshot` | flips the arena | refused while any child or hybrid save runs |
+| `CONFIG SET hybrid-snapshot no` | makes the arena forkable, stops placement | refused while any child or hybrid save runs; `yes` is refused at runtime (startup only) |
 
 Mutual exclusion is the existing one-child rule. A BGSAVE issued while a classic child runs is
 scheduled and starts, on the hybrid path, after the flip back.
@@ -449,7 +463,7 @@ What happens when something else touches the keyspace or the child during a hybr
 | SHUTDOWN | kills the child; the hybrid abort runs through `killRDBChild` | yes |
 | child killed or crashed | the done handler aborts the scan, joins the thread, releases every state; the previous dump is untouched; a child crash report skips the keyspace sections it cannot read | yes |
 | retained limit exceeded | the hybrid save is aborted; a save to a file runs again as the classic child, a transfer to sockets fails | hybrid-specific |
-| `CONFIG SET hybrid-snapshot` | refused while a child or save runs | hybrid-specific |
+| `CONFIG SET hybrid-snapshot no` | refused while a child or save runs | hybrid-specific |
 
 ## 8. Atomic slot migration
 
@@ -552,7 +566,7 @@ the single-child rule applies as for any fork.
 
 | config | default | meaning |
 |---|---|---|
-| `hybrid-snapshot` | no | the switch; runtime, refused while a child or save runs |
+| `hybrid-snapshot` | no | the switch; on at startup only; off also at runtime (refused while a child or save runs), then off until restart |
 | `hybrid-snapshot-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values, at most 64 KB; affects values placed from then on |
 | `hybrid-snapshot-max-retained-bytes` | 256mb | the retained limit over the bytes the main thread has queued for the child; 0 unlimited |
 | `hybrid-snapshot-max-queued-bytes` | 100mb | the bound over the scan thread's two queues (passed by at most one bucket's output); 0 unbounded |
@@ -565,6 +579,7 @@ the single-child rule applies as for any fork.
 | `allocator_allocated_hybrid_arena`, `allocator_active_hybrid_arena`, `allocator_resident_hybrid_arena`, `allocator_frag_bytes_hybrid_arena` | jemalloc statistics of the arena; forkable memory is the process total minus these |
 | `hybrid_snapshot_arena_available` | 1 when the arena exists |
 | `hybrid_snapshot_arena_forkable` | 1 while a classic child has it mapped |
+| `hybrid_snapshot_arena_full` | 1 once a request found the arena full: until restart new memory is forkable and saves use the classic fork child |
 
 **INFO persistence**: what an operator watches.
 
@@ -609,7 +624,8 @@ status fields are the classic ones.
 
 **DEBUG**: `HYBRID-SNAPSHOT STATS` (above), `HYBRID-SNAPSHOT PLACEMENT [dbid]` (placement statistics of the keyspace, arena versus class),
 `HYBRID-SNAPSHOT DRIFT [dbid]` (up to 50 keys whose placement disagrees with their class),
-`HYBRID-SNAPSHOT WINDOW-BUCKETS [n]` (get or set the window size `W`, buckets per write section; tests).
+`HYBRID-SNAPSHOT WINDOW-BUCKETS [n]` (get or set the window size `W`, buckets per write section; tests),
+`HYBRID-SNAPSHOT ARENA-LIMIT bytes` (the arena takes no new address space past `bytes` of its range; tests of a full arena).
 
 **Log lines** worth knowing: `Hybrid background saving started by pid ... (scan thread streams to
 the child)`, `Hybrid AOF rewrite started ...`, `Hybrid snapshot done, N HYBSNAP_FORK keys serialized by
@@ -617,7 +633,7 @@ the child`, `Hybrid snapshot: ... past hybrid-snapshot-max-retained-bytes ...: a
 `Hybrid snapshot: scan aborted, keyspace unfrozen`, `Hybrid snapshot: db N flushed during the
 save, its keyspace stays with the save`, `Hybrid snapshot: falling back to the fork child, module
 '...' has not declared ...`, `Hybrid arena made forkable for a ... child` and `... back to
-MADV_DONTFORK`.
+MADV_DONTFORK`, `Hybrid snapshot: the hybrid arena is full (...)`.
 
 **Unit tests**: `redis-server test hybrid_snapshot` (scan, placement, window, store hooks, references),
 `tests/unit/hybrid_snapshot.tcl` (the harness race workload, every entry point, every interaction above).

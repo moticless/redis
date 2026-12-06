@@ -450,6 +450,10 @@ static int hybsnapArenaAllowsFeature(void) {
     return hybsnapArenaExists() || server.hybrid_snapshot_allow_no_arena;
 }
 
+/* -1 while the config file is read. From hybsnapArenaInit() on: 1 while the
+ * feature is on as started, 0 once it started off or was switched off. */
+static int hybsnap_on = -1;
+
 /* Startup, no arena: the feature has nothing to gain without it, so it is
  * turned off unless the tests asked for it. */
 static void hybsnapArenaMissing(void) {
@@ -457,6 +461,7 @@ static void hybsnapArenaMissing(void) {
         serverLog(LL_WARNING, "hybrid-snapshot yes is ignored: there is no hybrid arena, saves use the classic fork child.");
         server.hybrid_snapshot = 0;
     }
+    hybsnap_on = server.hybrid_snapshot;
     hybsnapEpochModeUpdate();
 }
 
@@ -469,6 +474,7 @@ void hybsnapArenaInit(void) {
         hybsnapArenaMissing();
         return;
     }
+    hybsnap_on = server.hybrid_snapshot;
     zmalloc_hybrid_arena_set_active(server.hybrid_snapshot);       /* new headers, tables and values go there only when on */
     if (!server.hybrid_snapshot) hybsnapArenaSetForkable(1);   /* nothing is placed in it; classic forks map it */
     serverLog(LL_NOTICE, "Hybrid arena created (jemalloc arena %u, %zu GB of address space reserved, "
@@ -580,38 +586,37 @@ void hybsnapChildNoKeyspaceInit(void) {
 #endif
 }
 
-/* CONFIG SET hybrid-snapshot apply hook: flips the arena, refuses mid-save.
- * Without the hybrid arena the feature is refused: the mechanics would run
- * but with no copy-on-write benefit. The tests lift that with
- * hybrid-snapshot-allow-no-arena, which is how sanitizer builds (libc malloc)
- * exercise the scan thread and the window. Switching is O(1): the arena is
- * flipped forkable when off, and values allocated meanwhile simply live in
- * the default allocator. */
+/* hybrid-snapshot, before the value is set. On is a startup choice: the
+ * keyspace is placed and stamped for it from the first key. At runtime the
+ * feature can only be turned off; a rollback of that, before it is applied, passes. */
+int hybsnapConfigIsValid(int val, const char **err) {
+    if (!val || hybsnap_on != 0) return 1;
+    *err = hybsnapArenaAllowsFeature() ? "hybrid-snapshot can be turned on only at startup; at runtime it can be turned off" :
+                                         "hybrid-snapshot needs the hybrid arena (64-bit Linux with jemalloc)";
+    return 0;
+}
+
+/* CONFIG SET hybrid-snapshot no, applied: refused mid-save. O(1): the arena is
+ * flipped forkable, values allocated from here on live in the default allocator.
+ * Still on here: a failed CONFIG SET was rolled back before the switch. */
 int hybsnapConfigApply(const char **err) {
-    if (server.hybrid_snapshot && !hybsnapArenaAllowsFeature()) {
-        *err = "hybrid-snapshot needs the hybrid arena (64-bit Linux with jemalloc)";
-        return 0;
-    }
-    if (server.loading) {   /* applied again by the startup path */
-        hybsnapEpochModeUpdate();
-        return 1;
-    }
+    if (server.hybrid_snapshot) return 1;
     if (hasActiveChildProcess() || hybsnapSaveIsInProgress() || ldbPendingChildren()) {
         *err = "hybrid-snapshot cannot change while a save, rewrite, module fork or debugger child is running";
         return 0;
     }
     if (hybsnapArenaExists()) {
-        /* On: children stop mapping the arena; off: they must map it. Values
-         * placed so far stay where they are, the switch itself is O(1). */
-        if (!hybsnapArenaSetForkable(!server.hybrid_snapshot)) {
+        /* Children must map the arena from here on. Values placed so far stay where they are. */
+        if (!hybsnapArenaSetForkable(1)) {
             *err = "Hybrid arena: madvise failed, see the server log";
             return 0;
         }
-        zmalloc_hybrid_arena_set_active(server.hybrid_snapshot);
+        zmalloc_hybrid_arena_set_active(0);
         hybsnap_arena_fallback = 0;
     }
+    hybsnap_on = 0;
     hybsnapEpochModeUpdate();
-    serverLog(LL_NOTICE, "Hybrid snapshot switched %s at runtime%s", server.hybrid_snapshot ? "on" : "off",
+    serverLog(LL_NOTICE, "Hybrid snapshot switched off at runtime%s",
               hybsnapArenaExists() ? "" : " (no hybrid arena: test configuration)");
     return 1;
 }
@@ -635,6 +640,17 @@ static size_t hybsnapArenaVaUsed(void) {
 #else
     return 0;
 #endif
+}
+
+/* serverCron: the arena was found full (zmalloc.h). Said once: the latch
+ * holds until restart. A save running at that moment finishes as it is. */
+void hybsnapArenaCron(void) {
+    static int logged = 0;
+    if (logged || !zmalloc_hybrid_arena_is_full()) return;
+    logged = 1;
+    serverLog(LL_WARNING, "Hybrid snapshot: the hybrid arena is full (%zu of %zu bytes of its address range used). "
+                          "Until restart new memory is forkable and saves use the classic fork child.",
+              hybsnapArenaVaUsed(), hybsnapArenaVaReserved());
 }
 
 
@@ -2092,7 +2108,8 @@ sds hybsnapInfoMemory(sds info) {
         "allocator_resident_hybrid_arena:%zu\r\n", server.cron_malloc_stats.hybrid_arena_resident,
         "allocator_frag_bytes_hybrid_arena:%zu\r\n", server.cron_malloc_stats.hybrid_arena_frag_smallbins_bytes,
         "hybrid_snapshot_arena_available:%d\r\n", hybsnapArenaExists(),
-        "hybrid_snapshot_arena_forkable:%d\r\n", hybsnapArenaIsForkable()));
+        "hybrid_snapshot_arena_forkable:%d\r\n", hybsnapArenaIsForkable(),
+        "hybrid_snapshot_arena_full:%d\r\n", zmalloc_hybrid_arena_is_full()));
 }
 
 /* current_save_keys_processed during a hybrid save: the child sees only the
@@ -2192,7 +2209,7 @@ static redisDb *hybsnapDebugDbArg(client *c) {
     return &server.db[dbid];
 }
 
-/* DEBUG HYBRID-SNAPSHOT PLACEMENT [dbid] | DRIFT [dbid] | WINDOW-BUCKETS [n] | STATS.
+/* DEBUG HYBRID-SNAPSHOT PLACEMENT [dbid] | DRIFT [dbid] | WINDOW-BUCKETS [n] | ARENA-LIMIT bytes | STATS.
  * Returns 1 when the command was DEBUG HYBRID-SNAPSHOT (and replied), 0 otherwise. */
 int hybsnapDebugCommand(client *c) {
     if (strcasecmp(c->argv[1]->ptr, "hybrid-snapshot")) return 0;
@@ -2229,6 +2246,17 @@ int hybsnapDebugCommand(client *c) {
     if (!strcasecmp(sub, "drift")) {
         redisDb *db = hybsnapDebugDbArg(c);
         if (db) hybsnapPlacementDriftReply(c, db, 50);
+        return 1;
+    }
+    if (!strcasecmp(sub, "arena-limit") && c->argc == 4) {
+        long long n;
+        if (getLongLongFromObjectOrReply(c, c->argv[3], &n, NULL) != C_OK) return 1;
+        if (n <= 0 || !hybsnapArenaExists()) {
+            addReplyError(c, "Out of range, or no hybrid arena");
+            return 1;
+        }
+        zmalloc_hybrid_arena_set_va_limit((size_t)n);
+        addReply(c, shared.ok);
         return 1;
     }
     if (!strcasecmp(sub, "window-buckets")) {
@@ -3636,6 +3664,8 @@ int hybsnapStartRewriteAofBackground(void) {
 int hybsnapSaveEligible(hybsnapSaveKind kind, int req) {
     if (hybsnapTakeClassicFallback(kind)) return 0;
     if (!hybsnapIsEnabled()) return 0;
+    /* Found full: values may sit outside the arena by now, the classic child reads them all. */
+    if (zmalloc_hybrid_arena_is_full()) return 0;
     /* A functions-only transfer has no keyspace content for the scan thread;
      * the classic child serves it (redisFork maps the arena). A slot snapshot
      * (atomic slot migration) is a hybrid save over the migrating slots. */
@@ -4544,6 +4574,87 @@ static void hybsnapScanTests(int accurate) {
 }
 
 /* ---- Placement / range-aware allocator tests ---- */
+/* Take blocks of 'size' from the arena until it has none left of that size.
+ * They stay in 'held'; the request that found it full latched the arena. */
+static int hybsnapTestFillArena(size_t size, void **held, int n, int cap) {
+    for (;;) {
+        void *p = zmalloc_hybrid(size);
+        if (!zmalloc_in_hybrid_arena(p)) {
+            zfree(p);
+            return n;
+        }
+        serverAssert(n < cap);
+        held[n++] = p;
+    }
+}
+
+/* Clear the latch (test aid) and open placement again; the arena still gets
+ * no new address space. */
+static void hybsnapTestArenaReopen(void) {
+    zmalloc_hybrid_arena_set_va_limit(0);
+    zmalloc_hybrid_arena_set_active(1);
+    zmalloc_hybrid_arena_set_va_limit(1);
+}
+
+/* A full arena (zmalloc.h): the request gets forkable memory and placement is
+ * latched off. Every entry point is tried on an arena reopened for it. */
+static void hybsnapArenaFullTests(void) {
+    enum { cap = 4096, big = 8 << 20 };
+    void **held = zmalloc(sizeof(void *) * cap);
+    int was_active = zmalloc_hybrid_arena_enabled();
+    char *small = zmalloc_hybrid(64);   /* taken while the arena has room */
+    memset(small, 's', 64);
+
+    /* No new address space; use up the large free blocks the arena holds. */
+    zmalloc_hybrid_arena_set_va_limit(1);
+    int n = hybsnapTestFillArena(big, held, 0, cap);
+    test_cond("full arena: the request that finds it full is served outside it, the arena is latched",
+              zmalloc_hybrid_arena_is_full() && !zmalloc_hybrid_arena_enabled());
+    zmalloc_hybrid_arena_set_active(1);
+    void *q = zmalloc_hybrid(100);
+    test_cond("full arena: the latch holds, placement cannot be turned on again",
+              !zmalloc_hybrid_arena_enabled() && !zmalloc_in_hybrid_arena(q));
+    zfree(q);
+
+    hybsnapTestArenaReopen();
+    char *z = zcalloc_hybrid(big);
+    test_cond("full arena: zcalloc_hybrid() gives zeroed memory outside the arena",
+              !zmalloc_in_hybrid_arena(z) && z[0] == 0 && z[big - 1] == 0 && zmalloc_hybrid_arena_is_full());
+    zfree(z);
+
+    hybsnapTestArenaReopen();
+    void *t = ztrycalloc_hybrid(big);
+    test_cond("full arena: ztrycalloc_hybrid() gives memory outside the arena",
+              t != NULL && !zmalloc_in_hybrid_arena(t) && zmalloc_hybrid_arena_is_full());
+    zfree(t);
+
+#if defined(HAVE_HYBRID_ARENA) && defined(HAVE_DEFRAG)
+    hybsnapTestArenaReopen();
+    void *d = zmalloc_hybrid_arena_no_tcache(big);
+    test_cond("full arena: the defrag request gets memory outside the arena",
+              !zmalloc_in_hybrid_arena(d) && zmalloc_hybrid_arena_is_full());
+    zfree_no_tcache(d);
+#endif
+
+    /* realloc of an arena block that cannot grow there. */
+    hybsnapTestArenaReopen();
+    size_t used = zmalloc_used_memory(), old_usable = zmalloc_size(small);
+    small = zrealloc(small, big);
+    test_cond("full arena: zrealloc() moves the block out, content and used memory right",
+              !zmalloc_in_hybrid_arena(small) && small[0] == 's' && small[63] == 's' && zmalloc_hybrid_arena_is_full() &&
+              zmalloc_used_memory() == used - old_usable + zmalloc_size(small));
+    zfree(small);
+
+    /* The test aid clears the latch: the tests go on with a working arena. */
+    zmalloc_hybrid_arena_set_va_limit(0);
+    zmalloc_hybrid_arena_set_active(was_active);
+    for (int i = 0; i < n; i++) zfree(held[i]);
+    zfree(held);
+    void *r = zmalloc_hybrid(100);
+    test_cond("room again: requests go to the arena", !zmalloc_hybrid_arena_is_full() && (!was_active || zmalloc_in_hybrid_arena(r)));
+    zfree(r);
+}
+
 static void hybsnapPlacementTests(void) {
     if (!hybsnapArenaExists()) return;
     server.hybrid_snapshot_small_max_bytes = 4096;
@@ -4741,6 +4852,7 @@ static void hybsnapPlacementTests(void) {
         kvstoreRelease(ks);
         kvstoreRelease(kp);
     }
+    hybsnapArenaFullTests();
 }
 
 /* ---- Store hook tests (kvstore level: entries are plain C strings) ---- */

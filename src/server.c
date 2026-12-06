@@ -1830,6 +1830,7 @@ int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
      * an idle keyspace or an active-defrag pass (tcache bypassed) does not
      * leave slabs pinned by the explicit tcache (see zmalloc.c). */
     run_with_period(1000) zmalloc_hybrid_arena_tcache_flush();
+    run_with_period(1000) hybsnapArenaCron();
 
     run_with_period(1000) {
         if ((server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) &&

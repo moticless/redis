@@ -168,10 +168,12 @@ int hybsnapStartSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rd
 int hybsnapStartSaveToSlavesSockets(int req, rdbSaveInfo *rsi);
 int hybsnapStartRewriteAofBackground(void);
 
+int hybsnapConfigIsValid(int val, const char **err);
 int hybsnapConfigApply(const char **err);
 int hybsnapEpochConfigApply(const char **err);
 
 int hybsnapIsEnabled(void);
+void hybsnapArenaCron(void);    /* serverCron: says once that the arena was found full */
 
 int hybsnapSaveIsInProgress(void);
 

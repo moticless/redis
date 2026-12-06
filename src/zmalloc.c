@@ -371,6 +371,8 @@ static inline void zfree_with_size_and_flags(void *ptr, size_t size, int flags) 
 char *zmalloc_hybrid_arena_lo = NULL;
 char *zmalloc_hybrid_arena_hi = NULL;
 static char *hybrid_arena_bump = NULL;               /* atomic bump pointer inside [lo,hi) */
+static char *hybrid_arena_limit = NULL;              /* no extent past it: hi, or lower (a test aid) */
+static int hybrid_arena_full = 0;                    /* latched: a request found the arena full (atomic) */
 static unsigned zmalloc_hybrid_arena = UINT_MAX;     /* jemalloc arena index; zmalloc_hybrid_arena_index() */
 int zmalloc_hybrid_arena_active = 0;                 /* placement gate, see zmalloc.h */
 static extent_hooks_t *hybrid_arena_default_hooks = NULL;
@@ -392,7 +394,8 @@ static void *hybridArenaExtentAlloc(extent_hooks_t *hooks, void *new_addr, size_
         aligned = (char *)(((uintptr_t)cur + alignment - 1) & ~((uintptr_t)alignment - 1));
         if (new_addr != NULL && (char *)new_addr != aligned) return NULL;
         next = aligned + size;
-        if (next < aligned || next > zmalloc_hybrid_arena_hi) return NULL;   /* reservation exhausted */
+        if (next < aligned || next > __atomic_load_n(&hybrid_arena_limit, __ATOMIC_RELAXED))
+            return NULL;   /* range used up: the caller falls back to the default arena */
     } while (!__atomic_compare_exchange_n(&hybrid_arena_bump, &cur, next, 0,
                                           __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
     if (mprotect(aligned, size, PROT_READ | PROT_WRITE) != 0) return NULL;
@@ -442,6 +445,7 @@ static int hybridArenaReserve(void) {
         }
         zmalloc_hybrid_arena_lo = p;
         zmalloc_hybrid_arena_hi = (char *)p + sizes[i];
+        hybrid_arena_limit = zmalloc_hybrid_arena_hi;
         hybrid_arena_bump = p;
         return 1;
     }
@@ -477,14 +481,16 @@ int zmalloc_hybrid_arena_init(void) {
     sz = sizeof(arena);
     if (je_mallctl("experimental.arenas_create_ext", &arena, &sz, &cfg, sizeof(cfg)) != 0) {
         munmap(zmalloc_hybrid_arena_lo, zmalloc_hybrid_arena_hi - zmalloc_hybrid_arena_lo);
-        zmalloc_hybrid_arena_lo = zmalloc_hybrid_arena_hi = hybrid_arena_bump = NULL;
+        zmalloc_hybrid_arena_lo = zmalloc_hybrid_arena_hi = hybrid_arena_bump = hybrid_arena_limit = NULL;
         return 0;
     }
     zmalloc_hybrid_arena = arena;
     return 1;
 }
 
-void zmalloc_hybrid_arena_set_active(int active) { zmalloc_hybrid_arena_active = (zmalloc_hybrid_arena != UINT_MAX) && active; }
+void zmalloc_hybrid_arena_set_active(int active) {
+    zmalloc_hybrid_arena_active = (zmalloc_hybrid_arena != UINT_MAX) && active && !zmalloc_hybrid_arena_is_full();
+}
 
 /* Flip the whole reserved range between MADV_DONTFORK (children never map it)
  * and MADV_DOFORK (a classic fork child sees it, at copy-on-write cost). The
@@ -507,6 +513,21 @@ unsigned zmalloc_hybrid_arena_index(void) { return zmalloc_hybrid_arena; }
 void zmalloc_hybrid_arena_va_stats(size_t *reserved, size_t *used) {
     if (reserved) *reserved = zmalloc_hybrid_arena_hi - zmalloc_hybrid_arena_lo;
     if (used) *used = __atomic_load_n(&hybrid_arena_bump, __ATOMIC_RELAXED) - zmalloc_hybrid_arena_lo;
+}
+
+/* 1 once a request found the arena full. Latched until restart: placement
+ * stays off, zmalloc_hybrid_arena_set_active() cannot turn it back on. */
+int zmalloc_hybrid_arena_is_full(void) { return __atomic_load_n(&hybrid_arena_full, __ATOMIC_RELAXED); }
+
+/* Test aid: the arena takes no new extent past 'bytes' of its range. Memory
+ * it already holds stays usable. 0: the whole range again, and the latch is
+ * cleared (the C unit tests go on with a working arena). */
+void zmalloc_hybrid_arena_set_va_limit(size_t bytes) {
+    if (zmalloc_hybrid_arena_lo == NULL) return;
+    size_t len = zmalloc_hybrid_arena_hi - zmalloc_hybrid_arena_lo;
+    if (bytes == 0) __atomic_store_n(&hybrid_arena_full, 0, __ATOMIC_RELAXED);
+    if (bytes == 0 || bytes > len) bytes = len;
+    __atomic_store_n(&hybrid_arena_limit, zmalloc_hybrid_arena_lo + bytes, __ATOMIC_RELAXED);
 }
 
 int zmalloc_hybrid_arena_range(void **lo, size_t *len) {
@@ -537,14 +558,37 @@ static inline int hybridArenaFlags(void) {
     return flags;
 }
 
+/* An arena block, or NULL when the arena has no room: its address range is
+ * used up and it holds no free block of this size. */
+static inline void *hybridArenaTryAlloc(size_t size, int flags) {
+    if (size >= SIZE_MAX/2) return NULL;
+    void *ptr = mallocx(MALLOC_MIN_SIZE(size), flags);
+    if (ptr) update_zmalloc_stat_alloc(zmalloc_size(ptr));
+    return ptr;
+}
+
+/* A request found the arena full: latched, placement goes off for good and
+ * later requests take the default arena without looking. */
+static inline void hybridArenaFoundFull(void) {
+    __atomic_store_n(&hybrid_arena_full, 1, __ATOMIC_RELAXED);
+    zmalloc_hybrid_arena_active = 0;
+}
+
 /* Slow halves of the inline entry points in zmalloc.h: only reached when the
- * arena exists. */
+ * arena exists. A full arena is not an error: the block comes from the
+ * default arena, forkable like any other, and is never taken for an arena block. */
 void *zmalloc_hybrid_slow(size_t size) {
-    return zmalloc_with_flags(MALLOC_MIN_SIZE(size), hybridArenaFlags());
+    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags());
+    if (likely(ptr != NULL)) return ptr;
+    hybridArenaFoundFull();
+    return zmalloc(size);
 }
 
 void *zcalloc_hybrid_slow(size_t size) {
-    return zmalloc_with_flags(MALLOC_MIN_SIZE(size), hybridArenaFlags() | MALLOCX_ZERO);
+    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags() | MALLOCX_ZERO);
+    if (likely(ptr != NULL)) return ptr;
+    hybridArenaFoundFull();
+    return zcalloc(size);
 }
 
 void *zmalloc_hybrid_usable_slow(size_t size, size_t *usable) {
@@ -555,31 +599,41 @@ void *zmalloc_hybrid_usable_slow(size_t size, size_t *usable) {
 
 void *zrealloc_hybrid(void *ptr, size_t size) {
     if (ptr == NULL) return zmalloc_hybrid(size);
-    return zrealloc(ptr, size);   /* range-aware: an arena pointer stays in the arena */
+    return zrealloc(ptr, size);   /* range-aware: an arena pointer stays in the arena while it has room */
 }
 
 void *ztrycalloc_hybrid(size_t size) {
     if (!zmalloc_hybrid_arena_enabled()) return ztrycalloc(size);
-    if (size >= SIZE_MAX/2) return NULL;
-    void *ptr = mallocx(MALLOC_MIN_SIZE(size), hybridArenaFlags() | MALLOCX_ZERO);
-    if (ptr) update_zmalloc_stat_alloc(zmalloc_size(ptr));
-    return ptr;
+    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags() | MALLOCX_ZERO);
+    if (likely(ptr != NULL)) return ptr;
+    hybridArenaFoundFull();
+    return ztrycalloc(size);
 }
 
 /* For defrag: bypass the thread cache so a freed block cannot be handed back. */
 void *zmalloc_hybrid_arena_no_tcache(size_t size) {
     if (zmalloc_hybrid_arena == UINT_MAX) return zmalloc(size);
-    return zmalloc_with_flags(MALLOC_MIN_SIZE(size), MALLOCX_ARENA(zmalloc_hybrid_arena) | MALLOCX_TCACHE_NONE);
+    void *ptr = hybridArenaTryAlloc(size, MALLOCX_ARENA(zmalloc_hybrid_arena) | MALLOCX_TCACHE_NONE);
+    if (likely(ptr != NULL)) return ptr;
+    hybridArenaFoundFull();
+    return zmalloc_with_flags(MALLOC_MIN_SIZE(size), MALLOCX_TCACHE_NONE);
 }
 
-/* Realloc of an arena pointer: stays in the arena. */
+/* Realloc of an arena pointer: stays in the arena while the arena has room,
+ * otherwise the block moves to the default arena. */
 static inline void *hybridArenaRealloc(void *ptr, size_t size, size_t *usable, size_t *old_usable) {
     size_t oldsize = zmalloc_size(ptr);
     void *newptr = rallocx(ptr, size, hybridArenaFlags());
-    if (newptr == NULL) {
-        if (usable) *usable = 0;
-        if (old_usable) *old_usable = oldsize;
-        return NULL;
+    if (unlikely(newptr == NULL)) {
+        newptr = mallocx(size, 0);
+        if (newptr == NULL) {
+            if (usable) *usable = 0;
+            if (old_usable) *old_usable = oldsize;
+            return NULL;
+        }
+        hybridArenaFoundFull();
+        memcpy(newptr, ptr, oldsize < size ? oldsize : size);
+        dallocx(ptr, hybridArenaFlags());
     }
     update_zmalloc_stat_free(oldsize);
     size = zmalloc_size(newptr);
