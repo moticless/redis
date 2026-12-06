@@ -31,25 +31,39 @@ no memory, where a fork-based save adds a large share of the dataset.
 But once the kernel stops doing the snapshotting, every guarantee it gave for free has to be
 re-earned in user space:
 
-- **Writers wait.** A key must be serialized atomically. Valkey copies before a write only plain
-  strings of at most 512 bytes, from a 1 MB budget per save; a write to anything else that the
-  scan has not reached blocks the client until the save thread has serialized the key.
-- **Big keys.** For a key of a million elements, such as a leaderboard or a secondary index,
-  that wait is the whole serialization: writers to it sit blocked for seconds, and the server falls behind the offered write rate for the length
-  of the save. A script that did not declare its keys cannot be blocked that way and stalls the
-  whole server instead.
-- **Anything that stalls the save thread stalls the writers behind it**: an fsync on a slow disk,
-  or a replica that stops reading during a full sync (up to `repl-timeout`). The fork child has
-  the same waits, and nobody is waiting on it.
-- **The main thread pays.** The snapshot cut, the pre-write copies and the coordination and 
-  iteration move to the main thread, which costs CPU there, write latency, and a longer save.
-- **Modules.** `rdb_save` now runs on a thread while the module's commands keep mutating its
-  values, so every loaded module must certify thread safety and handle a key open that fails
-  because the saver holds the key. One module that has not opted in sends every save back to
-  fork().
+- **Stalled writes behind large keys**: Serializing a large value can take seconds or more, 
+  blocking both writers to that key and clients waiting for other keys queued behind it. One   
+  large key will therefore delay every write that follows and depends on the snapshot thread’s 
+  progress, reducing the server’s ability to keep up with incoming writes.
+- **Blocked writes even to small collections**: Valkey’s cloning shortcut covers only eligible 
+  strings whose combined key and value size is at most 512 bytes, within a 1 MB pool. Writes 
+  to other values still pending serialization can block—even small hashes, lists, and sets.
+- **Write latency tied to slow disks and replicas**: Anything that stalls the save thread also 
+  stalls writers waiting behind it: disk writes or incremental syncing on slow storage, or a 
+  replica that stops reading during full sync, potentially until repl-timeout. A fork child 
+  encounters the same output delays without making writers wait for it to release their keys.
+- **Entire transactions held up by pending keys**: Before executing MULTI/EXEC, Valkey checks 
+  the transaction’s write keys and may block the client until the required serialization completes. 
+  A dependency on one large or delayed key holds up the whole transaction.
+- **Server-wide stalls during scripts**: If a running script writes a key that still requires 
+  serialization—for example, an undeclared key or one accessed after switching databases—Valkey 
+  may synchronously wait on the main thread until the snapshot thread releases it. 
+  Unrelated clients cannot execute commands during that wait.
+- **Less command capacity and longer saves**: Scanning the keyspace, copying values before writes, 
+  feeding the background thread, and managing blocked clients consume CPU on the 
+  same thread that serves application requests. That coordination adds overhead and can increase 
+  both write latency and save duration.
+- **Module changes required to avoid falling back to fork**: Module value serializers run on the 
+  background thread while other module commands continue executing, so they must be thread-safe. 
+  Modules must also handle write-mode key opens returning NULL when the saver holds a key. 
+  Every loaded module must opt in; one that has not sends saves back to fork().
+- **Large module indexes can defeat forkless saving**: Auxiliary module data is serialized on the 
+  main thread before keyspace serialization begins. Large indexes saved through these callbacks 
+  can therefore cause prolonged server pauses. The forkless contract requires auxiliary output to 
+  stay small; moving per-key serializers to a background thread does not solve this problem.
 
-These follow from the decision to snapshot inside the live address space, not from the rough
-edges of a first release.
+Most of the bullets follow from the decision to snapshot inside the live address space, 
+not from the rough edges of a first release.
 
 ## 3. Hybrid snapshot: cut where the data already wants to be cut
 
@@ -262,14 +276,15 @@ Forkless delivers 88-89% of the offered rate and stalls writers for more than ha
 ## 8. Turning it on
 
 ```
-redis-cli CONFIG SET hybrid-snapshot yes
+redis-server --hybrid-snapshot yes      # or "hybrid-snapshot yes" in redis.conf
 redis-cli BGSAVE
 redis-cli INFO persistence | grep hybrid_snapshot_
 redis-cli INFO memory | grep allocator_allocated_hybrid_arena
 ```
 
-One runtime switch (refused only while a child is running). Turning it on changes where *new*
-values and headers are placed; turning it off makes the next save an ordinary fork save.
+One switch, turned on at startup, so every header and small value is placed for it from the
+first key. `CONFIG SET hybrid-snapshot no` turns it off at runtime (refused only while a child is
+running): the next save is an ordinary fork save, and it stays off until restart.
 `rdb_bgsave_in_progress`, `rdb_last_bgsave_status` and `stop-writes-on-bgsave-error` behave as
 before, since a child still writes the RDB. Three knobs:
 
