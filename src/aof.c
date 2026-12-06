@@ -1245,7 +1245,7 @@ void aof_background_fsync_and_close(int fd) {
 
 /* Kills an AOFRW child process if exists */
 void killAppendOnlyChild(void) {
-    int statloc = 0;
+    int statloc;
     /* No AOFRW child? return. */
     if (server.child_type != CHILD_TYPE_AOF) return;
     /* Kill AOFRW child, wait for child exit. */
@@ -1255,16 +1255,14 @@ void killAppendOnlyChild(void) {
     /* Hybrid snapshot: stop scan thread and the overlay must be merged back */
     hybsnapSaveAbort();
 
-    int killed = kill(server.child_pid,SIGUSR1) != -1;
-    if (killed) {
+    /* No done handler runs on this path: the child-end hook runs here. */
+    if (kill(server.child_pid,SIGUSR1) != -1) {
         while(waitpid(-1, &statloc, 0) != server.child_pid);
+        hybsnapOnChildEnd(WIFEXITED(statloc) ? WEXITSTATUS(statloc) : 1,
+                          WIFSIGNALED(statloc) ? WTERMSIG(statloc) : 0);
+    } else {
+        hybsnapOnChildEnd(1, 0);   /* no exit status to read: counts as failed */
     }
-    /* No done handler runs on this path: the child-end hook runs here. A
-     * kill() that failed left no exit status to read, so the child counts as
-     * failed rather than as a clean exit. */
-    int exitcode = !killed ? 1 : WIFEXITED(statloc) ? WEXITSTATUS(statloc) : 1;
-    int bysignal = killed && WIFSIGNALED(statloc) ? WTERMSIG(statloc) : 0;
-    hybsnapOnChildEnd(exitcode, bysignal);
     aofRemoveTempFile(server.child_pid);
     resetChildState();
     server.aof_rewrite_time_start = -1;
