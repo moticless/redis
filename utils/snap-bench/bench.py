@@ -60,6 +60,15 @@ DATASETS = {
         ("hh:",      2.25, "hash",   {"fields": 1_000_000, "size": 64}, "overwrite", 64),
         ("bz:",         2, "zset",   {"members": 300_000},              "overwrite", 8),
     ],
+    # listpack placement (2026-11-24): listpack hashes of about 9 KB (120 fields x 64 B, under the listpack limits),
+    # alone and beside small strings: over the 4 KB small-value cap, so the cap decides who serializes them
+    "lphash": [
+        ("lh:",    40_000, "hash",   {"fields": 120, "size": 64},     "overwrite", 64),
+    ],
+    "lpmix": [
+        ("s:",    800_000, "string", {"size": 50},                    "overwrite", 50),
+        ("lh:",    20_000, "hash",   {"fields": 120, "size": 64},     "overwrite", 64),
+    ],
     # same data, but the traffic inserts new fields/members (random names) into the big items
     "big-grow": [
         ("bh:",        22, "hash",   {"fields": 100_000, "size": 64}, "grow",      24),

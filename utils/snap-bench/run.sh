@@ -43,6 +43,7 @@ for cfg in ${CFGS:-base hybrid}; do
     base)            start base "$BASE" ;;
     up)              start up "$UP" ;;
     hybrid)          start hybrid "$HYB" --hybrid-snapshot yes ;;
+    hybrid-cap64k)   start hybrid-cap64k "$HYB" --hybrid-snapshot yes --hybrid-snapshot-small-max-bytes 65536 ;;   # listpacks up to their encoding limit go to the scan thread
     hybrid-off)      start hybrid-off "$HYB" --hybrid-snapshot no ;;   # our tree on its stock paths (for features upstream lacks, e.g. slot migration)
     hybrid-nocomp)   start hybrid-nocomp "$HYB" --hybrid-snapshot yes --rdbcompression no ;;   # where does the serializer's time go: LZF or the rest
     up-nocomp)       start up-nocomp "$UP" --rdbcompression no ;;
