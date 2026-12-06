@@ -18,6 +18,15 @@ from the review date and have moved since.
 - Last full verification was at `521e68c4d`: full suite with defaults 7697 ok, with hybrid on 7716
   ok and one failure (upstream's `slowlog` off-CPU timing test, passes alone); TSan and ASan suites
   clean. After that only the hybrid, review, introspection and hash-field-expire suites were run.
+- Since then (2026-12-04 to 2026-12-07, commits `62d2d33d7`..`85732f23d`): the overlay is removed
+  (a write inside the window lowers `hi` to its bucket or waits for that one bucket; run 168 on
+  AWS found no difference from the overlay); a full arena latches the server to classic saves
+  until restart; `hybrid-snapshot` is turned on only at startup and can be turned off at runtime;
+  every kvobj carries the epoch, so the stamp by copy is gone; the figure is redrawn. Verified at
+  `394cc7b60` (the commit after it changes docs only): C unit tests 160 of 160; full suite with
+  defaults 7689 ok; with hybrid on 7685 ok and one failure (upstream's HPERSIST-replay timing test
+  in `hash-field-expire`, a 50 ms TTL between two commands; 6 of 6 passes alone); module API with
+  hybrid on 980 of 980. Not run on these commits: TSan, ASan.
 - Not reviewed by this work: `2ef040b84` (a listpack hash with field TTLs is placed by size) and
   the uncommitted edits in the main checkout.
 - S3 (`1d63d3e0a`, see "Simplifications" below) and the removal of the unreachable held-dict
@@ -33,13 +42,13 @@ from the review date and have moved since.
 | S1.1 | Drop command-form AOF rewrite (`aof-use-rdb-preamble no`) from the hybrid path? About 80 lines | Yes: the classic rewrite covers it |
 | S1.2 | Drop `RM_ForkWithFlags` / `REDISMODULE_FORK_NO_KEYSPACE` from the first PR? About 210 lines with tests | Decide with the PR split; a new public module API draws its own review |
 | S1.3 | Drop the trim save-wait (a trim that meets a held dict runs as an active trim)? About 110 lines of `cluster_asm.c`, closes B23 | Lean yes: the one unexplained stuck trim was seen here |
-| S1.4 | `HYBSNAP_EPOCH_IF_FREE` and the hidden `hybrid-snapshot-epoch-prealloc`: keep one mode? About 40 lines | Yes |
+| S1.4 | `HYBSNAP_EPOCH_IF_FREE` and the hidden `hybrid-snapshot-epoch-prealloc`: keep one mode? | Done (`394cc7b60`): both are removed; every kvobj carries the epoch while the feature is on |
 | S1.5 | `DEBUG HYBRID-SNAPSHOT PLACEMENT` / `DRIFT`: keep, or build only under `REDIS_TEST`? About 150 lines for 3 test uses | Keep until drift is measured (see U4) |
 | S1.6 | `HYBSNAP_MSG_ABORT` and the child's NOERROR path: main thread kills the child instead? About 30 lines, removes B16 | Yes |
 | S1.7 | Atomic slot migration's slot snapshot as a second PR? | Yes, it is the newest part |
 | U1 | The PR split (8 steps proposed in the review) | Needed before any upstream work |
 | housekeeping | `.mfiles/bgsave-blog/` is tracked and `.gitignore` has a `.scratch/` line | Remove both on the upstream-bound branch |
-| U5 | Startup-only switch instead of `CONFIG SET hybrid-snapshot` | Worth it for a first version: it removes the arena flip and the epoch-after-the-fact paths |
+| U5 | Startup-only switch instead of `CONFIG SET hybrid-snapshot` | Done half way (`2818d4298`, `394cc7b60`): on only at startup; `CONFIG SET hybrid-snapshot no` works at runtime and holds until restart. The epoch-after-the-fact paths are removed. The arena flip stays: classic saves still run with values in the arena |
 
 ## Open bugs
 
@@ -64,7 +73,7 @@ moved, released or emptied a held dict.
 | B25, rest | `hybsnapKvobjIsWritable` inside `debugServerAssert` opens a section, so debug and release builds behave differently | Asserts kept because the daily CI builds with `-DDEBUG_ASSERTIONS` |
 | B9, rest | `RM_RdbSave` in the no-keyspace child was not checked | |
 | B17, rest | END carries the KVOBJ count in 32 bits | Config capped at 1 GB |
-| B10, B5 (module threads) | Module contract rules 4 and 5 in the spec and the `RM_SetModuleOptions` comment | Decided as rules; no code enforces them |
+| B10, B5 (module threads) | Module contract: the READ-handle rule went with the stamp by copy (`394cc7b60`). The rule about the GIL, now rule 4, stays in the spec and the `RM_SetModuleOptions` comment | A rule; no code enforces it |
 | long script | `hybsnapSaveCron` does not run during a script, so the retained limit is not checked for the main thread's queue until the script ends | A question only when the child is slow to read |
 
 Scan-thread reads of main-thread state that TSan may report, benign in value:
@@ -91,7 +100,8 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
   `hybrid_snapshot_detached_dicts` removed); `kvstoreDictTwoPhaseUnlinkFreeKey`; `ov->kvs`; the
   second `enter` call; the six arena ternaries in `dict.c` (`dictAlloc`). Left: key the ring by a
   hash instead of the dense scan index; drop the overlay's own pause and `paused_ms`; split the
-  two-part header.
+  two-part header. The overlay itself is removed since (`eb1b2d3a5`: a write inside the window
+  lowers `hi` to its bucket or waits for that one bucket), and what was left here went with it.
 - **S5. Save orchestration.** Reuse `rdbSaveToSlavesSockets` / `rdbSaveBackground` with a hook
   instead of re-implementing them (about 100 lines); one format-ops table instead of the `kind` +
   `aof_cmd_form` + `slots_form` + `rdb_channel` if-chains; `hybsnapKillChild()` by child type;
@@ -109,7 +119,8 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
   could be a constant in a first version.
 - **S8.** Looked at, no change made. Candidates remain: fewer arena-visibility entry points,
   `hybsnapSaveOwnsKvstore` + `hybsnapSaveDetachDb` as one call, `hybsnapSaveSetKeySaveDelay`.
-- **D3 leftover.** The PNG in `docs/images/` was not redrawn; its caption says what differs.
+- **D3 leftover.** Done: the figure is redrawn without the overlay; its source is
+  `docs/images/hybrid-snapshot-flow.svg`, rendered with Inkscape.
 
 ## Operations and performance (U4), nothing done
 
@@ -119,7 +130,10 @@ Scan-thread reads of main-thread state that TSan may report, benign in value:
   SLOT_INFO record.
 - `hybsnapWindowAdvance` walks every remaining dict index once fewer than W buckets remain; the
   thread's wait at `hi` polls with `usleep(20)`.
-- Arena exhaustion aborts the server through the OOM handler.
+- Arena exhaustion: done (`2818d4298`). The request that finds the arena full gets default-arena
+  memory and the server latches to classic saves until restart (`hybrid_snapshot_arena_full`); a
+  save running at that moment finishes as hybrid. Real exhaustion of the range was only simulated
+  (`DEBUG HYBRID-SNAPSHOT ARENA-LIMIT`).
 - The save's overhead is excluded from eviction, so `used_memory` can exceed `maxmemory` by the
   retained limit plus the queue bound (356 MB by default). `redis.conf` does not say so.
 - Questions an upstream maintainer will ask, with no number in the branch: the cost on SET of
