@@ -65,11 +65,10 @@ int asmTrimSlots(struct slotRangeArray *slots, uint64_t client_id, int migration
 int asmIsBgTrimRunning(void);
 
 /* The running migrate task's slots (borrowed), NULL if none. */
-struct slotRangeArray *asmMigratingSlotRanges(void);
+struct slotRangeArray *asmGetMigrateSlotRanges(void);
 
-/* Slot snapshot stream (classic child: slotSnapshotSaveRio; hybrid save): header
- * (module commands, FUNCTION RESTORE; arms fail point, compression off), SLOT-INFO
- * before each slot's first key, a RESTORE or AOF command set per key, then EOF. */
+/* The slot snapshot stream, written in this order by the classic child and the hybrid
+ * save: the header, then per slot its SLOT-INFO and one command per key, then EOF. */
 int slotSnapshotWriteHeader(rio *rdb);
 int slotSnapshotWriteSlotInfo(rio *rdb, int slot, unsigned long keys, unsigned long expires);
 int slotSnapshotSaveKeyValuePair(rio *rdb, kvobj *o, int dbid);

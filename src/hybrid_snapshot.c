@@ -3529,7 +3529,7 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
     /* if ASM's slot snapshot: only the migrating slots */
     if (req & SLAVE_REQ_SLOTS_SNAPSHOT) { 
         sv->slots_form = 1;
-        slotRangeArray *ranges = asmMigratingSlotRanges();
+        slotRangeArray *ranges = asmGetMigrateSlotRanges();
         if (!ranges || ranges->num_ranges == 0) {
             serverLog(LL_WARNING, "Hybrid snapshot: slot snapshot requested with no migrate task running");
             zfree(sv->tables); zfree(sv);
@@ -3616,7 +3616,7 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
     server.stat_hybsnap_saves++;
     hybsnapScanInit(sv, sv->stores);
     sv->skip_stamped = 1;
-    if (sv->slots_form) hybsnapScanSetSlotRanges(sv, asmMigratingSlotRanges());
+    if (sv->slots_form) hybsnapScanSetSlotRanges(sv, asmGetMigrateSlotRanges());
     hybsnapScanSetOverlay(sv, &hybsnap_server_hooks, NULL);
     return sv;
 }

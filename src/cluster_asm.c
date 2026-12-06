@@ -2563,7 +2563,7 @@ unsigned long long asmMigratingTotalKeys(void) {
     return asmGetTaskTotalKeys(asmMigrateTask());
 }
 
-slotRangeArray *asmMigratingSlotRanges(void) {
+slotRangeArray *asmGetMigrateSlotRanges(void) {
     asmTask *task = asmMigrateTask();
     return task ? task->slots : NULL;
 }
