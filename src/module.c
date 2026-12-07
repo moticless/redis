@@ -2606,7 +2606,19 @@ void RM_Yield(RedisModuleCtx *ctx, int flags, const char *busy_reply) {
  * By default, Redis will not fire key-space notifications that happened inside
  * a key-space notification callback. This flag allows to change this behavior
  * and fire nested key-space notifications. Notice: if enabled, the module
- * should protected itself from infinite recursion. */
+ * should protected itself from infinite recursion.
+ *
+ * REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT:
+ * Declare that the module's save-side callbacks (rdb_save, aux_save,
+ * aux_save2, key metadata save, PERSISTENCE and FORK_CHILD event handlers)
+ * never touch the keyspace: they serialize only the value they are given,
+ * module-owned memory and the IO context. A hybrid snapshot runs them in a child
+ * that has no keyspace mapped; a module that registers a data type, aux
+ * callbacks or such an event handler without this flag makes hybrid saves fall
+ * back to the classic fork child while it is loaded.
+ * With hybrid snapshot enabled one more rule holds for every module, declared
+ * or not: a module thread does not keep a key open or a scan in progress
+ * while it gives up the GIL. */
 void RM_SetModuleOptions(RedisModuleCtx *ctx, int options) {
     ctx->module->options = options;
 }
@@ -2619,6 +2631,7 @@ void RM_SetModuleOptions(RedisModuleCtx *ctx, int options) {
  * RM_SetModuleOptions().
 */
 int RM_SignalModifiedKey(RedisModuleCtx *ctx, RedisModuleString *keyname) {
+    if (hybsnapIsChildNoKeyspace()) return REDISMODULE_OK;   /* no keyspace and no clients to signal in such a child */
     kvobj *kv = lookupKeyReadWithFlags(ctx->client->db, keyname, LOOKUP_NOEFFECTS);
     keyModified(ctx->client,ctx->client->db,keyname,kv,1);
     return REDISMODULE_OK;
@@ -4250,6 +4263,21 @@ int RM_SelectDb(RedisModuleCtx *ctx, int newid) {
     return (retval == C_OK) ? REDISMODULE_OK : REDISMODULE_ERR;
 }
 
+/* Module APIs that read the keyspace, refused inside the hybrid snapshot child
+ * (which has no keyspace mapped); each is logged once per child. */
+typedef enum {
+    MODULE_HYBRID_GUARD_KEYEXISTS = 0,
+    MODULE_HYBRID_GUARD_OPENKEY,
+    MODULE_HYBRID_GUARD_GETEXPIRE,
+    MODULE_HYBRID_GUARD_DBSIZE,
+    MODULE_HYBRID_GUARD_RANDOMKEY,
+    MODULE_HYBRID_GUARD_SCAN,
+    MODULE_HYBRID_GUARD_SCANKEY,
+    MODULE_HYBRID_GUARD_CALL,
+    MODULE_HYBRID_GUARD_COUNT
+} moduleHybridGuardApi;
+static int moduleHybridChildGuard(struct RedisModule *module, moduleHybridGuardApi api);
+
 /* Check if a key exists, without affecting its last access time.
  *
  * This is equivalent to calling RM_OpenKey with the mode REDISMODULE_READ |
@@ -4257,6 +4285,7 @@ int RM_SelectDb(RedisModuleCtx *ctx, int newid) {
  * calling RM_CloseKey on the opened key.
  */
 int RM_KeyExists(RedisModuleCtx *ctx, robj *keyname) {
+    if (moduleHybridChildGuard(ctx->module, MODULE_HYBRID_GUARD_KEYEXISTS)) return 0;
     kvobj *kv = lookupKeyReadWithFlags(ctx->client->db, keyname, LOOKUP_NOTOUCH);
     return (kv != NULL);
 }
@@ -4307,6 +4336,7 @@ RedisModuleKey *RM_OpenKey(RedisModuleCtx *ctx, robj *keyname, int mode) {
     RedisModuleKey *kp;
     kvobj *kv;
     int flags = 0;
+    if (moduleHybridChildGuard(ctx->module, MODULE_HYBRID_GUARD_OPENKEY)) return NULL;
     flags |= (mode & REDISMODULE_OPEN_KEY_NOTOUCH? LOOKUP_NOTOUCH: 0);
     flags |= (mode & REDISMODULE_OPEN_KEY_NONOTIFY? LOOKUP_NONOTIFY: 0);
     flags |= (mode & REDISMODULE_OPEN_KEY_NOSTATS? LOOKUP_NOSTATS: 0);
@@ -4442,6 +4472,7 @@ int RM_UnlinkKey(RedisModuleKey *key) {
  * If no TTL is associated with the key or if the key is empty,
  * REDISMODULE_NO_EXPIRE is returned. */
 mstime_t RM_GetExpire(RedisModuleKey *key) {
+    if (moduleHybridChildGuard(key->ctx ? key->ctx->module : NULL, MODULE_HYBRID_GUARD_GETEXPIRE)) return REDISMODULE_NO_EXPIRE;
     mstime_t expire = kvobjGetExpire(key->kv);
     if (expire == -1 || key->kv == NULL)
         return REDISMODULE_NO_EXPIRE;
@@ -4831,11 +4862,13 @@ void RM_ResetDataset(int restart_aof, int async) {
 
 /* Returns the number of keys in the current db. */
 unsigned long long RM_DbSize(RedisModuleCtx *ctx) {
+    if (moduleHybridChildGuard(ctx->module, MODULE_HYBRID_GUARD_DBSIZE)) return 0;
     return dbSize(ctx->client->db);
 }
 
 /* Returns a name of a random key, or NULL if current db is empty. */
 RedisModuleString *RM_RandomKey(RedisModuleCtx *ctx) {
+    if (moduleHybridChildGuard(ctx->module, MODULE_HYBRID_GUARD_RANDOMKEY)) return NULL;
     robj *key = dbRandomKey(ctx->client->db);
     autoMemoryAdd(ctx,REDISMODULE_AM_STRING,key);
     return key;
@@ -7175,6 +7208,16 @@ RedisModuleCallReply *RM_Call(RedisModuleCtx *ctx, const char *cmdname, const ch
     }
     if (ctx->module) ctx->module->in_call++;
 
+    /* Hybrid snapshot child: no keyspace to run commands against. */
+    if (moduleHybridChildGuard(ctx->module, MODULE_HYBRID_GUARD_CALL)) {
+        errno = EPERM;
+        if (error_as_call_replies) {
+            sds msg = sdsnew("the hybrid snapshot child has no keyspace; save callbacks must not call commands");
+            reply = callReplyCreateError(msg, ctx);
+        }
+        goto cleanup;
+    }
+
     /* Attach the user of the context or client.
      * Internal connections always run with the unrestricted user. */
     user *user = NULL;
@@ -7983,6 +8026,86 @@ int moduleAllModulesHandleReplAsyncLoad(void) {
         }
     }
     dictResetIterator(&di);
+    return 1;
+}
+
+/* Hybrid snapshot (hybrid-snapshot): does this module have callbacks that the
+ * save child runs? Data types (rdb_save, aux_save), key metadata classes
+ * (their save callback) and PERSISTENCE / FORK_CHILD event handlers. */
+static int moduleHasSaveCallbacks(struct RedisModule *module) {
+    if (listLength(module->types)) return 1;
+    if (keyMetaClassModuleHasAny(module)) return 1;
+    listIter li;
+    listNode *ln;
+    listRewind(RedisModule_EventListeners, &li);
+    while ((ln = listNext(&li))) {
+        RedisModuleEventListener *el = ln->value;
+        if (el->module == module &&
+            (el->event.id == REDISMODULE_EVENT_PERSISTENCE || el->event.id == REDISMODULE_EVENT_FORK_CHILD))
+            return 1;
+    }
+    return 0;
+}
+
+/* The first loaded module with save callbacks that did not declare
+ * REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT, or NULL when every module is fine
+ * (or has nothing that runs in the save child). */
+static struct RedisModule *moduleHybridSnapshotBlocker(void) {
+    dictIterator di;
+    dictEntry *de;
+    struct RedisModule *found = NULL;
+    dictInitIterator(&di, modules);
+    while ((de = dictNext(&di)) != NULL) {
+        struct RedisModule *module = dictGetVal(de);
+        if (!(module->options & REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT) && moduleHasSaveCallbacks(module)) {
+            found = module;
+            break;
+        }
+    }
+    dictResetIterator(&di);
+    return found;
+}
+
+/* Returns 1 when a hybrid snapshot may run with the loaded modules, 0 when it
+ * must fall back to the classic fork child. */
+int moduleAllModulesHandleHybridSnapshot(void) {
+    return moduleHybridSnapshotBlocker() == NULL;
+}
+
+/* Name of the module blocking hybrid saves, "" when none (INFO persistence). */
+const char *moduleHybridSnapshotBlockedBy(void) {
+    struct RedisModule *m = moduleHybridSnapshotBlocker();
+    return m ? m->name : "";
+}
+
+/* A child forked without the keyspace (the hybrid snapshot child, a
+ * REDISMODULE_FORK_NO_KEYSPACE module fork): the keyspace is not mapped there,
+ * so a module call that reaches for it is refused instead of faulting. Logged
+ * once per API per child. Returns 1 when the caller must refuse. */
+static int moduleHybridChildGuard(struct RedisModule *module, moduleHybridGuardApi api) {
+    static const char *const names[MODULE_HYBRID_GUARD_COUNT] = {
+        [MODULE_HYBRID_GUARD_KEYEXISTS] = "RedisModule_KeyExists",
+        [MODULE_HYBRID_GUARD_OPENKEY]   = "RedisModule_OpenKey",
+        [MODULE_HYBRID_GUARD_GETEXPIRE] = "RedisModule_GetExpire",
+        [MODULE_HYBRID_GUARD_DBSIZE]    = "RedisModule_DbSize",
+        [MODULE_HYBRID_GUARD_RANDOMKEY] = "RedisModule_RandomKey",
+        [MODULE_HYBRID_GUARD_SCAN]      = "RedisModule_Scan",
+        [MODULE_HYBRID_GUARD_SCANKEY]   = "RedisModule_ScanKey",
+        [MODULE_HYBRID_GUARD_CALL]      = "RedisModule_Call",
+    };
+    static unsigned logged = 0;   /* one bit per api, this child only */
+    if (!hybsnapIsChildNoKeyspace()) return 0;
+    if (!(logged & (1u << api))) {
+        logged |= 1u << api;
+        if (server.in_fork_child == CHILD_TYPE_MODULE)
+            serverLog(LL_WARNING, "Module %s called %s inside a module fork child created with "
+                                  "REDISMODULE_FORK_NO_KEYSPACE, which has no keyspace: refused.",
+                      module ? module->name : "?", names[api]);
+        else
+            serverLog(LL_WARNING, "Module %s called %s inside the hybrid snapshot child, which has no keyspace: refused. "
+                                  "Save callbacks must not touch the keyspace (see REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT).",
+                      module ? module->name : "?", names[api]);
+    }
     return 1;
 }
 
@@ -9592,6 +9715,8 @@ int moduleTryAcquireGIL(void) {
 }
 
 void moduleReleaseGIL(void) {
+    /* Hybrid snapshot: a module thread's keyspace writes end with the GIL. */
+    hybsnapSectionClose();
     threadHoldsGIL = 0;
     pthread_mutex_unlock(&moduleGIL);
 }
@@ -11970,9 +12095,22 @@ RedisModuleServerInfoData *RM_GetServerInfo(RedisModuleCtx *ctx, const char *sec
     d->rax = raxNew();
     if (ctx != NULL) autoMemoryAdd(ctx,REDISMODULE_AM_INFO,d);
     int all = 0, everything = 0;
-    robj *argv[1];
-    argv[0] = section ? createStringObject(section, strlen(section)) : NULL;
-    dict *section_dict = genInfoSectionDict(argv, section ? 1 : 0, NULL, &all, &everything);
+    robj *argv[16];
+    int argc = 0;
+    const char *const *keep = hybsnapCrashReportInfoSections();
+    if (keep) {
+        /* A child forked without the keyspace (the hybrid save child, a
+         * REDISMODULE_FORK_NO_KEYSPACE module fork): only the sections that
+         * do not read the keyspace. The default set and "all" become those;
+         * any other section is returned empty. */
+        int whole = !section || !strcasecmp(section, "default") || !strcasecmp(section, "all") || !strcasecmp(section, "everything");
+        for (int i = 0; keep[i]; i++)
+            if (whole || !strcasecmp(section, keep[i])) argv[argc++] = createStringObject(keep[i], strlen(keep[i]));
+        if (argc == 0) return d;
+    } else if (section) {
+        argv[argc++] = createStringObject(section, strlen(section));
+    }
+    dict *section_dict = genInfoSectionDict(argv, argc, NULL, &all, &everything);
     sds info = genRedisInfoString(section_dict, all, everything);
     int totlines, i;
     sds *lines = sdssplitlen(info, sdslen(info), "\r\n", 2, &totlines);
@@ -11990,7 +12128,7 @@ RedisModuleServerInfoData *RM_GetServerInfo(RedisModuleCtx *ctx, const char *sec
     sdsfree(info);
     sdsfreesplitres(lines,totlines);
     releaseInfoSectionDict(section_dict);
-    if(argv[0]) decrRefCount(argv[0]);
+    for (i = 0; i < argc; i++) decrRefCount(argv[i]);
     return d;
 }
 
@@ -12653,6 +12791,11 @@ void RM_ScanCursorDestroy(RedisModuleScanCursor *cursor) {
  * memory, so it may make sense to just operate on the current key when
  * possible during the iteration, given that this is safe. */
 int RM_Scan(RedisModuleCtx *ctx, RedisModuleScanCursor *cursor, RedisModuleScanCB fn, void *privdata) {
+    if (moduleHybridChildGuard(ctx->module, MODULE_HYBRID_GUARD_SCAN)) {
+        cursor->done = 1;
+        errno = EPERM;
+        return 0;
+    }
     if (cursor->done) {
         errno = ENOENT;
         return 0;
@@ -12790,6 +12933,11 @@ static void moduleScanKeyCallback(void *privdata, const dictEntry *de, dictEntry
 int RM_ScanKey(RedisModuleKey *key, RedisModuleScanCursor *cursor, RedisModuleScanKeyCB fn, void *privdata) {
     if (key == NULL || key->kv == NULL) {
         errno = EINVAL;
+        return 0;
+    }
+    if (moduleHybridChildGuard(key->ctx ? key->ctx->module : NULL, MODULE_HYBRID_GUARD_SCANKEY)) {
+        cursor->done = 1;
+        errno = EPERM;
         return 0;
     }
     dict *ht = NULL;
@@ -12940,6 +13088,33 @@ int RM_ScanKey(RedisModuleKey *key, RedisModuleScanCursor *cursor, RedisModuleSc
  * ## Module fork API
  * -------------------------------------------------------------------------- */
 
+/* RM_Fork() and RM_ForkWithFlags(): 'module' names the caller in the log (NULL
+ * when unknown, RM_Fork takes no context). */
+static int moduleFork(struct RedisModule *module, int flags, RedisModuleForkDoneHandler cb, void *user_data) {
+    pid_t childpid;
+    int no_keyspace = (flags & REDISMODULE_FORK_NO_KEYSPACE) != 0;
+
+    /* Hybrid snapshot arena: redisFork() flips it forkable for this child,
+     * unless the child declared it does not need the keyspace. */
+    childpid = redisFork(CHILD_TYPE_MODULE, no_keyspace ? REDIS_FORK_NO_KEYSPACE : REDIS_FORK_DEFAULT);
+    if (childpid == 0) {
+        /* Child */
+        redisSetProcTitle("redis-module-fork");
+    } else if (childpid == -1) {
+        serverLog(LL_WARNING,"Can't fork for module: %s", strerror(errno));
+    } else {
+        /* Parent */
+        moduleForkInfo.done_handler = cb;
+        moduleForkInfo.done_handler_user_data = user_data;
+        if (module)
+            serverLog(LL_VERBOSE, "Module fork started pid: %ld (module %s%s)", (long) childpid,
+                      module->name, no_keyspace ? ", no keyspace" : "");
+        else
+            serverLog(LL_VERBOSE, "Module fork started pid: %ld ", (long) childpid);
+    }
+    return childpid;
+}
+
 /* Create a background child process with the current frozen snapshot of the
  * main process where you can do some processing in the background without
  * affecting / freezing the traffic and no need for threads and GIL locking.
@@ -12952,20 +13127,37 @@ int RM_ScanKey(RedisModuleKey *key, RedisModuleScanCursor *cursor, RedisModuleSc
  * of the child, and the child process will get 0.
  */
 int RM_Fork(RedisModuleForkDoneHandler cb, void *user_data) {
-    pid_t childpid;
+    return moduleFork(NULL, 0, cb, user_data);
+}
 
-    if ((childpid = redisFork(CHILD_TYPE_MODULE)) == 0) {
-        /* Child */
-        redisSetProcTitle("redis-module-fork");
-    } else if (childpid == -1) {
-        serverLog(LL_WARNING,"Can't fork for module: %s", strerror(errno));
-    } else {
-        /* Parent */
-        moduleForkInfo.done_handler = cb;
-        moduleForkInfo.done_handler_user_data = user_data;
-        serverLog(LL_VERBOSE, "Module fork started pid: %ld ", (long) childpid);
+/* Like RM_Fork(), with flags describing the child:
+ *
+ * * REDISMODULE_FORK_NO_KEYSPACE: the child never touches the keyspace; it
+ *   works on module-owned memory only (an index, a cache, the module's own
+ *   data structures). With `hybrid-snapshot yes` the child is forked like the
+ *   hybrid snapshot child: the memory of the keyspace (key headers, small
+ *   values, the keyspace tables) is not mapped in it, so the fork copies fewer
+ *   page tables and the parent pays no copy-on-write on that memory while the
+ *   child runs. In any configuration the keyspace APIs (RM_OpenKey,
+ *   RM_KeyExists, RM_GetExpire, RM_DbSize, RM_RandomKey, RM_Scan, RM_ScanKey,
+ *   RM_Call) are refused in the child and logged once per API, so a module
+ *   sees the same contract with the feature on or off. The child must also not
+ *   dereference or free pointers it kept into Redis key memory (a
+ *   RM_StringDMA result, a RedisModuleKey, a key name or value taken from a
+ *   key): with the feature on that memory is not mapped in the child.
+ *
+ * `ctx` is the calling module's context; a thread safe context works too.
+ * Flags 0 is RM_Fork(). Unknown flags fail with errno EINVAL and no child is
+ * created; the other failures and the return value are those of RM_Fork().
+ * A module that must also run on servers without this API checks
+ * RMAPI_FUNC_SUPPORTED(RedisModule_ForkWithFlags) and calls RedisModule_Fork
+ * otherwise. */
+int RM_ForkWithFlags(RedisModuleCtx *ctx, int flags, RedisModuleForkDoneHandler cb, void *user_data) {
+    if (flags & ~(_REDISMODULE_FORK_FLAGS_NEXT - 1)) {
+        errno = EINVAL;
+        return -1;
     }
-    return childpid;
+    return moduleFork(ctx ? ctx->module : NULL, flags, cb, user_data);
 }
 
 /* The module is advised to call this function from the fork child once in a while,
@@ -14198,6 +14390,10 @@ int moduleOnLoad(int (*onload)(void *, void **, int), const char *path, void *ha
         ACLRecomputeCommandBitsFromCommandRulesAllUsers();
     }
     if (path) serverLog(LL_NOTICE,"Module '%s' loaded from %s",ctx.module->name,path);
+    if (hybsnapIsEnabled() && !(ctx.module->options & REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT) &&
+        moduleHasSaveCallbacks(ctx.module))
+        serverLog(LL_WARNING, "Module '%s' has save callbacks but did not declare REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT: "
+                              "hybrid snapshot falls back to the fork child while it is loaded", ctx.module->name);
     ctx.module->onload = 0;
 
     int post_load_err = 0;
@@ -15565,6 +15761,9 @@ size_t moduleCount(void) {
 int RM_SetLRU(RedisModuleKey *key, mstime_t lru_idle) {
     if (!key->kv)
         return REDISMODULE_ERR;
+    /* Written in place even on a READ handle during a hybrid snapshot: the
+     * scan thread may read the header meanwhile, and the only effect is the
+     * IDLE / FREQ the save records for this key. */
     if (objectSetLRUOrLFU(key->kv, -1, lru_idle, lru_idle>=0 ? LRU_CLOCK() : 0, 1))
         return REDISMODULE_OK;
     return REDISMODULE_ERR;
@@ -16450,6 +16649,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(CommandFilterArgDelete);
     REGISTER_API(CommandFilterGetClientId);
     REGISTER_API(Fork);
+    REGISTER_API(ForkWithFlags);
     REGISTER_API(SendChildHeartbeat);
     REGISTER_API(ExitFromChild);
     REGISTER_API(KillForkChild);

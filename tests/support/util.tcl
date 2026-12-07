@@ -110,6 +110,13 @@ proc getInfoProperty {infostr property} {
     }
 }
 
+# A diagnostic counter of the hybrid snapshot (DEBUG HYBRID-SNAPSHOT STATS), of
+# the current server or of the given client.
+proc hybsnap_stat {field {client ""}} {
+    if {$client eq ""} { set client [srv 0 client] }
+    getInfoProperty [$client debug hybrid-snapshot stats] $field
+}
+
 # Return value for INFO property
 proc status {r property} {
     set _ [getInfoProperty [{*}$r info] $property]

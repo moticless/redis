@@ -384,6 +384,11 @@ start_server {tags {"other external:skip"}} {
     test {Don't rehash if redis has child process} {
         r config set save ""
         r config set rdb-key-save-delay 1000000
+        # With hybrid-snapshot yes the child does not map the keyspace's
+        # tables, so they keep resizing while it runs (by design, covered by
+        # unit/hybrid_snapshot): this test's premise is the classic child. Off
+        # holds until restart, and this is the last test of its server.
+        if {[lindex [r config get hybrid-snapshot] 1] eq "yes"} { r config set hybrid-snapshot no }
 
         # A fill above 100% of the slots of a 1024-bucket table triggers an
         # expand to 2048 buckets.

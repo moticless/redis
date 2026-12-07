@@ -77,6 +77,15 @@ unsigned int LRU_CLOCK(void) {
 
 /* Given an object returns the min number of milliseconds the object was never
  * requested, using an approximated LRU algorithm. */
+unsigned long long estimateObjectIdleTimeWithClock(robj *o, unsigned int lruclock) {
+    if (lruclock >= o->lru) {
+        return (lruclock - o->lru) * LRU_CLOCK_RESOLUTION;
+    } else {
+        return (lruclock + (LRU_CLOCK_MAX - o->lru)) *
+                    LRU_CLOCK_RESOLUTION;
+    }
+}
+
 unsigned long long estimateObjectIdleTime(robj *o) {
     unsigned long long lruclock = LRU_CLOCK();
     if (lruclock >= o->lru) {
@@ -365,6 +374,15 @@ size_t freeMemoryGetNotCountedMemory(void) {
     if (server.aof_state != AOF_OFF) {
         overhead += sdsAllocSize(server.aof_buf);
     }
+
+    /* A hybrid snapshot holds memory in the parent that stock's child would
+     * hold in its own process: the records queued for the child (bounded by
+     * hybrid-snapshot-max-queued-bytes, plus what the main thread emitted
+     * ahead), its scan tables and its fixed bookkeeping. Memory
+     * the save holds for its duration and releases, not the dataset's:
+     * counting it would evict keys during every save on an instance near its
+     * limit (a cluster node's per-slot size tables alone are 256 KB). */
+    overhead += hybsnapSaveOverheadBytes();
     return overhead;
 }
 

@@ -119,6 +119,8 @@ typedef struct asmTrimJob {
     uint64_t client_id;    /* Client ID waiting for trim completion (0 if none) */
     int migration_cleanup; /* Whether this is a migration cleanup of slots no longer owned */
     asmBgTrimState *bg;    /* Allocated only for background trim */
+    int held_range;        /* save_wait_trim_jobs: first slot a hybrid save may still hold, */
+    int held_slot;         /* as (range index, slot); -1: the range's start (asmTrimJobHeldBySave) */
 } asmTrimJob;
 
 /* ASM Manager: Global singleton that manages all ASM operations.
@@ -128,6 +130,8 @@ struct asmManager {
     list *archived_tasks;               /* List of archived asmTask */
     list *pending_trim_jobs;            /* List of pending trim jobs (due to write pause) */
     list *active_trim_jobs;             /* List of active trim jobs */
+    list *save_wait_trim_jobs;          /* Background trims of slots no longer served, started but
+                                           waiting for a hybrid save to let go of their slot dicts */
     slotRangeArrayIter *active_trim_it; /* Iterator of the current active trim job */
     size_t sync_buffer_peak;            /* Peak size of sync buffer */
     asmTask *master_task;               /* The task that is currently active on the master */
@@ -217,6 +221,7 @@ static void asmSyncBufferReadFromConn(connection *conn);
 static void propagateTrimSlots(slotRangeArray *slots);
 void asmTrimJobSchedule(slotRangeArray *slots);
 void asmTrimJobProcessPending(void);
+static void asmTrimJobProcessSaveWait(void);
 void asmCancelPendingTrimJobs(void);
 void asmTriggerActiveTrim(asmTrimJob *job);
 void asmActiveTrimEnd(void);
@@ -237,6 +242,7 @@ void asmInit(void) {
     asmManager->debug_trim_method = ASM_DEBUG_TRIM_DEFAULT;
     asmManager->debug_active_trim_delay = 0;
     asmManager->active_trim_jobs = listCreate();
+    asmManager->save_wait_trim_jobs = listCreate();
     asmManager->active_trim_started = 0;
     asmManager->active_trim_completed = 0;
     asmManager->active_trim_cancelled = 0;
@@ -382,14 +388,16 @@ sds asmCatInfoString(sds info) {
                         "cluster_slot_migration_active_trim_current_job_trimmed:%llu\r\n"
                         "cluster_slot_migration_stats_active_trim_started:%llu\r\n"
                         "cluster_slot_migration_stats_active_trim_completed:%llu\r\n"
-                        "cluster_slot_migration_stats_active_trim_cancelled:%llu\r\n",
+                        "cluster_slot_migration_stats_active_trim_cancelled:%llu\r\n"
+                        "cluster_slot_migration_bg_trim_save_wait:%lu\r\n",
                         active_tasks,
                         listLength(asmManager->active_trim_jobs),
                         asmManager->active_trim_current_job_keys,
                         asmManager->active_trim_current_job_trimmed,
                         asmManager->active_trim_started,
                         asmManager->active_trim_completed,
-                        asmManager->active_trim_cancelled);
+                        asmManager->active_trim_cancelled,
+                        listLength(asmManager->save_wait_trim_jobs));
 }
 
 void asmTaskReset(asmTask *task) {
@@ -2412,7 +2420,7 @@ void clusterSyncSlotsCommand(client *c) {
 }
 
 /* Save a key-value pair to stream I/O using either RESTORE or AOF format. */
-static int slotSnapshotSaveKeyValuePair(rio *rdb, kvobj *o, int dbid) {
+int slotSnapshotSaveKeyValuePair(rio *rdb, kvobj *o, int dbid) {
     /* Get the expire time */
     long long expiretime = kvobjGetExpire(o);
 
@@ -2440,7 +2448,7 @@ static int slotSnapshotSaveKeyValuePair(rio *rdb, kvobj *o, int dbid) {
 
         /* Create the DUMP encoded representation. */
         rio payload;
-        createDumpPayload(&payload, o, &key, dbid, DUMP_PAYLOAD_SKIP_CHECKSUM, 0);
+        createDumpPayload(&payload, o, &key, dbid, DUMP_PAYLOAD_SKIP_CHECKSUM | DUMP_PAYLOAD_DONT_COMPRESS, 0);
         sds buf = payload.io.buffer.ptr;
         if (rioWriteBulkString(rdb, buf, sdslen(buf)) == 0) {
             sdsfree(payload.io.buffer.ptr);
@@ -2540,6 +2548,87 @@ static void propagateModuleCommandsAtEnd(asmTask *task) {
     task->post_stream_module_cmds = NULL;
 }
 
+/* The single running migrate task, or NULL. */
+static asmTask *asmMigrateTask(void) {
+    if (listLength(asmManager->tasks) != 1) return NULL;
+    asmTask *task = listNodeValue(listFirst(asmManager->tasks));
+    return task->operation == ASM_MIGRATE ? task : NULL;
+}
+
+/* The slots of the running migrate task, or NULL when no migrate task runs.
+ * Borrowed: valid while the task runs. The hybrid snapshot reads it at the
+ * fork instant to freeze only those slots. */
+/* The key count of the running migrate task, captured before forking the child. */
+unsigned long long asmMigratingTotalKeys(void) {
+    return asmGetTaskTotalKeys(asmMigrateTask());
+}
+
+slotRangeArray *asmGetMigrateSlotRanges(void) {
+    asmTask *task = asmMigrateTask();
+    return task ? task->slots : NULL;
+}
+
+/* The start of the slot snapshot stream, in the process that writes it (the
+ * fork child, stock or hybrid): the debug fail point, compression off for
+ * this process, the module commands, FUNCTION RESTORE. */
+int slotSnapshotWriteHeader(rio *rdb) {
+    if (unlikely(asmDebugIsFailPointActive(ASM_MIGRATE_RDB_CHANNEL, ASM_SEND_BULK_AND_STREAM)))
+        rioAbort(rdb); /* Simulate a failure */
+
+    /* Disable RDB compression for slots snapshot since compression is too
+     * expensive both in source and destination. */
+    server.rdb_compression = 0;
+
+    /* Only support a single migrate task */
+    asmTask *task = asmMigrateTask();
+    serverAssert(task != NULL);
+
+    /* Send the snapshot total inherited from the parent at fork time. */
+    char info[64];
+    int len = snprintf(info, sizeof(info), "%llu", task->total_keys);
+    if (!(rioWriteBulkCount(rdb, '*', 5) && rioWriteBulkString(rdb, "CLUSTER", 7) &&
+          rioWriteBulkString(rdb, "SYNCSLOTS", 9) && rioWriteBulkString(rdb, "CONF", 4) &&
+          rioWriteBulkString(rdb, "SNAPSHOT-INFO", 13) && rioWriteBulkString(rdb, info, len)))
+        return C_ERR;
+
+    if (propagateModuleCommands(task, rdb) == C_ERR) return C_ERR;
+
+    /* Dump functions and send to destination side. */
+    rio payload;
+    createFunctionDumpPayload(&payload);
+    sds functions = payload.io.buffer.ptr;
+    int ok = rioWriteBulkCount(rdb, '*', 4) && rioWriteBulkString(rdb, "FUNCTION", 8) &&
+             rioWriteBulkString(rdb, "RESTORE", 7) && rioWriteBulkString(rdb, functions, sdslen(functions)) &&
+             /* REPLACE: no error when migrating to a node with existing libraries. */
+             rioWriteBulkString(rdb, "REPLACE", 7);
+    sdsfree(payload.io.buffer.ptr);
+    return ok ? C_OK : C_ERR;
+}
+
+/* The slot info the destination sizes its slot dicts from, before the first
+ * key of a slot. */
+int slotSnapshotWriteSlotInfo(rio *rdb, int slot, unsigned long keys, unsigned long expires) {
+    char buf[128];
+    int len = snprintf(buf, sizeof(buf), "%d:%lu:%lu", slot, keys, expires);
+    serverAssert(len > 0 && len < (int)sizeof(buf));
+    if (rioWriteBulkCount(rdb, '*', 5) == 0) return C_ERR;
+    if (rioWriteBulkString(rdb, "CLUSTER", 7) == 0) return C_ERR;
+    if (rioWriteBulkString(rdb, "SYNCSLOTS", 9) == 0) return C_ERR;
+    if (rioWriteBulkString(rdb, "CONF", 4) == 0) return C_ERR;
+    if (rioWriteBulkString(rdb, "SLOT-INFO", 9) == 0) return C_ERR;
+    if (rioWriteBulkString(rdb, buf, len) == 0) return C_ERR;
+    return C_OK;
+}
+
+/* The end of the slot snapshot stream. */
+int slotSnapshotWriteEOF(rio *rdb) {
+    if (rioWriteBulkCount(rdb, '*', 3) == 0) return C_ERR;
+    if (rioWriteBulkString(rdb, "CLUSTER", 7) == 0) return C_ERR;
+    if (rioWriteBulkString(rdb, "SYNCSLOTS", 9) == 0) return C_ERR;
+    if (rioWriteBulkString(rdb, "SNAPSHOT-EOF", 12) == 0) return C_ERR;
+    return C_OK;
+}
+
 /* Save the slot ranges snapshot to the file. It generates the DUMP encoded
  * representation of each key in the slot ranges and writes it to the file.
  *
@@ -2552,45 +2641,9 @@ int slotSnapshotSaveRio(int req, rio *rdb, int *error) {
     size_t migrated_keys = 0;
     mstime_t info_updated = 0;
 
-    if (unlikely(asmDebugIsFailPointActive(ASM_MIGRATE_RDB_CHANNEL, ASM_SEND_BULK_AND_STREAM)))
-        rioAbort(rdb); /* Simulate a failure */
-
-    /* Disable RDB compression for slots snapshot since compression is too
-     * expensive both in source and destination. */
-    server.rdb_compression = 0;
-
-    /* Only support a single migrate task */
-    serverAssert(listLength(asmManager->tasks) == 1);
-    asmTask *task = listNodeValue(listFirst(asmManager->tasks));
-    serverAssert(task->operation == ASM_MIGRATE);
-
-    /* Send the snapshot total inherited from the parent at fork time. */
-    char info[64];
-    int len = snprintf(info, sizeof(info), "%llu", task->total_keys);
-    if (rioWriteBulkCount(rdb, '*', 5) == 0) goto werr;
-    if (rioWriteBulkString(rdb, "CLUSTER", 7) == 0) goto werr;
-    if (rioWriteBulkString(rdb, "SYNCSLOTS", 9) == 0) goto werr;
-    if (rioWriteBulkString(rdb, "CONF", 4) == 0) goto werr;
-    if (rioWriteBulkString(rdb, "SNAPSHOT-INFO", 13) == 0) goto werr;
-    if (rioWriteBulkString(rdb, info, len) == 0) goto werr;
-
-    if (propagateModuleCommands(task, rdb) == C_ERR) goto werr;
-
-    /* Dump functions and send to destination side. */
-    rio payload;
-    createFunctionDumpPayload(&payload);
-    sds functions = payload.io.buffer.ptr;
-    if (rioWriteBulkCount(rdb, '*', 4) == 0) goto werr;
-    if (rioWriteBulkString(rdb, "FUNCTION", 8) == 0) goto werr;
-    if (rioWriteBulkString(rdb, "RESTORE", 7) == 0) goto werr;
-    if (rioWriteBulkString(rdb, functions, sdslen(functions)) == 0) {
-        sdsfree(payload.io.buffer.ptr);
-        goto werr;
-    }
-    sdsfree(payload.io.buffer.ptr);
-    /* Add the REPLACE option to the RESTORE command, to avoid error
-     * when migrating to a node with existing libraries. */
-    if (rioWriteBulkString(rdb, "REPLACE", 7) == 0) goto werr;
+    asmTask *task = asmMigrateTask();
+    serverAssert(task != NULL);
+    if (slotSnapshotWriteHeader(rdb) == C_ERR) goto werr;
 
     for (int i = 0; i < server.dbnum; i++) {
         char selectcmd[] = "*2\r\n$6\r\nSELECT\r\n";
@@ -2614,20 +2667,8 @@ int slotSnapshotSaveRio(int req, rio *rdb, int *error) {
                 while ((de = kvstoreDictIteratorNext(&kvs_di)) != NULL) {
                     /* Send slot info before the first key in the slot */
                     if (!send_slot_info) {
-                        /* Format slot info */
-                        char buf[128];
-                        int len = snprintf(buf, sizeof(buf), "%d:%lu:%lu",
-                                    k, kvstoreDictSize(db->keys, k),
-                                    kvstoreDictSize(db->expires, k));
-                        serverAssert(len > 0 && len < (int)sizeof(buf));
-
-                        /* Send slot info */
-                        if (rioWriteBulkCount(rdb, '*', 5) == 0) goto werr2;
-                        if (rioWriteBulkString(rdb, "CLUSTER", 7) == 0) goto werr2;
-                        if (rioWriteBulkString(rdb, "SYNCSLOTS", 9) == 0) goto werr2;
-                        if (rioWriteBulkString(rdb, "CONF", 4) == 0) goto werr2;
-                        if (rioWriteBulkString(rdb, "SLOT-INFO", 9) == 0) goto werr2;
-                        if (rioWriteBulkString(rdb, buf, len) == 0) goto werr2;
+                        if (slotSnapshotWriteSlotInfo(rdb, k, kvstoreDictSize(db->keys, k),
+                                                      kvstoreDictSize(db->expires, k)) == C_ERR) goto werr2;
                         send_slot_info = 1;
                     }
 
@@ -2657,10 +2698,7 @@ int slotSnapshotSaveRio(int req, rio *rdb, int *error) {
     }
 
     /* Write the end of the snapshot file command */
-    if (rioWriteBulkCount(rdb, '*', 3) == 0) goto werr;
-    if (rioWriteBulkString(rdb, "CLUSTER", 7) == 0) goto werr;
-    if (rioWriteBulkString(rdb, "SYNCSLOTS", 9) == 0) goto werr;
-    if (rioWriteBulkString(rdb, "SNAPSHOT-EOF", 12) == 0) goto werr;
+    if (slotSnapshotWriteEOF(rdb) == C_ERR) goto werr;
     return C_OK;
 
 werr2:
@@ -2879,7 +2917,11 @@ void asmSendStreamEofIfDrained(asmTask *task) {
 }
 
 void asmBeforeSleep(void) {
+    /* Process any pending trim jobs. */
     asmTrimJobProcessPending();
+    
+    /* start bg trims waiting for a hybrid save that has let go of their slots. */
+    asmTrimJobProcessSaveWait();
 
     if (listLength(asmManager->tasks) == 0) return;
     asmTask *task = listNodeValue(listFirst(asmManager->tasks));
@@ -2895,7 +2937,7 @@ void asmBeforeSleep(void) {
         /* Copy the latest child-info counter into the active task here, keeping
          * childinfo independent of ASM. A small reporting delay is acceptable. */
         if (task->state == ASM_SEND_BULK_AND_STREAM)
-            task->migrated_keys = server.stat_current_save_keys_processed;
+            task->migrated_keys = hybsnapSaveKeysProcessed(server.stat_current_save_keys_processed);
 
         if (task->cross_slot_during_propagating) {
             asmTaskCancel(task, "propagating cross slot command");
@@ -3154,6 +3196,14 @@ int isSlotInTrimJob(int slot) {
         if (slotRangeArrayOverlaps(job->slots, &req))
             return 1;
     }
+
+    /* Check if the slot is in a background trim waiting for a hybrid save. */
+    listRewind(asmManager->save_wait_trim_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        asmTrimJob *job = listNodeValue(ln);
+        if (slotRangeArrayOverlaps(job->slots, &req))
+            return 1;
+    }
     return 0;
 }
 
@@ -3312,7 +3362,39 @@ static asmTrimJob *asmTrimJobCreate(slotRangeArray *slots, uint64_t client_id, i
     job->slots = slots;
     job->client_id = client_id;
     job->migration_cleanup = migration_cleanup;
+    job->held_slot = -1;
     return job;
+}
+
+/* One trimmed key into the job's histogram deltas (either thread, the job
+ * is private to the trim). */
+static void asmTrimJobAccountKv(asmTrimJob *trim_job, kvobj *kv) {
+    if (!kv) return;
+
+    /* INFO Streams rows (bg trim frees streams without streamKeyRemoved).
+     * Safe to read here: the trimmed slots are in a detached kvstore this
+     * thread owns. Gated on the state captured at schedule, not the live
+     * config, and only samples stamped with the captured generation are
+     * tallied; completion re-validates that generation. */
+    if (trim_job->bg->track_stream_stats && kv->type == OBJ_STREAM) {
+        streamTallyStreamSamples(kv->ptr, trim_job->bg->delta_stream_hist, trim_job->bg->stream_stats_epoch);
+    }
+
+    int64_t *keysizes_row = keysizesHistRow(trim_job->bg->delta_keysizes_hist, kv->type);
+    if (!keysizes_row) return; /* untracked type, e.g. OBJ_MODULE */
+
+    size_t len = getObjectLength(kv);
+    /* Strings, streams and bitmaps can be empty. */
+    int size_bin = (len == 0) ? 0 : min(log2ceil(len) + 1, MAX_KEYSIZES_BINS - 1);
+    keysizes_row[size_bin]++;
+
+    if (server.memory_tracking_enabled) {
+        int64_t *allocsizes_row = keysizesHistRow(trim_job->bg->delta_allocsizes_hist, kv->type);
+        size_t alloc_size = kvobjAllocSize(kv);
+        int alloc_bin = (alloc_size == 0) ? 0 :
+                        min(log2ceil(alloc_size) + 1, MAX_KEYSIZES_BINS - 1);
+        allocsizes_row[alloc_bin]++;
+    }
 }
 
 /* Populate the histogram deltas while the detached slot dictionaries are
@@ -3322,40 +3404,16 @@ static void asmTrimJobPopulateDeltaHistograms(kvstore *kvs, void *userdata) {
     asmTrimJob *trim_job = userdata;
     serverAssert(trim_job && trim_job->bg);
 
-    kvstoreIterator kvs_it;
-    kvstoreIteratorInit(&kvs_it, kvs);
-    dictEntry *de;
-
-    while ((de = kvstoreIteratorNext(&kvs_it)) != NULL) {
-        kvobj *kv = dictGetKV(de);
-        if (!kv) continue;
-
-        /* INFO Streams rows (bg trim frees streams without streamKeyRemoved).
-         * Safe to read here: the trimmed slots are in a detached kvstore this
-         * thread owns. Gated on the state captured at schedule, not the live
-         * config, and only samples stamped with the captured generation are
-         * tallied; completion re-validates that generation. */
-        if (trim_job->bg->track_stream_stats && kv->type == OBJ_STREAM) {
-            streamTallyStreamSamples(kv->ptr, trim_job->bg->delta_stream_hist, trim_job->bg->stream_stats_epoch);
-        }
-
-        int64_t *keysizes_row = keysizesHistRow(trim_job->bg->delta_keysizes_hist, kv->type);
-        if (!keysizes_row) continue; /* untracked type, e.g. OBJ_MODULE */
-
-        size_t len = getObjectLength(kv);
-        /* Strings, streams and bitmaps can be empty. */
-        int size_bin = (len == 0) ? 0 : min(log2ceil(len) + 1, MAX_KEYSIZES_BINS - 1);
-        keysizes_row[size_bin]++;
-
-        if (server.memory_tracking_enabled) {
-            int64_t *allocsizes_row = keysizesHistRow(trim_job->bg->delta_allocsizes_hist, kv->type);
-            size_t alloc_size = kvobjAllocSize(kv);
-            int alloc_bin = (alloc_size == 0) ? 0 :
-                            min(log2ceil(alloc_size) + 1, MAX_KEYSIZES_BINS - 1);
-            allocsizes_row[alloc_bin]++;
-        }
+    for (int didx = 0; didx < kvstoreNumDicts(kvs); didx++) {
+        dict *d = kvstoreGetDict(kvs, didx);
+        if (!d) continue;
+        kvstoreDictIterator it;
+        kvstoreInitDictSafeIterator(&it, kvs, didx);
+        dictEntry *de;
+        while ((de = kvstoreDictIteratorNext(&it)) != NULL) 
+            asmTrimJobAccountKv(trim_job, dictGetKV(de));
+        kvstoreResetDictIterator(&it);
     }
-    kvstoreIteratorReset(&kvs_it);
 }
 
 /* Complete a background trim in the main thread after lazyfree finishes.
@@ -3500,6 +3558,63 @@ static void asmTriggerBackgroundTrim(asmTrimJob *job) {
     asmUnblockMasterAfterTrim();
 }
 
+/* Does a hybrid save still hold (refcount > 1) any slot dict of the job? Resumes
+ * from the job's cursor and moves it past released slots, which stay released: a
+ * save leaves slots under a trim job out of its freeze. */
+static int asmTrimJobHeldBySave(asmTrimJob *job) {
+    slotRangeArray *slots = job->slots;
+    while (job->held_range < slots->num_ranges) {
+        slotRange *r = &slots->ranges[job->held_range];
+        if (job->held_slot < 0) job->held_slot = r->start;
+        for (; job->held_slot <= r->end; job->held_slot++) {
+            dict *d = kvstoreGetDict(server.db[0].keys, job->held_slot);
+            if (d && kvstoreDictRefcount(d) > 1) return 1;
+        }
+        job->held_range++;
+        job->held_slot = -1;
+    }
+    return 0;
+}
+
+/* Park a bg trim of unserved slots a hybrid save still reads: it counts as started
+ * (propagated, slots refused), but moves nothing until the save releases them all,
+ * since a held dict's keys can't be accounted off the main thread. */
+static void asmTrimJobWaitForSave(asmTrimJob *job) {
+    listAddNodeTail(asmManager->save_wait_trim_jobs, job);
+    sds str = slotRangeArrayToString(job->slots);
+    serverLog(LL_NOTICE, "Background trim for slots %s waits for a hybrid save that still reads them.", str);
+    sdsfree(str);
+}
+
+/* BeforeSleep: start bg trims waiting for a hybrid save that has let go of their slots.
+ * Not while client writes are paused or a module disables trim (as pending/active trim);
+ * already propagated, so no replica-pause gate and no cancel on a replica. */
+static void asmTrimJobProcessSaveWait(void) {
+    static int blocked = 0;
+    listNode *ln, *next;
+    for (ln = listFirst(asmManager->save_wait_trim_jobs); ln; ln = next) {
+        next = listNextNode(ln);
+        asmTrimJob *job = listNodeValue(ln);
+        if (asmTrimJobHeldBySave(job)) continue;
+        int disabled_by_module = server.cluster_module_trim_disablers > 0;
+        if (isPausedActions(PAUSE_ACTION_CLIENT_ALL) ||
+            isPausedActions(PAUSE_ACTION_CLIENT_WRITE) ||
+            disabled_by_module)
+        {
+            if (blocked == 0) {
+                blocked = 1;
+                const char *reason = disabled_by_module ? "trim is disabled by module" :
+                                                           "pause action is in effect";
+                serverLog(LL_NOTICE, "Background trims a hybrid save let go of are blocked since %s.", reason);
+            }
+            return;
+        }
+        blocked = 0;
+        listDelNode(asmManager->save_wait_trim_jobs, ln);
+        asmTriggerBackgroundTrim(job);
+    }
+}
+
 /* Trimming of slots can be triggered in several cases: 
  *  - After a successful ASM migrate operation: slots are migrated away from
  *    this node and keys that are no longer owned must be removed.
@@ -3561,13 +3676,21 @@ static int asmTrimJobStart(asmTrimJob *job) {
      *   protocol. For now, we just use active trim to trim the slots.
      * 3. Module subscribers: If any module is subscribed to TRIMMED event, we
      *   assume module needs per key notification and cannot use background trim.
-     */
+     * 4. SFLUSH of slots a hybrid save still reads: still served, so it can't
+     *   wait for the save, and bg trim can't move a held dict. Active trim
+     *   deletes through the save like any write.
+     * A bg trim of unserved slots a save holds waits instead (asmTrimJobWaitForSave),
+     * so bg trim never moves a dict a save holds. */
+    int heldbysave = asmTrimJobHeldBySave(job);
     int activetrim = server.tracking_clients != 0 ||
                      (asmManager->debug_trim_method == ASM_DEBUG_TRIM_ACTIVE) ||
                      (asmManager->debug_trim_method == ASM_DEBUG_TRIM_DEFAULT &&
-                      moduleHasSubscribersForKeyspaceEvent(NOTIFY_KEY_TRIMMED));
+                      moduleHasSubscribersForKeyspaceEvent(NOTIFY_KEY_TRIMMED)) ||
+                     (heldbysave && !job->migration_cleanup);
     if (activetrim) {
         asmTriggerActiveTrim(job);
+    } else if (heldbysave) {
+        asmTrimJobWaitForSave(job);
     } else {
         asmTriggerBackgroundTrim(job);
     }
@@ -3828,6 +3951,15 @@ void asmCancelTrimJobs(void) {
     /* Cancel pending trim jobs */
     asmCancelPendingTrimJobs();
 
+    /* Cancel background trims waiting for a hybrid save: the data they would
+     * trim is gone (a flush, a full sync) or no longer ours to touch. */
+    while (listLength(asmManager->save_wait_trim_jobs)) {
+        listNode *ln = listFirst(asmManager->save_wait_trim_jobs);
+        asmTrimJob *job = listNodeValue(ln);
+        listDelNode(asmManager->save_wait_trim_jobs, ln);
+        asmTrimJobUnblockClientAndFree(job);
+    }
+
     /* Cancel active trim jobs */
     if (listLength(asmManager->active_trim_jobs) == 0)
         return;
@@ -4003,7 +4135,8 @@ int asmIsBgTrimRunning(void) {
 int asmIsTrimInProgress(void) {
     if (!server.cluster_enabled) return 0;
     return (listLength(asmManager->active_trim_jobs) != 0 ||
-            listLength(asmManager->pending_trim_jobs) != 0);
+            listLength(asmManager->pending_trim_jobs) != 0 ||
+            listLength(asmManager->save_wait_trim_jobs) != 0);
 }
 
 

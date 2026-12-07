@@ -612,6 +612,7 @@ int setTypeConvertAndExpand(robj *setobj, int enc, unsigned long cap, int panic)
     setTypeFree(setobj); /* frees the internals but not setobj itself */
     setobj->encoding = enc;
     setobj->ptr = newptr;
+    hybsnapEnsureValueArena(setobj); /* hybrid snapshot: maybe a fresh single-allocation value */
     if (regdb) setTypeUpdateSubexpiry(regdb, setobj);
     return C_OK;
 }

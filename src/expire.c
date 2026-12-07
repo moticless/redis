@@ -246,6 +246,10 @@ static inline void activeSubexpiresCycle(int type) {
     static unsigned int currentDb = 0;
     static int currentSlot = -1;
 
+    /* Hybrid snapshot: field expiry rewrites hash values in place; fork-instant
+     * originals of slots not DONE must not be touched. Suspended for the save. */
+    if (hybsnapSaveIsInProgress()) return;
+
     /* Tracks the count of elements actively expired for the current database.
      * This count continues as long as it fails to actively expire all expired
      * elements of currentDb, indicating a possible need to adjust the value of

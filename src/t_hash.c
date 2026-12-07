@@ -1610,7 +1610,9 @@ static void hashTypeTmplDeleteFields(robj *o, robj **argv, int n, vec *vdeleted,
 #define HASH_LP_NO_TTL 0
 
 struct listpackEx *listpackExCreate(void) {
-    listpackEx *lpt = zcalloc(sizeof(*lpt));
+    /* Hybrid snapshot: born in the arena; hybsnapEnsureValueArena() moves it out
+     * with a listpack over the threshold. */
+    listpackEx *lpt = zcalloc_hybrid(sizeof(*lpt));
     lpt->meta.trash = 1;
     lpt->lp = NULL;
     return lpt;
@@ -2168,7 +2170,9 @@ GetFieldRes hashTypeGetValue(redisDb *db, kvobj *o, sds field, unsigned char **v
 
     if ((server.loading) ||
         (hfeFlags & HFE_LAZY_AVOID_FIELD_DEL) ||
-        (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)))
+        (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)) ||
+        /* Hybrid snapshot: never mutate a fork-instant original pending save on a read. */
+        (hybsnapKvobjIsPendingSave(db, o)))
         return GETF_EXPIRED;
 
     /* delete the field and propagate the deletion */
@@ -2873,8 +2877,11 @@ void hashTypeResetIterator(hashTypeIterator *hi) {
 /* Move to the next entry in the hash. Return C_OK when the next entry
  * could be found and C_ERR when the iterator reaches the end. */
 int hashTypeNext(hashTypeIterator *hi, int skipExpiredFields) {
-    /* If expired field access is allowed, don't skip expired fields during iteration */
-    if (server.allow_access_expired)
+    /* If expired field access is allowed, don't skip expired fields during
+     * iteration. Checked only when skipping was requested: the hybrid scan
+     * thread iterates with skipExpiredFields == 0 and must not read this
+     * main-thread global. */
+    if (skipExpiredFields && server.allow_access_expired)
         skipExpiredFields = 0;
 
     hi->expire_time = EB_EXPIRE_TIME_INVALID;
@@ -3268,6 +3275,7 @@ static void hashTypeConvertTmplToListpackOrHT(robj *o, int lp_enc, int with_hfe)
 
     o->ptr = new_ptr;
     o->encoding = target_enc;
+    hybsnapEnsureValueArena(o);   /* move across arena by need */
 }
 
 /* TMPL_LP -> TMPL_ARRAY */
@@ -3324,6 +3332,7 @@ void hashTypeConvertListpack(robj *o, int enc) {
         lpt->lp = o->ptr;
         o->encoding = OBJ_ENCODING_LISTPACK_EX;
         o->ptr = lpt;
+        hybsnapEnsureValueArena(o);   /* struct and listpack on one side of the arena, by size */
     } else if (enc == OBJ_ENCODING_HT) {
         hashTypeIterator hi;
         dict *dict;
@@ -3604,7 +3613,7 @@ void rdbLoadTemplateCtxDisassemble(rdbLoadTemplateCtx *ctx) {
         int disassembled = 0;
         while ((ln = listNext(&li)) != NULL) {
             rdbLoadTemplateCtxKvRef *ref = listNodeValue(ln);
-            kvobj *o = dbFind(ref->db, ref->key);
+            kvobj *o = dbFindByLink(ref->db, ref->key, NULL);   /* write intent */
             if (o == NULL) continue;
             size_t oldsize = kvobjAllocSize(o);
             if (o->encoding == OBJ_ENCODING_TMPL_LP)
@@ -4072,7 +4081,8 @@ static int hashTypeExpireIfNeeded(redisDb *db, kvobj *o) {
     if ( (server.loading) ||
          (server.allow_access_expired) ||
          (server.masterhost) ||  /* master-client or user-client, don't delete */
-         (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)))
+         (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)) ||
+         (hybsnapKvobjIsPendingSave(db, o)))   /* hybrid snapshot */
         return 0;
 
     /* Take care to expire all the fields */

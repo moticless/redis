@@ -471,7 +471,9 @@ ssize_t rdbSaveRawString(rio *rdb, unsigned char *s, size_t len) {
 
     /* Try LZF compression - under 20 bytes it's unable to compress even
      * aaaaaaaaaaaaaaaaaa so skip it */
-    if (server.rdb_compression && len > 20) {
+    int compression = (rdb && (rdb->flags & RIO_FLAG_RDB_CFG)) ?
+                      (rdb->flags & RIO_FLAG_RDB_COMPRESS) != 0 : server.rdb_compression;
+    if (compression && len > 20) {
         n = rdbSaveLzfStringObject(rdb,s,len);
         if (n == -1) return -1;
         if (n > 0) return n;
@@ -1467,7 +1469,12 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) {
         {
             /* Save min/next HFE expiration time if needed */
             if (o->encoding == OBJ_ENCODING_LISTPACK_EX) {
-                uint64_t minExpire = hashTypeGetMinExpire(o, 0);
+                /* A hybrid snapshot (RIO_FLAG_RDB_CFG) may write this on its
+                 * scan thread, where the ExpireMeta of a fork-instant original
+                 * may be rewritten by the main thread (ebuckets bookkeeping):
+                 * compute the min TTL from the listpack itself there. */
+                int accurate = rdb && (rdb->flags & RIO_FLAG_RDB_CFG);
+                uint64_t minExpire = hashTypeGetMinExpire(o, accurate);
                 /* if invalid time then save 0 */
                 if (minExpire == EB_EXPIRE_TIME_INVALID)
                     minExpire = 0;
@@ -1812,8 +1819,13 @@ size_t rdbSavedObjectLen(robj *o, robj *key, int dbid) {
  * On error -1 is returned.
  * On success if the key was actually saved 1 is returned. */
 int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid) {
-    int savelru = server.maxmemory_policy & MAXMEMORY_FLAG_LRU;
-    int savelfu = server.maxmemory_policy & MAXMEMORY_FLAG_LFU;
+    /* A rio that carries its own settings (RIO_FLAG_RDB_CFG: a hybrid
+     * snapshot) may be written off the main thread, so it also computes the LRU
+     * clock itself (the cached one reads server.hz, which the main thread
+     * adjusts) and does not apply rdb-key-save-delay (the save paces itself). */
+    int own_cfg = (rdb->flags & RIO_FLAG_RDB_CFG) != 0;
+    int savelru = own_cfg ? (rdb->flags & RIO_FLAG_RDB_LRU) != 0 : server.maxmemory_policy & MAXMEMORY_FLAG_LRU;
+    int savelfu = own_cfg ? (rdb->flags & RIO_FLAG_RDB_LFU) != 0 : server.maxmemory_policy & MAXMEMORY_FLAG_LFU;
 
     /* Save the expire time */
     if (expiretime != -1) {
@@ -1823,7 +1835,8 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
 
     /* Save the LRU info. */
     if (savelru) {
-        uint64_t idletime = estimateObjectIdleTime(val);
+        uint64_t idletime = own_cfg ? estimateObjectIdleTimeWithClock(val, getLRUClock())
+                                    : estimateObjectIdleTime(val);
         idletime /= 1000; /* Using seconds is enough and requires less space.*/
         if (rdbSaveType(rdb,RDB_OPCODE_IDLE) == -1) return -1;
         if (rdbSaveLen(rdb,idletime) == -1) return -1;
@@ -1855,8 +1868,8 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
     if (rdbSaveStringObject(rdb,key) == -1) return -1;
     if (rdbSaveObject(rdb,val,key,dbid) == -1) return -1;
 
-    /* Delay return if required (for testing) */
-    if (server.rdb_key_save_delay)
+    /* Delay return if required (for testing). */
+    if (!own_cfg && server.rdb_key_save_delay)
         debugDelay(server.rdb_key_save_delay);
 
     return 1;
@@ -2153,12 +2166,10 @@ werr:
  * When the function returns C_ERR and if 'error' is not NULL, the
  * integer pointed by 'error' is set to the value of errno just after the I/O
  * error. */
-int rdbSaveRio(int req, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
+/* Everything that precedes the databases: magic, aux fields, module aux
+ * (before), functions. Shared by rdbSaveRio() and the hybrid snapshot child. */
+int rdbSaveRioHeader(int req, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
     char magic[10];
-    uint64_t cksum;
-    long key_counter = 0;
-    unsigned long long skipped = 0;
-    int j;
 
     if (server.rdb_checksum)
         rdb->update_cksum = rioGenericUpdateChecksum;
@@ -2171,10 +2182,46 @@ int rdbSaveRio(int req, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
     if (!(req & SLAVE_REQ_RDB_EXCLUDE_FUNCTIONS) && rdbSaveFunctions(rdb) == -1) goto werr;
 
     /* Save the hash template registry (id -> field names). Template encoded
-     * hashes are then written in compact REF form (id + values) by rdbSaveKeyValuePair. */
+     * hashes are then written in compact REF form (id + values) by
+     * rdbSaveKeyValuePair. Part of the header so that every producer of the
+     * database records (this loop, the hybrid snapshot child) is preceded by it. */
     if (!(req & SLAVE_REQ_RDB_EXCLUDE_DATA)) {
         if (rdbSaveHashTemplates(rdb) == -1) goto werr;
     }
+    return C_OK;
+
+werr:
+    if (error) *error = errno;
+    return C_ERR;
+}
+
+/* Everything that follows the databases: module aux (after), EOF, checksum. */
+int rdbSaveRioFooter(int req, rio *rdb, int *error) {
+    uint64_t cksum;
+
+    if (!(req & SLAVE_REQ_RDB_EXCLUDE_DATA) && rdbSaveModulesAux(rdb, REDISMODULE_AUX_AFTER_RDB) == -1) goto werr;
+
+    /* EOF opcode */
+    if (rdbSaveType(rdb,RDB_OPCODE_EOF) == -1) goto werr;
+
+    /* CRC64 checksum. It will be zero if checksum computation is disabled, the
+     * loading code skips the check in this case. */
+    cksum = rdb->cksum;
+    memrev64ifbe(&cksum);
+    if (rioWrite(rdb,&cksum,8) == 0) goto werr;
+    return C_OK;
+
+werr:
+    if (error) *error = errno;
+    return C_ERR;
+}
+
+int rdbSaveRio(int req, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
+    long key_counter = 0;
+    unsigned long long skipped = 0;
+    int j;
+
+    if (rdbSaveRioHeader(req, rdb, error, rdbflags, rsi) == C_ERR) return C_ERR;
 
     /* save all databases, skip this if we're in functions-only mode */
     if (!(req & SLAVE_REQ_RDB_EXCLUDE_DATA)) {
@@ -2187,16 +2234,7 @@ int rdbSaveRio(int req, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
         }
     }
 
-    if (!(req & SLAVE_REQ_RDB_EXCLUDE_DATA) && rdbSaveModulesAux(rdb, REDISMODULE_AUX_AFTER_RDB) == -1) goto werr;
-
-    /* EOF opcode */
-    if (rdbSaveType(rdb,RDB_OPCODE_EOF) == -1) goto werr;
-
-    /* CRC64 checksum. It will be zero if checksum computation is disabled, the
-     * loading code skips the check in this case. */
-    cksum = rdb->cksum;
-    memrev64ifbe(&cksum);
-    if (rioWrite(rdb,&cksum,8) == 0) goto werr;
+    if (rdbSaveRioFooter(req, rdb, error) == C_ERR) return C_ERR;
     serverLog(LL_NOTICE, "BGSAVE done, %ld keys saved, %llu keys skipped, %zu bytes written.", key_counter, skipped, rdb->processed_bytes);
     return C_OK;
 
@@ -2353,12 +2391,16 @@ int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
     pid_t childpid;
 
     if (hasActiveChildProcess()) return C_ERR;
+    /* Hybrid snapshot: the scan thread and its child write the file; the
+     * stock child below runs only when hybrid_snapshot.c declines (switch off,
+     * functions-only request, or a module without the opt-in). */
+    if (hybsnapSaveEligible(HYBSNAP_SAVE_RDB, req)) return hybsnapStartSaveBackground(req, filename, rsi, rdbflags);
     server.stat_rdb_saves++;
 
     server.dirty_before_bgsave = server.dirty;
     server.lastbgsave_try = time(NULL);
 
-    if ((childpid = redisFork(CHILD_TYPE_RDB)) == 0) {
+    if ((childpid = redisFork(CHILD_TYPE_RDB, REDIS_FORK_DEFAULT)) == 0) {
         int retval;
 
         /* Child */
@@ -5583,6 +5625,8 @@ void backgroundSaveDoneHandler(int exitcode, int bysignal) {
  * the child did not exit for an error, but because we wanted), and performs
  * the cleanup needed. */
 void killRDBChild(void) {
+    /* Hybrid snapshot: stop the scan thread and unfreeze the keyspace */
+    hybsnapSaveAbort();
     kill(server.child_pid, SIGUSR1);
     /* Because we are not using here waitpid (like we have in killAppendOnlyChild
      * and TerminateModuleForkChild), all the cleanup operations is done by
@@ -5614,6 +5658,10 @@ int rdbSaveToSlavesSockets(int req, rdbSaveInfo *rsi) {
     /* Even if the previous fork child exited, don't start a new one until we
      * drained the pipe. */
     if (server.rdb_pipe_conns) return C_ERR;
+
+    /* Hybrid snapshot: the child streams the replicas from the scan thread's
+     * channels; the stock child below runs when hybrid_snapshot.c declines. */
+    if (hybsnapSaveEligible(HYBSNAP_SAVE_SOCKETS, req)) return hybsnapStartSaveToSlavesSockets(req, rsi);
 
     if (!rdb_channel) {
         /* Before to fork, create a pipe that is used to transfer the rdb bytes to
@@ -5666,7 +5714,7 @@ int rdbSaveToSlavesSockets(int req, rdbSaveInfo *rsi) {
     }
 
     /* Create the child process. */
-    if ((childpid = redisFork(CHILD_TYPE_RDB)) == 0) {
+    if ((childpid = redisFork(CHILD_TYPE_RDB, REDIS_FORK_DEFAULT)) == 0) {
         /* Child */
         int retval, dummy;
         rio rdb;

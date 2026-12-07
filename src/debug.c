@@ -624,6 +624,16 @@ void debugCommand(client *c) {
 #endif
 "OBJECT <key>",
 "    Show low level info about `key` and associated value.",
+"HYBRID-SNAPSHOT PLACEMENT [<dbid>]",
+"    Hybrid snapshot: placement statistics of the keyspace (arena vs class).",
+"HYBRID-SNAPSHOT DRIFT [<dbid>]",
+"    Hybrid snapshot: list up to 50 keys whose value placement disagrees with its class.",
+"HYBRID-SNAPSHOT WINDOW-BUCKETS [<n>]",
+"    Hybrid snapshot: get or set the number of buckets per scan-thread window.",
+"HYBRID-SNAPSHOT ARENA-LIMIT <bytes>",
+"    Hybrid snapshot test aid: the hybrid arena takes no new address space past <bytes> of its range.",
+"HYBRID-SNAPSHOT STATS",
+"    Hybrid snapshot: diagnostic counters of the running or last save.",
 "DROP-CLUSTER-PACKET-FILTER <packet-type>",
 "    Drop all packets that match the filtered type. Set to -1 allow all packets.",
 "ENABLE-KEYMETA-RUNTIME-REGISTRATION <0|1>",
@@ -858,6 +868,8 @@ NULL
             return;
         server.cluster_drop_packet_filter = packet_type;
         addReply(c,shared.ok);
+    } else if (hybsnapDebugCommand(c)) {
+        /* HYBRID-SNAPSHOT PLACEMENT | DRIFT | WINDOW-BUCKETS | ARENA-LIMIT | STATS: replied by hybrid_snapshot.c */
     } else if (!strcasecmp(c->argv[1]->ptr,"object") && c->argc == 3) {
         kvobj *kv;
         char *strenc;
@@ -2513,9 +2525,21 @@ void logServerInfo(void) {
     sds infostring, clients;
     serverLogRaw(LL_WARNING|LL_RAW, "\n------ INFO OUTPUT ------\n");
     int all = 0, everything = 0;
-    robj *argv[1];
-    argv[0] = createStringObject("all", strlen("all"));
-    dict *section_dict = genInfoSectionDict(argv, 1, NULL, &all, &everything);
+    robj *argv[16];
+    int argc = 0;
+    const char *const *keep = hybsnapCrashReportInfoSections();
+    if (keep) {
+        /* A child forked without the keyspace (the hybrid save child, a
+         * REDISMODULE_FORK_NO_KEYSPACE module fork) has none mapped: only the
+         * sections that do not read it are safe inside this handler. */
+        serverLogRaw(LL_WARNING|LL_RAW, server.in_fork_child == CHILD_TYPE_MODULE ?
+            "module fork child without keyspace: INFO memory, keyspace, keysizes and hotkeys skipped (the keyspace is not mapped in this process)\n" :
+            "hybrid save child: INFO memory, keyspace, keysizes and hotkeys skipped (the keyspace is not mapped in this process)\n");
+        for (int i = 0; keep[i]; i++) argv[argc++] = createStringObject(keep[i], strlen(keep[i]));
+    } else {
+        argv[argc++] = createStringObject("all", strlen("all"));
+    }
+    dict *section_dict = genInfoSectionDict(argv, argc, NULL, &all, &everything);
     infostring = genRedisInfoString(section_dict, all, everything);
     if (server.cluster_enabled){
         infostring = genClusterDebugString(infostring);
@@ -2527,7 +2551,7 @@ void logServerInfo(void) {
     sdsfree(infostring);
     sdsfree(clients);
     releaseInfoSectionDict(section_dict);
-    decrRefCount(argv[0]);
+    for (int i = 0; i < argc; i++) decrRefCount(argv[i]);
 }
 
 /* Log certain config values, which can be used for debugging */
@@ -2695,6 +2719,10 @@ static void killMainThread(void) {
  * Currently Redis does this only on crash (for instance on SIGSEGV) in order
  * to perform a fast memory check without other threads messing with memory. */
 void killThreads(void) {
+    /* A fork child has exactly one thread: the parent's pthread handles are
+     * stale here and pthread_cancel on them faulted inside the crash handler
+     * (the hybrid save child), which left the reduced report. */
+    if (server.in_fork_child) return;
     killMainThread();
     bioKillThreads();
     killIOThreads();

@@ -300,8 +300,11 @@ void dbgRunAssertions(redisDb *db) {
  * expired on replicas even if the master is lagging expiring our key via DELs
  * in the replication link. */
 kvobj *lookupKey(redisDb *db, robj *key, int flags, dictEntryLink *link) {
-
-    kvobj *val = dbFindByLink(db, key->ptr, link);
+    /* Write intent matters during a hybrid snapshot: a link lookup on a key
+     * pending save prepares it for the write (the key is emitted ahead of the
+     * scan, see kvstoreDictFindLink), so reads use the plain find. Only writers pass a link. */
+    kvobj *val = (flags & LOOKUP_WRITE) ? dbFindByLink(db, key->ptr, link)
+                                        : dbFind(db, key->ptr);
 
     if (val) {
         /* Forcing deletion of expired keys on a replica makes the replica
@@ -631,6 +634,7 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
     }
     kvobj *old = dictGetKV(*link);
     kvobj *kvNew;
+    debugServerAssert(hybsnapKvobjIsWritable(db, old));
 
     int64_t oldlen = (int64_t) getObjectLength(old);
     int oldtype = old->type;
@@ -700,6 +704,7 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
         /* Set new to old to keep the old object. Set old to val to be freed below. */
         kvNew = old;
         old = val;
+        hybsnapEnsureValueArena(kvNew); /* move across arena if threshold crossed */
 
         /* Handle TTL in the optimization path */
         if ((!keepTTL) && (oldExpire >= 0))
@@ -918,6 +923,7 @@ int dbGenericDelete(redisDb *db, robj *key, int async, int flags) {
 
     if (link) {
         kvobj *kv = dictGetKV(*link);
+        debugServerAssert(hybsnapKvobjIsWritable(db, kv));
 
         int64_t oldlen = (int64_t) getObjectLength(kv);
         int type = kv->type;
@@ -1031,6 +1037,7 @@ kvobj *dbUnshareStringValue(redisDb *db, robj *key, kvobj *kv) {
 /* Like dbUnshareStringValue(), but accepts a optional link,
  * which can be used if we already have one, thus saving the dbFind call. */
 kvobj *dbUnshareStringValueByLink(redisDb *db, robj *key, kvobj *o, dictEntryLink link) {
+    debugServerAssert(hybsnapKvobjIsWritable(db, o));
     serverAssert(o->type == OBJ_STRING);
     if (o->refcount != 1 || o->encoding != OBJ_ENCODING_RAW) {
         robj *decoded = getDecodedObject(o);
@@ -1062,7 +1069,10 @@ long long emptyDbStructure(redisDb *dbarray, int dbnum, int async,
 
     for (int j = startdb; j <= enddb; j++) {
         removed += kvstoreSize(dbarray[j].keys);
-        if (async) {
+        if (emptyDbDetachToSnapshot(&dbarray[j])) {
+            /* A hybrid snapshot is scanning this db: it took the structures,
+             * the db is empty from here on (see lazyfree.c). */
+        } else if (async) {
             /* emptyDbAsync also swaps blessed_keys and frees the old one on BIO. */
             emptyDbAsync(&dbarray[j]);
         } else {
@@ -1098,6 +1108,16 @@ long long emptyDbStructure(redisDb *dbarray, int dbnum, int async,
  * database(s). Otherwise -1 is returned in the specific case the
  * DB number is out of range, and errno is set to EINVAL. */
 long long emptyData(int dbnum, int flags, void(callback)(dict*)) {
+    /* A hybrid save scans the live dicts from a thread, so a db emptied
+     * while it runs hands its structures to the save (emptyDbStructure,
+     * emptyDbDetachToSnapshot) and the save finishes with the fork-instant
+     * data, as a classic fork child does from its copy. That holds for every
+     * caller: FLUSHDB, and the dbnum == -1 callers (FLUSHALL, DEBUG
+     * RELOAD/LOADAOF, a full-sync load, CLUSTER RESET, RM_ResetDataset).
+     * Where the classic save kills its RDB child (FLUSHALL after emptying, the full-sync
+     * load before it) the caller's killRDBChild() ends the hybrid save too
+     * (hybsnapSaveAbort is hooked into it); the other callers leave it running,
+     * as the classic save does. */
     int async = (flags & EMPTYDB_ASYNC);
     int with_functions = !(flags & EMPTYDB_NOFUNCTIONS);
     RedisModuleFlushInfoV1 fi = {REDISMODULE_FLUSHINFO_VERSION,!async,dbnum};
@@ -1251,7 +1271,11 @@ long long dbTotalServerKeyCount(void) {
  * - signal: if true, trigger WATCH and client-side tracking invalidation
  */
 void keyModified(client *c, redisDb *db, robj *key, robj *val, int signal) {
-    if (val) updateLRM(val);
+    if (val) {
+        debugServerAssert(val->iskvobj);   /* a key's value */
+        debugServerAssert(hybsnapKvobjIsWritable(db, (kvobj *)val));
+        updateLRM(val);
+    }
     if (signal) {
         touchWatchedKey(db,key);
         trackingInvalidateKey(c,key,1);
@@ -2733,6 +2757,10 @@ void scanDatabaseForDeletedKeys(redisDb *emptied, redisDb *replaced_with, slotRa
  * Returns C_ERR if at least one of the DB ids are out of range, otherwise
  * C_OK is returned. */
 int dbSwapDatabases(int id1, int id2) {
+    /* A hybrid snapshot scans kvstores, not db ids: the swap moves a scanned
+     * kvstore to another db, its keys are still serialized under the db id
+     * they had at the fork instant (stock and Valkey semantics), and the
+     * snapshot hooks resolve the owning db at call time. No abort needed. */
     if (id1 < 0 || id1 >= server.dbnum ||
         id2 < 0 || id2 >= server.dbnum) return C_ERR;
     if (id1 == id2) return C_OK;
@@ -2882,6 +2910,7 @@ int removeExpire(redisDb *db, robj *key) {
     dictEntry *de = *link;
     kvobj *kv = dictGetKV(de);
     kvobj *newkv = kvobjSetExpire(kv, -1);
+    debugServerAssert(hybsnapKvobjIsWritable(db, kv));
     serverAssert(newkv == kv);
     kvstoreDictTwoPhaseUnlinkFree(db->expires, slot, link, table);
     return 1;
@@ -2921,6 +2950,7 @@ kvobj *setExpireByLink(client *c, redisDb *db, sds key, long long when, dictEntr
     }
     kvobj *kv = dictGetKV(*keyLink);
     long long old_when = kvobjGetExpire(kv);
+    debugServerAssert(hybsnapKvobjIsWritable(db, kv));
 
     if (old_when != -1) { /* old expire */
         kvobj *kvnew = kvobjSetExpire(kv, when); /* release kv if reallocated */
@@ -3248,11 +3278,17 @@ static kvobj *dbFindGeneric(kvstore *kvs, sds key) {
     return (res) ? dictGetKey(res) : NULL;
 }
 
+/* Find a KV in the main db, read-only: a caller that modifies the value or
+ * the key must look it up with dbFindByLink() (or lookupKeyWrite*()), which
+ * lets a running hybrid snapshot prepare the key for the write first. One
+ * exception: a value whose top-level pointer never moves (e.g. streams, as
+ * XACK writes them) may be written after a read lookup, see
+ * hybsnapKvobjIsWritable(). */
 kvobj *dbFind(redisDb *db, sds key) {
     return dbFindGeneric(db->keys, key);
 }
 
-/* Find a KV in the main db. Return also link to it.
+/* Find a KV in the main db, with write intent. Return also link to it.
  *
  * plink - If found, set to the link of the key in the dict.
  *         If not found, set to the bucket where the key should be added.

@@ -162,7 +162,12 @@ void* activeDefragAllocWithoutFree(void *ptr) {
      * make sure not to use the thread cache. so that we don't get back the same
      * pointers we try to free */
     size = zmalloc_usable_size(ptr);
+#ifdef HAVE_HYBRID_ARENA
+    /* Hybrid arena memory must stay in the arena. */
+    newptr = zmalloc_in_hybrid_arena(ptr) ? zmalloc_hybrid_arena_no_tcache(size) : zmalloc_no_tcache(size);
+#else
     newptr = zmalloc_no_tcache(size);
+#endif
     memcpy(newptr, ptr, size);
     server.stat_active_defrag_hits++;
     return newptr;
@@ -2145,7 +2150,10 @@ static int activeDefragTimeProc(struct aeEventLoop *eventLoop, long long id, voi
     }
 
     if (hasActiveChildProcess()) {
-        /* If there's a child process, pause the defrag, polling until the child completes. */
+        /* If there's a child process, pause the defrag, polling until the child completes.
+         * The hybrid snapshot relies on this rule too: its save has a child for its whole
+         * life, so the kvstore defrag entry points (kvstoreDictScanDefrag, kvstoreDictLUTDefrag),
+         * which bypass the snapshot hooks, never meet a frozen dict. */
         defrag.timeproc_end_time = 0; /* prevent starvation recovery */
         return 100;
     }

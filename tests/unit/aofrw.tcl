@@ -72,7 +72,7 @@ start_server {tags {"aofrw external:skip debug_defrag:skip"} overrides {aof-use-
         # disable AOF and wait for the child to be killed
         r config set appendonly no
         wait_for_condition 50 100 {
-            [string match {*Killing*AOF*child*} [exec tail -5 < [srv 0 stdout]]]
+            [string match {*Killing*AOF*child*} [exec tail -10 < [srv 0 stdout]]]
         } else {
             fail "Can't find 'Killing AOF child' into recent logs"
         }

@@ -111,8 +111,7 @@ void createDumpPayload(rio *payload, robj *o, robj *key, int dbid, int flags, si
     payload->flags |= RIO_FLAG_DUMP_PAYLOAD;
 
     /* Skip compression when the caller asked for raw bytes. */
-    int prev_comp = server.rdb_compression;
-    if (flags & DUMP_PAYLOAD_DONT_COMPRESS) server.rdb_compression = 0;
+    if (flags & DUMP_PAYLOAD_DONT_COMPRESS) payload->flags |= RIO_FLAG_RDB_CFG;
 
     /* Save key metadata if present (TTL is handled separately via command
      * args). AOF RESTORE payloads omit it because AOF rewrite handles module
@@ -121,8 +120,6 @@ void createDumpPayload(rio *payload, robj *o, robj *key, int dbid, int flags, si
         serverAssert(rdbSaveKeyMetadata(payload, key, o, dbid) != -1);
     serverAssert(rdbSaveObjectType(payload,o));
     serverAssert(rdbSaveObject(payload,o,key,dbid));
-
-    server.rdb_compression = prev_comp;
 
     /* Write the footer, this is how it looks like:
      * ----------------+---------------------+---------------+

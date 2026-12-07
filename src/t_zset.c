@@ -1664,6 +1664,7 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
         zfree(zs);
         zobj->ptr = zl;
         zobj->encoding = OBJ_ENCODING_LISTPACK;
+        hybsnapEnsureValueArena(zobj); /* hybrid snapshot: a fresh single-allocation value */
     } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
         if (encoding == OBJ_ENCODING_SKIPLIST) {
             zs = zmalloc(sizeof(*zs));
@@ -1703,6 +1704,7 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
         zbtreeFree(zobj->ptr);
         zobj->ptr = zl;
         zobj->encoding = OBJ_ENCODING_LISTPACK;
+        hybsnapEnsureValueArena(zobj); /* hybrid snapshot: a fresh single-allocation value */
     } else {
         serverPanic("Unknown sorted set encoding");
     }

@@ -351,7 +351,298 @@ void zfree_with_flags(void *ptr, int flags) {
     update_zmalloc_stat_free(zmalloc_size(ptr));
     dallocx(ptr, flags);
 }
+
+/* Sized free with explicit jemalloc flags (arena / tcache selection). 'size'
+ * must be the usable size so used_memory accounting stays accurate. */
+static inline void zfree_with_size_and_flags(void *ptr, size_t size, int flags) {
+    if (ptr == NULL) return;
+    update_zmalloc_stat_free(size);
+    je_sdallocx(ptr, size, flags);
+}
 #endif
+
+/* ============================================================================
+ * Hybrid arena: reserved DONTFORK address range + jemalloc extent hooks
+ * ============================================================================ */
+#ifdef HAVE_HYBRID_ARENA
+#include <sys/mman.h>
+#include <stdbool.h>
+
+char *zmalloc_hybrid_arena_lo = NULL;
+char *zmalloc_hybrid_arena_hi = NULL;
+static char *hybrid_arena_bump = NULL;               /* atomic bump pointer inside [lo,hi) */
+static char *hybrid_arena_limit = NULL;              /* no extent past it: hi, or lower (a test aid) */
+static int hybrid_arena_full = 0;                    /* latched: a request found the arena full (atomic) */
+static unsigned zmalloc_hybrid_arena = UINT_MAX;     /* jemalloc arena index; zmalloc_hybrid_arena_index() */
+int zmalloc_hybrid_arena_active = 0;                 /* placement gate, see zmalloc.h */
+static extent_hooks_t *hybrid_arena_default_hooks = NULL;
+static extent_hooks_t hybrid_arena_hooks;            /* must outlive the arena */
+static __thread int hybrid_arena_thread_flags = 0;   /* MALLOCX_ARENA|MALLOCX_TCACHE, 0 = uninit */
+static int hybrid_arena_forkable = 0;                /* 1 while the range is MADV_DOFORK (classic fork fallback) */
+
+/* Carve [aligned, aligned+size) out of the reservation and make it RW. The
+ * whole reservation carries VM_DONTCOPY; mprotect splits the VMA but keeps
+ * the flag. Fresh pages are zero. new_addr hints are honoured only when they
+ * coincide with the bump pointer (jemalloc falls back gracefully on NULL). */
+static void *hybridArenaExtentAlloc(extent_hooks_t *hooks, void *new_addr, size_t size,
+                               size_t alignment, bool *zero, bool *commit, unsigned arena_ind)
+{
+    (void)hooks; (void)arena_ind;
+    char *cur, *aligned, *next;
+    do {
+        cur = __atomic_load_n(&hybrid_arena_bump, __ATOMIC_RELAXED);
+        aligned = (char *)(((uintptr_t)cur + alignment - 1) & ~((uintptr_t)alignment - 1));
+        if (new_addr != NULL && (char *)new_addr != aligned) return NULL;
+        next = aligned + size;
+        if (next < aligned || next > __atomic_load_n(&hybrid_arena_limit, __ATOMIC_RELAXED))
+            return NULL;   /* range used up: the caller falls back to the default arena */
+    } while (!__atomic_compare_exchange_n(&hybrid_arena_bump, &cur, next, 0,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    if (mprotect(aligned, size, PROT_READ | PROT_WRITE) != 0) return NULL;
+    *zero = true;
+    *commit = true;
+    return aligned;
+}
+
+/* Never give VA back: report failure so jemalloc retains the extent. */
+static bool hybridArenaExtentDalloc(extent_hooks_t *hooks, void *addr, size_t size, bool committed, unsigned arena_ind) {
+    (void)hooks; (void)addr; (void)size; (void)committed; (void)arena_ind;
+    return true;
+}
+
+static void hybridArenaExtentDestroy(extent_hooks_t *hooks, void *addr, size_t size, bool committed, unsigned arena_ind) {
+    (void)hooks; (void)addr; (void)size; (void)committed; (void)arena_ind;
+}
+
+static bool hybridArenaExtentCommit(extent_hooks_t *hooks, void *addr, size_t size, size_t offset,
+                               size_t length, unsigned arena_ind)
+{
+    (void)hooks; (void)size; (void)arena_ind;
+    return mprotect((char *)addr + offset, length, PROT_READ | PROT_WRITE) != 0;
+}
+
+/* Decommit is reported unsupported: jemalloc then purges (MADV_DONTNEED /
+ * MADV_FREE via the default purge hooks, which keep the VMA flags). This is
+ * the same behaviour as the default hooks on an overcommitting Linux. A real
+ * decommit via mmap(MAP_FIXED) would replace the mapping and lose DONTFORK. */
+static bool hybridArenaExtentDecommit(extent_hooks_t *hooks, void *addr, size_t size, size_t offset,
+                                 size_t length, unsigned arena_ind)
+{
+    (void)hooks; (void)addr; (void)size; (void)offset; (void)length; (void)arena_ind;
+    return true;
+}
+
+static int hybridArenaReserve(void) {
+    static const size_t sizes[] = {
+        (size_t)1 << 44, (size_t)1 << 42, (size_t)1 << 40, (size_t)1 << 38, (size_t)1 << 36
+    };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        void *p = mmap(NULL, sizes[i], PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) continue;
+        if (madvise(p, sizes[i], MADV_DONTFORK) != 0) {
+            munmap(p, sizes[i]);
+            return 0;
+        }
+        zmalloc_hybrid_arena_lo = p;
+        zmalloc_hybrid_arena_hi = (char *)p + sizes[i];
+        hybrid_arena_limit = zmalloc_hybrid_arena_hi;
+        hybrid_arena_bump = p;
+        return 1;
+    }
+    return 0;
+}
+
+int zmalloc_hybrid_arena_init(void) {
+    if (zmalloc_hybrid_arena != UINT_MAX) return 1;
+
+    size_t sz = sizeof(extent_hooks_t *);
+    if (je_mallctl("arena.0.extent_hooks", &hybrid_arena_default_hooks, &sz, NULL, 0) != 0 ||
+        hybrid_arena_default_hooks == NULL)
+        return 0;
+    if (!hybridArenaReserve()) return 0;
+
+    hybrid_arena_hooks = *hybrid_arena_default_hooks;       /* keeps NULL purge hooks when unsupported */
+    hybrid_arena_hooks.alloc = hybridArenaExtentAlloc;
+    hybrid_arena_hooks.dalloc = hybridArenaExtentDalloc;
+    hybrid_arena_hooks.destroy = hybridArenaExtentDestroy;
+    hybrid_arena_hooks.commit = hybridArenaExtentCommit;
+    hybrid_arena_hooks.decommit = hybridArenaExtentDecommit;
+    /* purge_lazy, purge_forced, split, merge: defaults (madvise / bookkeeping). */
+
+    /* arenas.create would allocate the arena's own metadata through these
+     * hooks (DONTFORK), crashing jemalloc's post-fork child handler; the ext
+     * variant lets metadata use the default (forkable) mappings. Mirrors
+     * jemalloc 5.3's internal arena_config_t. */
+    struct { extent_hooks_t *extent_hooks; bool metadata_use_hooks; } cfg = {
+        .extent_hooks = &hybrid_arena_hooks,
+        .metadata_use_hooks = false,
+    };
+    unsigned arena;
+    sz = sizeof(arena);
+    if (je_mallctl("experimental.arenas_create_ext", &arena, &sz, &cfg, sizeof(cfg)) != 0) {
+        munmap(zmalloc_hybrid_arena_lo, zmalloc_hybrid_arena_hi - zmalloc_hybrid_arena_lo);
+        zmalloc_hybrid_arena_lo = zmalloc_hybrid_arena_hi = hybrid_arena_bump = hybrid_arena_limit = NULL;
+        return 0;
+    }
+    zmalloc_hybrid_arena = arena;
+    return 1;
+}
+
+void zmalloc_hybrid_arena_set_active(int active) {
+    zmalloc_hybrid_arena_active = (zmalloc_hybrid_arena != UINT_MAX) && active && !zmalloc_hybrid_arena_is_full();
+}
+
+/* Flip the whole reserved range between MADV_DONTFORK (children never map it)
+ * and MADV_DOFORK (a classic fork child sees it, at copy-on-write cost). The
+ * flag is per VMA and the range is one reservation split only by mprotect,
+ * so one madvise over [lo, hi) covers every extent, present and future
+ * (alloc/commit never re-apply a flag). Affects forks made after the call
+ * only; running children are unaffected. Returns 1 on success. */
+int zmalloc_hybrid_arena_set_forkable(int forkable) {
+    if (zmalloc_hybrid_arena == UINT_MAX) return 0;
+    if (hybrid_arena_forkable == !!forkable) return 1;
+    if (madvise(zmalloc_hybrid_arena_lo, zmalloc_hybrid_arena_hi - zmalloc_hybrid_arena_lo,
+                forkable ? MADV_DOFORK : MADV_DONTFORK) != 0)
+        return 0;
+    hybrid_arena_forkable = !!forkable;
+    return 1;
+}
+int zmalloc_hybrid_arena_is_forkable(void) { return hybrid_arena_forkable; }
+unsigned zmalloc_hybrid_arena_index(void) { return zmalloc_hybrid_arena; }
+
+void zmalloc_hybrid_arena_va_stats(size_t *reserved, size_t *used) {
+    if (reserved) *reserved = zmalloc_hybrid_arena_hi - zmalloc_hybrid_arena_lo;
+    if (used) *used = __atomic_load_n(&hybrid_arena_bump, __ATOMIC_RELAXED) - zmalloc_hybrid_arena_lo;
+}
+
+/* 1 once a request found the arena full. Latched until restart: placement
+ * stays off, zmalloc_hybrid_arena_set_active() cannot turn it back on. */
+int zmalloc_hybrid_arena_is_full(void) { return __atomic_load_n(&hybrid_arena_full, __ATOMIC_RELAXED); }
+
+/* Test aid: the arena takes no new extent past 'bytes' of its range. Memory
+ * it already holds stays usable. 0: the whole range again, and the latch is
+ * cleared (the C unit tests go on with a working arena). */
+void zmalloc_hybrid_arena_set_va_limit(size_t bytes) {
+    if (zmalloc_hybrid_arena_lo == NULL) return;
+    size_t len = zmalloc_hybrid_arena_hi - zmalloc_hybrid_arena_lo;
+    if (bytes == 0) __atomic_store_n(&hybrid_arena_full, 0, __ATOMIC_RELAXED);
+    if (bytes == 0 || bytes > len) bytes = len;
+    __atomic_store_n(&hybrid_arena_limit, zmalloc_hybrid_arena_lo + bytes, __ATOMIC_RELAXED);
+}
+
+int zmalloc_hybrid_arena_range(void **lo, size_t *len) {
+    *lo = zmalloc_hybrid_arena_lo;
+    *len = zmalloc_hybrid_arena_hi - zmalloc_hybrid_arena_lo;
+    return zmalloc_hybrid_arena_lo != NULL;
+}
+
+/* Per-thread flags: the arena plus an explicit tcache created lazily. Explicit
+ * tcaches may be used by one thread at a time (jemalloc), hence per thread;
+ * only arena blocks ever pass through them, so they cannot hand arena memory
+ * to default allocations or vice versa. Threads are long lived: never destroyed. */
+static int hybridArenaThreadFlagsInit(void) {
+    unsigned tcache;
+    size_t sz = sizeof(tcache);
+    int flags = MALLOCX_ARENA(zmalloc_hybrid_arena);
+    if (je_mallctl("tcache.create", &tcache, &sz, NULL, 0) == 0)
+        flags |= MALLOCX_TCACHE(tcache);
+    else
+        flags |= MALLOCX_TCACHE_NONE;
+    hybrid_arena_thread_flags = flags;
+    return flags;
+}
+
+static inline int hybridArenaFlags(void) {
+    int flags = hybrid_arena_thread_flags;
+    if (flags == 0) flags = hybridArenaThreadFlagsInit();
+    return flags;
+}
+
+/* An arena block, or NULL when the arena has no room: its address range is
+ * used up and it holds no free block of this size. */
+static inline void *hybridArenaTryAlloc(size_t size, int flags) {
+    if (size >= SIZE_MAX/2) return NULL;
+    void *ptr = mallocx(MALLOC_MIN_SIZE(size), flags);
+    if (ptr) update_zmalloc_stat_alloc(zmalloc_size(ptr));
+    return ptr;
+}
+
+/* A request found the arena full: latched, placement goes off for good and
+ * later requests take the default arena without looking. */
+static inline void hybridArenaFoundFull(void) {
+    __atomic_store_n(&hybrid_arena_full, 1, __ATOMIC_RELAXED);
+    zmalloc_hybrid_arena_active = 0;
+}
+
+/* Slow halves of the inline entry points in zmalloc.h: only reached when the
+ * arena exists. A full arena is not an error: the block comes from the
+ * default arena, forkable like any other, and is never taken for an arena block. */
+void *zmalloc_hybrid_slow(size_t size) {
+    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags());
+    if (likely(ptr != NULL)) return ptr;
+    hybridArenaFoundFull();
+    return zmalloc(size);
+}
+
+void *zcalloc_hybrid_slow(size_t size) {
+    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags() | MALLOCX_ZERO);
+    if (likely(ptr != NULL)) return ptr;
+    hybridArenaFoundFull();
+    return zcalloc(size);
+}
+
+void *zmalloc_hybrid_usable_slow(size_t size, size_t *usable) {
+    void *ptr = zmalloc_hybrid_slow(size);
+    if (usable) *usable = zmalloc_size(ptr);
+    return ptr;
+}
+
+void *zrealloc_hybrid(void *ptr, size_t size) {
+    if (ptr == NULL) return zmalloc_hybrid(size);
+    return zrealloc(ptr, size);   /* range-aware: an arena pointer stays in the arena while it has room */
+}
+
+void *ztrycalloc_hybrid(size_t size) {
+    if (!zmalloc_hybrid_arena_enabled()) return ztrycalloc(size);
+    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags() | MALLOCX_ZERO);
+    if (likely(ptr != NULL)) return ptr;
+    hybridArenaFoundFull();
+    return ztrycalloc(size);
+}
+
+/* For defrag: bypass the thread cache so a freed block cannot be handed back. */
+void *zmalloc_hybrid_arena_no_tcache(size_t size) {
+    if (zmalloc_hybrid_arena == UINT_MAX) return zmalloc(size);
+    void *ptr = hybridArenaTryAlloc(size, MALLOCX_ARENA(zmalloc_hybrid_arena) | MALLOCX_TCACHE_NONE);
+    if (likely(ptr != NULL)) return ptr;
+    hybridArenaFoundFull();
+    return zmalloc_with_flags(MALLOC_MIN_SIZE(size), MALLOCX_TCACHE_NONE);
+}
+
+/* Realloc of an arena pointer: stays in the arena while the arena has room,
+ * otherwise the block moves to the default arena. */
+static inline void *hybridArenaRealloc(void *ptr, size_t size, size_t *usable, size_t *old_usable) {
+    size_t oldsize = zmalloc_size(ptr);
+    void *newptr = rallocx(ptr, size, hybridArenaFlags());
+    if (unlikely(newptr == NULL)) {
+        newptr = mallocx(size, 0);
+        if (newptr == NULL) {
+            if (usable) *usable = 0;
+            if (old_usable) *old_usable = oldsize;
+            return NULL;
+        }
+        hybridArenaFoundFull();
+        memcpy(newptr, ptr, oldsize < size ? oldsize : size);
+        dallocx(ptr, hybridArenaFlags());
+    }
+    update_zmalloc_stat_free(oldsize);
+    size = zmalloc_size(newptr);
+    update_zmalloc_stat_alloc(size);
+    if (usable) *usable = size;
+    if (old_usable) *old_usable = oldsize;
+    return newptr;
+}
+#endif /* HAVE_HYBRID_ARENA */
 
 /* Allocation and free functions that bypass the thread cache
  * and go straight to the allocator arena bins.
@@ -368,6 +659,12 @@ void *zmalloc_no_tcache(size_t size) {
 void zfree_no_tcache(void *ptr) {
     if (ptr == NULL) return;
     update_zmalloc_stat_free(zmalloc_size(ptr));
+#ifdef HAVE_HYBRID_ARENA
+    if (zmalloc_in_hybrid_arena(ptr)) {
+        dallocx(ptr, MALLOCX_ARENA(zmalloc_hybrid_arena_index()) | MALLOCX_TCACHE_NONE);
+        return;
+    }
+#endif
     dallocx(ptr, MALLOCX_TCACHE_NONE);
 }
 #endif
@@ -485,6 +782,10 @@ static inline void *ztryrealloc_usable_internal(void *ptr, size_t size, size_t *
         *old_usable = oldsize;
         return NULL;
     }
+#ifdef HAVE_HYBRID_ARENA
+    /* Hybrid arena memory must stay in the arena. */
+    if (unlikely(zmalloc_in_hybrid_arena(ptr))) return hybridArenaRealloc(ptr, size, usable, old_usable);
+#endif
 #ifdef HAVE_ALLOC_WITH_USIZE
     newptr = realloc_with_usize(ptr, size, &oldsize, &size);
     if (newptr == NULL) {
@@ -582,8 +883,21 @@ size_t zmalloc_usable_size(void *ptr) {
 }
 #endif
 
+#ifdef HAVE_HYBRID_ARENA
+static void __attribute__((noinline, cold)) zfreeHybridCold(void *ptr) { zfree_with_flags(ptr, hybridArenaFlags()); }
+static void __attribute__((noinline, cold)) zfreeHybridSizeCold(void *ptr, size_t size) { je_sdallocx(ptr, size, hybridArenaFlags()); }
+static void __attribute__((noinline, cold)) zfreeHybridUsableCold(void *ptr, size_t *usable) {
+    size_t oldsize = zmalloc_size(ptr);
+    zfree_with_size_and_flags(ptr, oldsize, hybridArenaFlags());
+    if (usable) *usable = oldsize;
+}
+#endif
+
 void zfree(void *ptr) {
     if (ptr == NULL) return;
+#ifdef HAVE_HYBRID_ARENA
+    if (unlikely(zmalloc_in_hybrid_arena(ptr))) { zfreeHybridCold(ptr); return; }
+#endif
 
 #ifdef HAVE_ALLOC_WITH_USIZE
     size_t oldsize;
@@ -612,6 +926,9 @@ void zfree_usable(void *ptr, size_t *usable) {
         if (usable) *usable = 0;
         return;
     }
+#ifdef HAVE_HYBRID_ARENA
+    if (unlikely(zmalloc_in_hybrid_arena(ptr))) { zfreeHybridUsableCold(ptr, usable); return; }
+#endif
 
 #ifdef HAVE_ALLOC_WITH_USIZE
     free_with_usize(ptr, &oldsize);
@@ -636,6 +953,9 @@ void zfree_with_size(void *ptr, size_t size) {
     if (ptr == NULL) return;
 #ifdef USE_JEMALLOC
     update_zmalloc_stat_free(size);
+#ifdef HAVE_HYBRID_ARENA
+    if (unlikely(zmalloc_in_hybrid_arena(ptr))) { zfreeHybridSizeCold(ptr, size); return; }
+#endif
     je_sdallocx(ptr, size, 0);
 #else
     UNUSED(size);
@@ -1033,8 +1353,8 @@ int zmalloc_get_allocator_info_by_arena(unsigned int arena, int refresh_stats, s
     sz = sizeof(size_t);
     /* Unlike RSS, this does not include RSS from shared libraries and other non
      * heap mappings. */
-    snprintf(buf, sizeof(buf), "stats.arenas.%u.small.resident", arena);
-    je_mallctl(buf, resident, &sz, NULL, 0);
+    snprintf(buf, sizeof(buf), "stats.arenas.%u.resident", arena);
+    assert(!je_mallctl(buf, resident, &sz, NULL, 0));
     /* Unlike resident, this doesn't not include the pages jemalloc reserves
      * for re-use (purge will clean that). */
     size_t pactive, page;
@@ -1065,11 +1385,35 @@ void set_jemalloc_bg_thread(int enable) {
     je_mallctl("background_thread", NULL, 0, &val, 1);
 }
 
+/* Flush this thread's HYBSNAP_NOFORK tcache back to the arena. The regions a
+ * tcache holds pin their slabs: after a FLUSHALL about 1 MB of cached regions
+ * kept 30 MB of arena slabs resident, which the arena purge below cannot
+ * release. Called by jemalloc_purge() (FLUSHALL/FLUSHDB, lazyfree, MEMORY
+ * PURGE). */
+static void hybridArenaTcacheFlush(void) {
+#ifdef HAVE_HYBRID_ARENA
+    int flags = hybrid_arena_thread_flags;
+    if (zmalloc_hybrid_arena == UINT_MAX || flags == 0) return;
+    unsigned tc = ((unsigned)flags >> 8) & 0xfff;   /* MALLOCX_TCACHE(t) == (t+2) << 8 */
+    if (tc >= 2) { tc -= 2; je_mallctl("tcache.flush", NULL, NULL, &tc, sizeof(tc)); }
+#endif
+}
+
+/* Public wrapper: called once a second from serverCron. The explicit tcache
+ * only sees jemalloc GC events through its own allocations, so on a keyspace
+ * that went idle (or while active defrag, which bypasses tcaches, runs) its
+ * cached regions would pin their slabs indefinitely; active defrag then
+ * cannot bring the arena's fragmentation down (found by unit/memefficiency
+ * with hybrid-snapshot yes: 12.5 MB of the 12.9 MB it could not remove were in
+ * the arena). */
+void zmalloc_hybrid_arena_tcache_flush(void) { hybridArenaTcacheFlush(); }
+
 int jemalloc_purge(void) {
     /* return all unused (reserved) pages to the OS */
     char tmp[32];
     unsigned narenas = 0;
     size_t sz = sizeof(unsigned);
+    hybridArenaTcacheFlush();
     if (!je_mallctl("arenas.narenas", &narenas, &sz, NULL, 0)) {
         snprintf(tmp, sizeof(tmp), "arena.%u.purge", narenas);
         if (!je_mallctl(tmp, NULL, 0, NULL, 0))
@@ -1103,6 +1447,10 @@ int zmalloc_get_allocator_info_by_arena(unsigned int arena, int refresh_stats, s
 void set_jemalloc_bg_thread(int enable) {
     ((void)(enable));
 }
+
+void zmalloc_hybrid_arena_set_active(int active) { (void)active; }
+void zmalloc_hybrid_arena_tcache_flush(void) { }
+int zmalloc_hybrid_arena_range(void **lo, size_t *len) { *lo = NULL; *len = 0; return 0; }
 
 int jemalloc_purge(void) {
     return 0;

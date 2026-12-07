@@ -705,6 +705,7 @@ start_server {tags {"introspection"}} {
             syslog-enabled
             cluster-enabled
             disable-thp
+            hybrid-snapshot
             aclfile
             unixsocket
             pidfile

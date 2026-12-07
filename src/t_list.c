@@ -46,6 +46,8 @@ static void listTypeTryConvertListpack(robj *o, robj **argv, int start, int end,
         quicklist *ql = quicklistNew(server.list_max_listpack_size, server.list_compress_depth);
 
         /* Append listpack to quicklist if it's not empty, otherwise release it. */
+        /* Hybrid snapshot: move to common arena if needed (to make it reachable by the child) */
+        hybsnapValueDetachFromArena(o);
         if (lpLength(o->ptr))
             quicklistAppendListpack(ql, o->ptr);
         else
@@ -93,6 +95,7 @@ static void listTypeTryConvertQuicklist(robj *o, int shrinking, beforeConvertCB 
     ql->alloc_size -= ql->head->sz;
     quicklistRelease(ql);
     o->encoding = OBJ_ENCODING_LISTPACK;
+    hybsnapEnsureValueArena(o); /* the listpack came from the quicklist: apply placement policy */
 }
 
 /* Check if the list needs to be converted to appropriate encoding due to

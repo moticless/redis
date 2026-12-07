@@ -2051,6 +2051,10 @@ struct malloc_stats {
     size_t lua_allocator_active;
     size_t lua_allocator_resident;
     size_t lua_allocator_frag_smallbins_bytes;
+    size_t hybrid_arena_allocated;
+    size_t hybrid_arena_active;
+    size_t hybrid_arena_resident;
+    size_t hybrid_arena_frag_smallbins_bytes;
 };
 
 /* Tick-local cache used by computeDefragCycles() to avoid duplicating the
@@ -2684,6 +2688,15 @@ struct redisServer {
     int sort_bypattern;
     int sort_store;
     /* Zip structure config, see redis.conf for more information  */
+    int hybrid_snapshot;              /* Hybrid snapshot: hybrid arena + background scan (hybrid_snapshot.c). On at startup only; CONFIG SET can turn it off. */
+    int hybrid_snapshot_allow_no_arena; /* Tests only: hybrid-snapshot yes is accepted on a build without the hybrid arena. Hidden. */
+    long long stat_hybsnap_saves;      /* Hybrid saves started (INFO hybrid_snapshot_saves). */
+    long long stat_hybsnap_inplace_writes;  /* Structural writes during a save that emitted nothing (key already scanned or emitted). */
+    size_t hybrid_snapshot_small_max_bytes;    /* Max value size for HYBSNAP_NOFORK class (hybrid_snapshot.c). */
+    size_t hybrid_snapshot_max_retained_bytes; /* Hybrid save aborts when the main thread holds more than this queued for the child (0 = no limit). */
+    size_t hybrid_snapshot_max_queued_bytes;   /* Scan thread waits for the child past this much queued output (0 = no bound). */
+    long long stat_hybsnap_retained_limit_aborts;    /* Hybrid saves aborted at the retained limit. */
+    long long stat_hybsnap_retained_limit_fallbacks; /* Classic saves run in place of a hybrid save aborted at the retained limit. */
     size_t hash_max_listpack_entries;
     size_t hash_max_listpack_value;
     /* Hash template config */
@@ -3424,6 +3437,8 @@ int TerminateModuleForkChild(int child_pid, int wait);
 ssize_t rdbSaveModulesAux(rio *rdb, int when);
 int moduleAllDatatypesHandleErrors(void);
 int moduleAllModulesHandleReplAsyncLoad(void);
+int moduleAllModulesHandleHybridSnapshot(void);
+const char *moduleHybridSnapshotBlockedBy(void);
 sds modulesCollectInfo(sds info, dict *sections_dict, int for_crash_report, int sections);
 void moduleFireServerEvent(uint64_t eid, int subid, void *data);
 void processModuleLoadingProgressEvent(int is_aof);
@@ -3721,6 +3736,7 @@ void execCommandAbort(client *c, sds error);
 unsigned char *getObjectReadOnlyString(robj *o, long *len, char *llbuf);
 
 unsigned long long estimateObjectIdleTime(robj *o);
+unsigned long long estimateObjectIdleTimeWithClock(robj *o, unsigned int lruclock);
 #define sdsEncodedObject(objptr) (objptr->encoding == OBJ_ENCODING_RAW || objptr->encoding == OBJ_ENCODING_EMBSTR)
 #define inlineEncodedObject(objptr) (objptr->encoding == OBJ_ENCODING_INT || objptr->encoding == OBJ_ENCODING_EMBSTR)
 
@@ -3835,6 +3851,7 @@ int aofRewriteLimited(void);
 void updateCurIncrAofEndOffset(void);
 void updateReplOffsetAndResetEndOffset(void);
 int rewriteObject(rio *r, robj *key, robj *o, int dbid, long long expiretime);
+int rewriteAppendOnlyFileHeader(rio *aof);
 
 /* Child info */
 void openChildInfoPipe(void);
@@ -3845,8 +3862,12 @@ void sendChildInfo(childInfoType info_type, size_t keys, char *pname);
 void receiveChildInfo(void);
 
 /* Fork helpers */
-int redisFork(int purpose);
+#define REDIS_FORK_DEFAULT     (0)
+#define REDIS_FORK_NO_KEYSPACE (1<<0)   /* the child never touches the keyspace (the hybrid save child, a
+                                           REDISMODULE_FORK_NO_KEYSPACE module fork): the hybrid arena stays DONTFORK */
+int redisFork(int purpose, int flags);
 int hasActiveChildProcess(void);
+const char *strChildType(int type);
 void resetChildState(void);
 int isMutuallyExclusiveChildType(int type);
 
@@ -4607,6 +4628,7 @@ void scanGenericCommand(client *c, robj *o, unsigned long long cursor);
 int parseScanCursorOrReply(client *c, robj *o, unsigned long long *cursor);
 int dbAsyncDelete(redisDb *db, robj *key);
 void emptyDbAsync(redisDb *db);
+int emptyDbDetachToSnapshot(redisDb *db);
 void streamMoveIdmpKeys(dict *src, dict *dst, struct slotRangeArray *slots);
 typedef void (*lazyfreeKvsCallback)(kvstore *kvs, void *userdata);
 void emptyDbDataAsync(kvstore *keys, kvstore *expires, ebuckets hexpires,
@@ -5194,5 +5216,7 @@ int iAmMaster(void);
 
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)
+
+#include "hybrid_snapshot.h"
 
 #endif

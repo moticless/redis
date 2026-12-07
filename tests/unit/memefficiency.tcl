@@ -232,13 +232,40 @@ run_solo {defrag} {
         }
     }
 
+    # hybrid-snapshot yes puts the keyspace in its own jemalloc arena, so keys no
+    # longer share slabs with scripts, pubsub channels, argv or field-expiry
+    # structures and the fragmentation some tests below manufacture by
+    # interleaving keys with them cannot arise (the ratio stays near 1.0).
+    # Those tests run with the feature switched off at runtime (values
+    # allocated afterwards live in the default arena); tests that fragment the
+    # keyspace itself run with it on, which is the interesting case. On is a
+    # startup choice: back on is a restart, which loads the AOF. A test may
+    # have turned the AOF off, so it is first made the dataset as it is now.
+    proc defrag_hybrid_arena {mode} {
+        if {$::defrag_hybrid_started ne "yes"} return
+        set now [lindex [r config get hybrid-snapshot] 1]
+        if {$mode eq "off" && $now eq "yes"} { r config set hybrid-snapshot no }
+        if {$mode eq "on" && $now eq "no"} {
+            set aof [lindex [r config get appendonly] 1]
+            if {$aof eq "yes"} { r bgrewriteaof } else { r config set appendonly yes }
+            waitForBgrewriteaof r
+            restart_server 0 true false
+            wait_for_condition 100 100 {![catch {r set __defrag_restart 1}]} else { fail "server not writable after the restart" }
+            r del __defrag_restart
+            r config set appendonly $aof
+            r config set lookahead 1
+        }
+    }
+
     proc test_active_defrag {type} {
+        set ::defrag_hybrid_started [lindex [r config get hybrid-snapshot] 1]
 
     # note: Disabling lookahead because it changes the number and order of allocations which interferes with defrag and causes tests to fail
     r config set lookahead 1
 
     if {[string match {*jemalloc*} [s mem_allocator]] && [r debug mallctl arenas.page] <= 8192} {
         test "Active defrag main dictionary: $type" {
+            defrag_hybrid_arena on
             r config set hz 100
             r config set activedefrag no
             r config set active-defrag-threshold-lower 5
@@ -325,6 +352,7 @@ run_solo {defrag} {
             # if defrag is supported, test AOF loading too
             if {[r config get activedefrag] eq "activedefrag yes" && $type eq "standalone"} {
             test "Active defrag - AOF loading" {
+            defrag_hybrid_arena on
                 # reset stats and load the AOF file
                 r config resetstat
                 r config set key-load-delay -25 ;# sleep on average 1/25 usec
@@ -375,6 +403,7 @@ run_solo {defrag} {
 
         test "Active defrag eval scripts: $type" {
             r flushdb
+            defrag_hybrid_arena off
             r script flush sync
             r config set hz 100
             r config set activedefrag no
@@ -479,6 +508,7 @@ run_solo {defrag} {
 
         test "Active defrag big keys: $type" {
             r flushdb
+            defrag_hybrid_arena on
             r config set hz 100
             r config set activedefrag no
             wait_for_defrag_stop 500 100
@@ -629,6 +659,7 @@ run_solo {defrag} {
 
         test "Active defrag pubsub: $type" {
             r flushdb
+            defrag_hybrid_arena off
             r config set hz 100
             r config set activedefrag no
             wait_for_defrag_stop 500 100
@@ -742,6 +773,7 @@ run_solo {defrag} {
 
         test "Active defrag IDMP streams: $type" {
             r flushdb
+            defrag_hybrid_arena off
             r config set hz 100
             r config set activedefrag no
             wait_for_defrag_stop 500 100
@@ -859,6 +891,7 @@ run_solo {defrag} {
         foreach {eb_container fields n} {eblist 16 3000 ebrax 30 1600 large_ebrax 500 100} {
         test "Active Defrag HFE with $eb_container: $type" {
             r flushdb
+            defrag_hybrid_arena off
             r config set hz 100
             r config set activedefrag no
             wait_for_defrag_stop 500 100
@@ -952,6 +985,7 @@ run_solo {defrag} {
 
         test "Active defrag for argv retained by the main thread from IO thread: $type" {
             r flushdb
+            defrag_hybrid_arena off
             r config set hz 100
             r config set activedefrag no
             wait_for_defrag_stop 500 100
@@ -1071,6 +1105,7 @@ run_solo {defrag} {
         if {$type eq "standalone"} { ;# skip in cluster mode
         test "Active defrag big list: $type" {
             r flushdb
+            defrag_hybrid_arena off
             r config set hz 100
             r config set activedefrag no
             wait_for_defrag_stop 500 100
@@ -1172,6 +1207,7 @@ run_solo {defrag} {
         } {1}
 
         test "Active defrag edge case: $type" {
+            defrag_hybrid_arena on
             # there was an edge case in defrag where all the slabs of a certain bin are exact the same
             # % utilization, with the exception of the current slab from which new allocations are made
             # if the current slab is lower in utilization the defragger would have ended up in stagnation,
@@ -1277,6 +1313,7 @@ run_solo {defrag} {
         $type eq "standalone"} { ;# skip in cluster mode and non-jemalloc
         test "Active defrag arrays: $type" {
             r flushdb
+            defrag_hybrid_arena on
             r config set hz 100
             r config set activedefrag no
             wait_for_defrag_stop 500 100
@@ -1601,6 +1638,7 @@ run_solo {defrag} {
         }
 
         test "Active defrag check-cache: skip path when below threshold: $type" {
+            defrag_hybrid_arena on
             # threshold-lower=99 and ignore-bytes=1gb guarantee the cached
             # value is below both skip conditions every tick, so defrag
             # never engages and the cache is consumed each cron tick.
@@ -1632,6 +1670,7 @@ run_solo {defrag} {
         # byte-identical afterwards (debug digest) and the keys still resolve.
         test "Active defrag template-encoded hashes: $type" {
             r flushall
+            defrag_hybrid_arena off
             r config set hz 100
             r config set activedefrag no
             wait_for_defrag_stop 500 100
@@ -1714,6 +1753,7 @@ run_solo {defrag} {
         # the surviving templates and the hashes stay intact.
         test "Active defrag hash template registry: $type" {
             r flushall
+            defrag_hybrid_arena off
             r config set hz 100
             r config set activedefrag no
             wait_for_defrag_stop 500 100
@@ -1823,6 +1863,7 @@ run_solo {defrag} {
         # template.
         test "Active defrag resumes a wide template across cycles: $type" {
             r flushall
+            defrag_hybrid_arena off
             r config set hz 100
             r config set activedefrag no
             wait_for_defrag_stop 500 100

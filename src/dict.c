@@ -199,9 +199,34 @@
  *  - A hash table is still allowed to expand if the ratio between the number
  *    of elements and the slots >= dict_force_resize_ratio.
  *  - A hash table is still allowed to shrink if the ratio between the number
- *    of elements and the slots <= 1 / (HASHTABLE_MIN_FILL * dict_force_resize_ratio). */
+ *    of elements and the slots <= 1 / (HASHTABLE_MIN_FILL * dict_force_resize_ratio).
+ * DICT_RESIZE_AVOID_SHARED is DICT_RESIZE_AVOID for the dicts the child shares
+ * only (dictResizePolicy). */
 static redisAtomic dictResizeEnable dict_can_resize = DICT_RESIZE_ENABLE;
 static const unsigned int dict_force_resize_ratio = 4;
+
+/* The resize policy for dict d: the global setting, except that
+ * DICT_RESIZE_AVOID_SHARED (a child that does not map the hybrid arena,
+ * updateDictResizePolicy) resolves per dict. Avoiding a resize spares the child
+ * the copy-on-write of the tables it shares with the parent; a dict whose
+ * tables are all in the arena shares nothing with it and resizes as with no
+ * child. Only a type that allocates in the arena (dictType.hybrid_arena_alloc)
+ * can have a table there, and its new table goes there too, so the address
+ * check is reached only for such dicts and is two compares per table. */
+static dictResizeEnable dictResizePolicy(dict *d) {
+    dictResizeEnable can_resize;
+    atomicGet(dict_can_resize, can_resize);
+    if (can_resize != DICT_RESIZE_AVOID_SHARED) return can_resize;
+#ifdef HAVE_HYBRID_ARENA
+    if (d->type->hybrid_arena_alloc &&
+        zmalloc_in_hybrid_arena(d->ht_table[0]) &&
+        (!d->ht_table[1] || zmalloc_in_hybrid_arena(d->ht_table[1])))
+        return DICT_RESIZE_ENABLE;
+#else
+    (void)d;
+#endif
+    return DICT_RESIZE_AVOID;
+}
 
 /* -------------------------- types ----------------------------------------- */
 struct dictEntry {
@@ -352,6 +377,9 @@ static inline int entryHasValue(const dictEntry *de) {
     return entryIsNormal(de);
 }
 
+/* Allocate with 'fn', in the hybrid arena for a type that asks for it. */
+#define dictAlloc(type, fn, size) ((type)->hybrid_arena_alloc ? fn##_hybrid(size) : fn(size))
+
 /* ----------------------------- bucket helpers ----------------------------- */
 
 /* The tag stored per slot is the top byte of the hash; the bucket index uses
@@ -419,7 +447,7 @@ static inline bucketBits findHashMatches(const uint8_t *hashes, uint8_t tag) {
  * child buckets) in sync. _dictClear() is the exception, as its callers
  * subtract all the buckets at once. */
 static dictBucket *allocChildBucket(dict *d, int table) {
-    dictBucket *b = zcalloc(sizeof(*b));
+    dictBucket *b = dictAlloc(d->type, zcalloc, sizeof(*b));
     d->child_buckets[table]++;
     if (d->type->bucketChanged) d->type->bucketChanged(d, 1);
     return b;
@@ -630,7 +658,7 @@ static void _dictReset(dict *d, int htidx)
 dict *dictCreate(dictType *type)
 {
     size_t metasize = type->dictMetadataBytes ? type->dictMetadataBytes(NULL) : 0;
-    dict *d = zmalloc(sizeof(*d)+metasize);
+    dict *d = dictAlloc(type, zmalloc, sizeof(*d)+metasize);
     if (metasize > 0) {
         memset(dictMetadata(d), 0, metasize);
     }
@@ -689,12 +717,12 @@ int _dictResize(dict *d, unsigned long size, int* malloc_failed)
 
     /* Allocate the new hash table and initialize all buckets to empty */
     if (malloc_failed) {
-        new_ht_table = ztrycalloc(newsize*DICT_BUCKET_BYTES);
+        new_ht_table = dictAlloc(d->type, ztrycalloc, newsize*DICT_BUCKET_BYTES);
         *malloc_failed = new_ht_table == NULL;
         if (*malloc_failed)
             return DICT_ERR;
     } else
-        new_ht_table = zcalloc(newsize*DICT_BUCKET_BYTES);
+        new_ht_table = dictAlloc(d->type, zcalloc, newsize*DICT_BUCKET_BYTES);
 
     new_ht_used = 0;
 
@@ -843,8 +871,7 @@ int dictRehash(dict *d, int n) {
     int empty_visits = n*10; /* Max number of empty buckets to visit. */
     unsigned long s0 = DICTHT_SIZE(d->ht_size_exp[0]);
     unsigned long s1 = DICTHT_SIZE(d->ht_size_exp[1]);
-    dictResizeEnable can_resize;
-    atomicGet(dict_can_resize, can_resize);
+    dictResizeEnable can_resize = dictResizePolicy(d);
     if (can_resize == DICT_RESIZE_FORBID || !dictIsRehashing(d)) return 0;
     /* Entries must not move while rehashing is paused. */
     if (d->pauserehash != 0) return 0;
@@ -919,8 +946,7 @@ int _dictBucketRehash(dict *d, uint64_t idx) {
     if (d->pauserehash != 0) return 0;
     unsigned long s0 = DICTHT_SIZE(d->ht_size_exp[0]);
     unsigned long s1 = DICTHT_SIZE(d->ht_size_exp[1]);
-    dictResizeEnable can_resize;
-    atomicGet(dict_can_resize, can_resize);
+    dictResizeEnable can_resize = dictResizePolicy(d);
     if (can_resize == DICT_RESIZE_FORBID || !dictIsRehashing(d)) return 0;
     /* If dict_can_resize is DICT_RESIZE_AVOID, we want to avoid rehashing.
      * - If expanding, the threshold is dict_force_resize_ratio which is 4.
@@ -1015,7 +1041,7 @@ static dictEntry *dictInsertKey(dict *d, uint64_t hash, void *key __stored_key, 
         assert(entryIsKey(entry));
     } else {
         /* Allocate the memory and store the new entry. */
-        entry = zmalloc(sizeof(*entry));
+        entry = dictAlloc(d->type, zmalloc, sizeof(*entry));
         assert(entryIsNormal(entry)); /* Check alignment of allocation */
         entry->key = key;
     }
@@ -1643,10 +1669,10 @@ static inline void prefetchBucketEntries(const dictBucket *b) {
 
 /* Prefetch the values of the entries of bucket `b`, whose entries must be in
  * cache. */
-static inline void prefetchBucketValues(dict *d, const dictBucket *b) {
+static inline void prefetchBucketValues(void *(*valfn)(const dictEntry *de), const dictBucket *b) {
     bucketBits present = b->presence;
     while (present) {
-        void *addr = d->type->prefetchEntryValue(b->slots[__builtin_ctz(present)]);
+        void *addr = valfn(b->slots[__builtin_ctz(present)]);
         present &= present - 1;
         if (addr) redis_prefetch_read(addr);
     }
@@ -1654,38 +1680,42 @@ static inline void prefetchBucketValues(dict *d, const dictBucket *b) {
 
 /* Prefetch each bucket in three steps as the iterator gets closer: the bucket,
  * its entries and their values. A child bucket is another allocation, so each
- * of its steps comes one step after the same step of its parent. */
-static void dictIteratorPrefetchAhead(dictIterator *iter) {
-    dict *d = iter->d;
-    int t = iter->table;
-    long size = DICTHT_SIZE(d->ht_size_exp[t]);
-
+ * of its steps comes one step after the same step of its parent. `index` is
+ * the bucket the iterator is at; no bucket at or beyond `size` is touched.
+ * `valfn` returns the value address of an entry, or NULL. */
+static void dictPrefetchAhead(dict *d, int t, long index, long size, void *(*valfn)(const dictEntry *de)) {
     /* Bucket 2*AHEAD away: prefetch the bucket. */
-    long idx = iter->index + 2*DICT_ITER_PREFETCH_AHEAD;
+    long idx = index + 2*DICT_ITER_PREFETCH_AHEAD;
     if (idx < size) redis_prefetch_read(&d->ht_table[t][idx]);
 
     /* Bucket AHEAD away: prefetch the entries and the child bucket, the
      * bucket is in cache by now. */
-    idx = iter->index + DICT_ITER_PREFETCH_AHEAD;
+    idx = index + DICT_ITER_PREFETCH_AHEAD;
     if (idx < size) prefetchBucketEntries(&d->ht_table[t][idx]);
 
     /* Bucket AHEAD/2 away: prefetch the values and the entries of the child
      * bucket, the entries and the child bucket are in cache by now. */
-    idx = iter->index + DICT_ITER_PREFETCH_AHEAD/2;
+    idx = index + DICT_ITER_PREFETCH_AHEAD/2;
     if (idx < size) {
         dictBucket *b = &d->ht_table[t][idx];
-        if (d->type->prefetchEntryValue) prefetchBucketValues(d, b);
+        if (valfn) prefetchBucketValues(valfn, b);
         if (b->chained) prefetchBucketEntries(getChildBucket(b));
     }
 
     /* Bucket AHEAD/4 away: prefetch the values of the child bucket and the
      * entries of its child, its entries and its child are in cache by now. */
-    idx = iter->index + DICT_ITER_PREFETCH_AHEAD/4;
+    idx = index + DICT_ITER_PREFETCH_AHEAD/4;
     if (idx < size && d->ht_table[t][idx].chained) {
         dictBucket *child = getChildBucket(&d->ht_table[t][idx]);
-        if (d->type->prefetchEntryValue) prefetchBucketValues(d, child);
+        if (valfn) prefetchBucketValues(valfn, child);
         if (child->chained) prefetchBucketEntries(getChildBucket(child));
     }
+}
+
+static void dictIteratorPrefetchAhead(dictIterator *iter) {
+    dict *d = iter->d;
+    dictPrefetchAhead(d, iter->table, iter->index, DICTHT_SIZE(d->ht_size_exp[iter->table]),
+                      d->type->prefetchEntryValue);
 }
 
 dictEntry *dictNext(dictIterator *iter)
@@ -2261,6 +2291,78 @@ unsigned long dictScanDefrag(dict *d,
     return v;
 }
 
+/* The bucket chain 'key' lives in, or would be inserted into: table 0 unless
+ * the dict is rehashing, in which case a key still present in table 0 (its
+ * chain not yet moved) is there and every other key maps to table 1. Pure: no
+ * rehash step, no resize. */
+void dictKeyBucket(dict *d, const void *key, int *table, unsigned long *idx) {
+    uint64_t h = dictGetHash(d, key);
+    unsigned long i0 = h & DICTHT_SIZE_MASK(d->ht_size_exp[0]);
+    if (!dictIsRehashing(d)) {
+        *table = 0;
+        *idx = i0;
+        return;
+    }
+    if ((long)i0 >= d->rehashidx) {
+        dictCmpCache cache = {0};
+        keyCmpFunc cmp = dictGetCmpFunc(d);
+        uint8_t tag = hashTag(h);
+        for (dictBucket *b = &d->ht_table[0][i0]; b; b = getChildBucket(b)) {
+            if (bucketFindKey(d, b, tag, key, cmp, &cache) < 0) continue;
+            *table = 0;
+            *idx = i0;
+            return;
+        }
+    }
+    *table = 1;
+    *idx = h & DICTHT_SIZE_MASK(d->ht_size_exp[1]);
+}
+
+/* Visit every entry of the bucket chains [lo, hi) of table 'table' (0 or 1) in
+ * bucket order, calling fn(privdata, de, NULL). The dict is not written, so
+ * this may run on a thread other than the owner's while the owner keeps
+ * rehashing paused (no entry moves, no child bucket is freed) and resizing
+ * disabled, and confines its own writes to chains outside [lo, hi)
+ * (hybrid_snapshot.c, the bucket window). 'hi' is clamped to the table size. */
+void dictWalkBucketRange(dict *d, int table, unsigned long lo, unsigned long hi,
+                         dictScanFunction *fn, void *privdata)
+{
+    dictBucket *tbl = d->ht_table[table];
+    unsigned long size = DICTHT_SIZE(d->ht_size_exp[table]);
+    if (!tbl || lo >= size) return;
+    if (hi > size) hi = size;
+    for (unsigned long i = lo; i < hi; i++) {
+        for (dictBucket *b = &tbl[i]; b; b = getChildBucket(b)) {
+            bucketBits present = b->presence;
+            while (present) {
+                int pos = __builtin_ctz(present);
+                present &= present - 1;
+                fn(privdata, b->slots[pos], NULL);
+            }
+        }
+    }
+}
+
+/* Prefetch for a walk (dictWalkBucketRange) that is at bucket 'i' of 'table':
+ * the steps of dictIteratorPrefetchAhead(), with the caller's 'valfn' (the
+ * value address of an entry, or NULL). No bucket at or beyond 'lim' is read,
+ * nor any entry of one. */
+void dictWalkPrefetchAhead(dict *d, int table, unsigned long i, unsigned long lim,
+                           void *(*valfn)(const dictEntry *de))
+{
+    unsigned long size = DICTHT_SIZE(d->ht_size_exp[table]);
+    if (!d->ht_table[table]) return;
+    dictPrefetchAhead(d, table, (long)i, (long)(lim < size ? lim : size), valfn);
+}
+
+/* Prefetch the entries of bucket 'i' and its child bucket: for the first
+ * buckets of a walk, which dictWalkPrefetchAhead() does not reach. */
+void dictWalkPrefetchBucket(dict *d, int table, unsigned long i) {
+    dictBucket *tbl = d->ht_table[table];
+    if (!tbl || i >= DICTHT_SIZE(d->ht_size_exp[table])) return;
+    prefetchBucketEntries(&tbl[i]);
+}
+
 /* ------------------------- private functions ------------------------------ */
 
 /* Because we may need to allocate huge memory chunk at once when dict
@@ -2273,10 +2375,23 @@ static int dictTypeResizeAllowed(dict *d, size_t size) {
                     (double)d->ht_used[0] / (DICTHT_SIZE(d->ht_size_exp[0]) * DICT_BUCKET_SLOTS));
 }
 
-/* Returning DICT_OK indicates a successful expand or the dictionary is undergoing rehashing, 
+/* May a dict with automatic resizing paused (e.g. a snapshot thread reads its
+ * table and the bucket layout must not change) still grow into a new table 1?
+ * Only when the holder allows it (dictType.pausedExpandAllowed) and rehashing
+ * is paused too: _dictResize() then leaves table 0 as it is, no entry moves
+ * and new keys go to table 1. */
+static int dictPausedExpandAllowed(dict *d) {
+    return d->type->pausedExpandAllowed && dictIsRehashingPaused(d) &&
+           d->type->pausedExpandAllowed(d);
+}
+
+/* Returning DICT_OK indicates a successful expand or the dictionary is undergoing rehashing,
  * and there is nothing else we need to do about this dictionary currently. While DICT_ERR indicates
  * that expand has not been triggered (may be try shrinking?)*/
 int dictExpandIfNeeded(dict *d) {
+    /* Automatic resizing is disallowed. */
+    if (d->pauseAutoResize > 0 && !dictPausedExpandAllowed(d)) return DICT_ERR;
+
     /* Incremental rehashing already in progress. Return. */
     if (dictIsRehashing(d)) return DICT_OK;
 
@@ -2289,12 +2404,12 @@ int dictExpandIfNeeded(dict *d) {
     /* If we reached the 1:1 ratio, and we are allowed to resize the hash
      * table (global setting) or we should avoid it but the ratio between
      * elements/slots is over the "safe" threshold, we resize doubling
-     * the number of buckets. */
+     * the number of buckets. The ratio is tested first: it fails on nearly
+     * every insert, and the policy may cost a few compares per dict. */
     size_t slots = DICTHT_SIZE(d->ht_size_exp[0]) * DICT_BUCKET_SLOTS;
-    dictResizeEnable can_resize;
-    atomicGet(dict_can_resize, can_resize);
-    if ((can_resize == DICT_RESIZE_ENABLE &&
-         d->ht_used[0] >= slots) ||
+    if (d->ht_used[0] < slots) return DICT_ERR;
+    dictResizeEnable can_resize = dictResizePolicy(d);
+    if (can_resize == DICT_RESIZE_ENABLE ||
         (can_resize != DICT_RESIZE_FORBID &&
          d->ht_used[0] >= dict_force_resize_ratio * slots))
     {
@@ -2307,16 +2422,16 @@ int dictExpandIfNeeded(dict *d) {
 
 /* Expand the hash table if needed (OK=Expanded, ERR=Not expanded) */
 static int _dictExpandIfNeeded(dict *d) {
-    /* Automatic resizing is disallowed. Return */
-    if (d->pauseAutoResize > 0) return DICT_ERR;
-    
-    return dictExpandIfNeeded(d);
+    return dictExpandIfNeeded(d);   /* honours pauseAutoResize */
 }
 
 /* Returning DICT_OK indicates a successful shrinking or the dictionary is undergoing rehashing, 
  * and there is nothing else we need to do about this dictionary currently. While DICT_ERR indicates
  * that shrinking has not been triggered (may be try expanding?)*/
 int dictShrinkIfNeeded(dict *d) {
+    /* Automatic resizing is disallowed (see dictExpandIfNeeded). */
+    if (d->pauseAutoResize > 0) return DICT_ERR;
+
     /* Incremental rehashing already in progress. Return. */
     if (dictIsRehashing(d)) return DICT_OK;
     
@@ -2326,11 +2441,11 @@ int dictShrinkIfNeeded(dict *d) {
 
     /* If we reached below 1:8 elements/slots ratio, and we are allowed to resize
      * the hash table (global setting) or we should avoid it but the ratio is below 1:32,
-     * we'll trigger a resize of the hash table. */
-    dictResizeEnable can_resize;
-    atomicGet(dict_can_resize, can_resize);
-    if ((can_resize == DICT_RESIZE_ENABLE &&
-         d->ht_used[0] * HASHTABLE_MIN_FILL <= slots) ||
+     * we'll trigger a resize of the hash table. The ratio is tested first
+     * (see dictExpandIfNeeded). */
+    if (d->ht_used[0] * HASHTABLE_MIN_FILL > slots) return DICT_ERR;
+    dictResizeEnable can_resize = dictResizePolicy(d);
+    if (can_resize == DICT_RESIZE_ENABLE ||
         (can_resize != DICT_RESIZE_FORBID &&
          d->ht_used[0] * HASHTABLE_MIN_FILL * dict_force_resize_ratio <= slots))
     {
@@ -2343,10 +2458,7 @@ int dictShrinkIfNeeded(dict *d) {
 
 static void _dictShrinkIfNeeded(dict *d) 
 {
-    /* Automatic resizing is disallowed. Return */
-    if (d->pauseAutoResize > 0) return;
-
-    dictShrinkIfNeeded(d);
+    dictShrinkIfNeeded(d);   /* honours pauseAutoResize */
 }
 
 static void _dictRehashStepIfNeeded(dict *d, uint64_t visitedIdx) {

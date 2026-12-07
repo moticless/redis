@@ -6548,8 +6548,8 @@ dictType idmpDictType = {
     .no_value = 0,              /* Use regular dict entries with NULL values to support defrag */
     .keys_are_odd = 0,          /* keys are not odd */
     .force_full_rehash = 0,     /* no force full rehash */
-    NULL,                       /* key from stored key */
-    NULL,                       /* on dict release */
+    .keyFromStoredKey = NULL,   /* key from stored key */
+    .onDictRelease = NULL,      /* on dict release */
 };
 
 /* Create a new idmpEntry with the given IID string.
@@ -6907,7 +6907,7 @@ void handleExpiredIdmpEntries(void) {
         dictInitSafeIterator(&di, db->stream_idmp_keys);
         while ((de = dictNext(&di)) != NULL) {
             robj *key = dictGetKey(de);
-            kvobj *kv = dbFind(db, key->ptr);
+            kvobj *kv = dbFindByLink(db, key->ptr, NULL);   /* write intent */
 
             serverAssert(kv && kv->type == OBJ_STREAM);
 

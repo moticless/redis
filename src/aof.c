@@ -1266,8 +1266,17 @@ void killAppendOnlyChild(void) {
     /* Kill AOFRW child, wait for child exit. */
     serverLog(LL_NOTICE,"Killing running AOF rewrite child: %ld",
         (long) server.child_pid);
+
+    /* Hybrid snapshot: stop the scan thread and unfreeze the keyspace */
+    hybsnapSaveAbort();
+
+    /* No done handler runs on this path: the child-end hook runs here. */
     if (kill(server.child_pid,SIGUSR1) != -1) {
         while(waitpid(-1, &statloc, 0) != server.child_pid);
+        hybsnapOnChildEnd(WIFEXITED(statloc) ? WEXITSTATUS(statloc) : 1,
+                          WIFSIGNALED(statloc) ? WTERMSIG(statloc) : 0);
+    } else {
+        hybsnapOnChildEnd(1, 0);   /* no exit status to read: counts as failed */
     }
     aofRemoveTempFile(server.child_pid);
     resetChildState();
@@ -2545,7 +2554,10 @@ int rewriteHashObject(rio *r, robj *key, robj *o, int dbid) {
     hashTypeIterator hi;
     long long count = 0, items = hashTypeLength(o, 0);
 
-    int isHFE = hashTypeGetMinExpire(o, 0) != EB_EXPIRE_TIME_INVALID;
+    /* Decide from the hash's own content (accurate), not from the ExpireMeta
+     * registered in the db's ebuckets: a hybrid BGREWRITEAOF runs this on the
+     * scan thread, and the main thread writes ExpireMeta meanwhile. */
+    int isHFE = hashTypeGetMinExpire(o, 1) != EB_EXPIRE_TIME_INVALID;
     hashTypeInitIterator(&hi, o);
 
     int isTmpl = (o->encoding == OBJ_ENCODING_TMPL_LP ||
@@ -3150,6 +3162,20 @@ int rewriteObject(rio *r, robj *key, robj *o, int dbid, long long expiretime) {
     return C_OK;
 }
 
+/* What a command-form AOF base file starts with, before any key: the
+ * timestamp annotation (if enabled) and the functions. Shared with the hybrid
+ * AOF rewrite child (hybrid_snapshot.c), whose keys arrive from the scan thread. */
+int rewriteAppendOnlyFileHeader(rio *aof) {
+    /* Record timestamp at the beginning of rewriting AOF. */
+    if (server.aof_timestamp_enabled) {
+        sds ts = genAofTimestampAnnotationIfNeeded(1);
+        if (rioWrite(aof,ts,sdslen(ts)) == 0) { sdsfree(ts); return C_ERR; }
+        sdsfree(ts);
+    }
+    if (rewriteFunctions(aof) == 0) return C_ERR;
+    return C_OK;
+}
+
 int rewriteAppendOnlyFileRio(rio *aof) {
     dictEntry *de;
     int j;
@@ -3158,14 +3184,7 @@ int rewriteAppendOnlyFileRio(rio *aof) {
     unsigned long long skipped = 0;
     kvstoreIterator kvs_it;
 
-    /* Record timestamp at the beginning of rewriting AOF. */
-    if (server.aof_timestamp_enabled) {
-        sds ts = genAofTimestampAnnotationIfNeeded(1);
-        if (rioWrite(aof,ts,sdslen(ts)) == 0) { sdsfree(ts); goto werr; }
-        sdsfree(ts);
-    }
-
-    if (rewriteFunctions(aof) == 0) goto werr;
+    if (rewriteAppendOnlyFileHeader(aof) == C_ERR) goto werr;
 
     for (j = 0; j < server.dbnum; j++) {
         char selectcmd[] = "*2\r\n$6\r\nSELECT\r\n";
@@ -3335,6 +3354,18 @@ werr:
  *    4d) persist AOF manifest file
  *    4e) Delete the history files use bio
  */
+/* The parent's bookkeeping once a rewrite child (stock or hybrid) started:
+ * the rewrite is no longer scheduled, its start time is now, and the
+ * command-duration estimate restarts from the commands going into the new
+ * INCR file (the old value is kept in case the rewrite fails and the old
+ * AOF remains). */
+static void aofRewriteStarted(void) {
+    server.aof_rewrite_scheduled = 0;
+    server.aof_rewrite_time_start = time(NULL);
+    aof_cmd_duration_at_rewrite = server.aof_cmd_duration;
+    server.aof_cmd_duration = 0;
+}
+
 int rewriteAppendOnlyFileBackground(void) {
     pid_t childpid;
 
@@ -3396,7 +3427,23 @@ int rewriteAppendOnlyFileBackground(void) {
 
     server.stat_aof_rewrites++;
 
-    if ((childpid = redisFork(CHILD_TYPE_AOF)) == 0) {
+    /* Hybrid snapshot: the base file is written by the hybrid scan thread and
+     * child like a BGSAVE, as an RDB with the preamble or in AOF command
+     * form without it; the INCR file opened above takes the writes from the
+     * fork instant on. The stock child below runs when hybrid_snapshot.c declines. */
+    if (hybsnapSaveEligible(HYBSNAP_SAVE_AOF, SLAVE_REQ_NONE)) {
+        if (hybsnapStartRewriteAofBackground() == C_ERR) {
+            server.aof_lastbgrewrite_status = C_ERR;
+            serverLog(LL_WARNING, "Can't rewrite append only file in background (hybrid)");
+            return C_ERR;
+        }
+        serverLog(LL_NOTICE,
+            "Background append only file rewriting started by pid %ld (hybrid)", (long) server.child_pid);
+        aofRewriteStarted();
+        return C_OK;
+    }
+
+    if ((childpid = redisFork(CHILD_TYPE_AOF, REDIS_FORK_DEFAULT)) == 0) {
         char tmpfile[256];
 
         /* Child */
@@ -3422,12 +3469,7 @@ int rewriteAppendOnlyFileBackground(void) {
         }
         serverLog(LL_NOTICE,
             "Background append only file rewriting started by pid %ld",(long) childpid);
-        server.aof_rewrite_scheduled = 0;
-        server.aof_rewrite_time_start = time(NULL);
-        /* Restart the estimate from commands going into the new INCR.
-         * Remember the old value in case rewrite fails and old AOF remains. */
-        aof_cmd_duration_at_rewrite = server.aof_cmd_duration;
-        server.aof_cmd_duration = 0;
+        aofRewriteStarted();
         return C_OK;
     }
     return C_OK; /* unreached */

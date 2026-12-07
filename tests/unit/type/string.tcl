@@ -942,9 +942,10 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         }
     }
     
-    if {[string match {*jemalloc*} [s mem_allocator]]} {
+    # The layouts below have no hybrid snapshot save epoch: with the feature on
+    # (a startup choice) every kvobj carries 4 more bytes for it.
+    if {[string match {*jemalloc*} [s mem_allocator]] && [lindex [r config get hybrid-snapshot] 1] ne "yes"} {
         test {Check MEMORY USAGE for embedded key strings with jemalloc} {
-        
             proc expected_mem {key val with_expire exp_mem_usage exp_debug_sdslen} {
                 r del $key
                 r set $key $val

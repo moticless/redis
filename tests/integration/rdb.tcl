@@ -288,6 +288,12 @@ set page_size [exec getconf PAGESIZE]
 if {$system_name eq {linux} && $page_size == 4096} {
 
 start_server {overrides {save ""}} {
+    # Hybrid snapshot (hybrid-snapshot yes): small values are not mapped in the
+    # child, so writes during the save create no copy-on-write and this test's
+    # premise does not hold; progress reporting is covered by unit/hybrid_snapshot.
+    if {[lindex [r config get hybrid-snapshot] 1] eq "yes"} {
+        test {Test child sending info (skipped: hybrid-snapshot yes, no CoW by design)} { } {}
+    } else {
     test {Test child sending info} {
         # make sure that rdb_last_cow_size and current_cow_size are zero (the test using new server),
         # so that the comparisons during the test will be valid
@@ -399,6 +405,7 @@ start_server {overrides {save ""}} {
             assert_morethan_equal $final_cow $cow_size
         }
     }
+    } ;# hybrid-snapshot
 }
 } ;# system_name
 

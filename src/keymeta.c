@@ -732,8 +732,16 @@ void keyMetaTransition(kvobj *kvOld, kvobj *kvNew) {
     } while (mbitsOld);
 }
 
+/* Does 'module' own any key metadata class in use? (hybrid snapshot: such a
+ * module has save callbacks that run in the child.) */
+int keyMetaClassModuleHasAny(RedisModule *module) {
+    for (int i = 0; i < KEY_META_ID_MAX; i++)
+        if (keyMetaClass[i].state == CLASS_STATE_INUSE && keyMetaClass[i].entity.module == module) return 1;
+    return 0;
+}
+
 /* Create a new metadata class. Returns class ID (1-7) on success, 0 on failure.
- * 
+ *
  * context - In case of a module, pass the module pointer. Otherwise NULL.
  */
 KeyMetaClassId keyMetaClassCreate(RedisModule *context, const char *name,

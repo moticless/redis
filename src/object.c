@@ -84,9 +84,13 @@ kvobj *kvobjCreate(int type, const sds key, void *ptr, uint32_t keyMetaBits) {
     size_t min_size = sizeof(robj) + sizeof(kvBits);
     min_size += sizeMetas;
     min_size += key_sds_size;
+    int has_epoch = server.hybrid_snapshot;   /* the save epoch's 4 bytes (hybrid_snapshot.h) */
+    if (has_epoch) min_size += sizeof(uint32_t);
 
-    /* Allocate object memory */
-    char *alloc = zmalloc(min_size);
+    /* Allocate object memory. Every kvobj header lives in the HYBSNAP_NOFORK
+     * arena (hybrid snapshot): the fork child never reads headers directly. */
+    size_t usable = 0;
+    char *alloc = zmalloc_hybrid_usable(min_size, &usable);
     kvobj *kv = (kvobj *) (alloc + sizeMetas);
     kv->type = type;
     kv->encoding = OBJ_ENCODING_RAW;
@@ -97,11 +101,13 @@ kvobj *kvobjCreate(int type, const sds key, void *ptr, uint32_t keyMetaBits) {
     kv->metabits = keyMetaBits;
     kvobjBits(kv)->key_sds_type = key_sds_type;
     kvobjBits(kv)->no_evict = 0;
+    kvobjBits(kv)->has_epoch = has_epoch;
     kvobjBits(kv)->unused = 0;
 
     /* Store embedded key, right after the kvBits. */
     char *data = (char *) (kvobjBits(kv) + 1);
     sdsnewplacement(data, key_sds_size, key_sds_type, key, key_sds_len);
+    if (has_epoch) kvobjSetEpoch(kv, hybsnap_epoch_stamp);
 
     /* Reset each allocated metadata to its reset_value (such as Expiry=-1, etc) */
     keyMetaResetValues(kv);
@@ -185,10 +191,12 @@ static kvobj *kvobjCreateEmbedString(const char *val_ptr, size_t val_len,
     size_t min_size = sizeof(robj) + sizeof(kvBits) + val_sds_size;
     min_size += sizeMetas;
     min_size += key_sds_size;
+    int has_epoch = server.hybrid_snapshot;
+    if (has_epoch) min_size += sizeof(uint32_t);
 
-    /* Allocate object memory */
+    /* Allocate object memory (hybrid arena, see kvobjCreate). */
     size_t bufsize = 0;
-    char *alloc = zmalloc_usable(min_size, &bufsize);
+    char *alloc = zmalloc_hybrid_usable(min_size, &bufsize);
     o = (kvobj *) (alloc + sizeMetas);
 
     o->type = OBJ_STRING;
@@ -207,9 +215,12 @@ static kvobj *kvobjCreateEmbedString(const char *val_ptr, size_t val_len,
     data += key_sds_size;
 
     /* Copy embedded value (EMBSTR) always as SDS TYPE 8. Account for unused
-     * memory in the SDS alloc field. */
+     * memory in the SDS alloc field, less the epoch's 4 bytes at the end. */
     size_t remaining_size = bufsize - (data - alloc);
+    kvobjBits(o)->has_epoch = has_epoch;
+    if (has_epoch) remaining_size -= sizeof(uint32_t);
     o->ptr = sdsnewplacement(data, remaining_size, SDS_TYPE_8, val_ptr, val_len);
+    if (has_epoch) kvobjSetEpoch(o, hybsnap_epoch_stamp);
     
     keyMetaResetValues(o); /* modules + expire */
     
@@ -260,6 +271,35 @@ sds kvobjGetKey(const kvobj *kv) {
     return (sds) ((char *) (bits + 1) + kvobjKeyHdrSize[bits->key_sds_type]);
 }
 
+/* Where the save epoch is: after the embedded value of an EMBSTR (its sds
+ * alloc stops 4 bytes short of the allocation's end), else after the key's
+ * terminator. An EMBSTR kvobj never changes encoding in place (a new object
+ * is created), nor does the key, so the place holds for the object's life.
+ * Not instrumented for TSan: the hybrid snapshot's scan thread reads it while
+ * the main thread may drop a reference to the same kvobj (decrRefCount() of a
+ * command's argv after the command; SET shares its new kvobj with it). That
+ * rewrites the header word with only refcount changed: type, encoding and ptr
+ * read back as they were, and an aligned word does not tear. */
+REDIS_NO_SANITIZE("thread")
+static unsigned char *kvobjEpochPtr(const kvobj *kv) {
+    if (kv->type == OBJ_STRING && kv->encoding == OBJ_ENCODING_EMBSTR)
+        return (unsigned char *)kv->ptr + sdsalloc(kv->ptr) + 1;
+    sds key = kvobjGetKey(kv);
+    return (unsigned char *)key + sdslen(key) + 1;
+}
+
+uint32_t kvobjGetEpoch(const kvobj *kv) {
+    if (!kvobjBits(kv)->has_epoch) return 0;
+    uint32_t e;
+    memcpy(&e, kvobjEpochPtr(kv), sizeof(e));
+    return e;
+}
+
+void kvobjSetEpoch(kvobj *kv, uint32_t epoch) {
+    debugServerAssert(kvobjBits(kv)->has_epoch);
+    memcpy(kvobjEpochPtr(kv), &epoch, sizeof(epoch));
+}
+
 long long kvobjGetExpire(const kvobj *kv) {
     if (kv->metabits & KEY_META_MASK_EXPIRE) {
         return (long long) (*kvobjMetaRef((kvobj *)kv, KEY_META_ID_EXPIRE));
@@ -299,6 +339,9 @@ kvobj *kvobjSet(sds key, robj *val, uint32_t keyMetaBits) {
         size_t size = sizeof(kvobj) + sizeof(kvBits);
         size += (key != NULL) * (sdslen(key) + 2); /* sds hdr (1) + nullterm (1) */
         size += 4 + len; /* embstr header (3) + nullterm (1) */
+        /* A hybrid snapshot save epoch is not counted: it may end past the
+         * cache line, where only a save reads it, rather than turn the value
+         * into a separate allocation. */
         if (size <= CACHE_LINE_SIZE) {
             kv = kvobjCreateEmbedString(val->ptr, len, key, keyMetaBits);
         } else {
@@ -336,6 +379,8 @@ kvobj *kvobjSet(sds key, robj *val, uint32_t keyMetaBits) {
         keyMetaTransition((kvobj *) val, kv);
     
     decrRefCount(val);
+    
+    hybsnapEnsureValueArena(kv); /* move across arena by need */
     return kv;
 }
 
@@ -644,6 +689,28 @@ void incrRefCount(robj *o) {
         } else {
             serverPanic("You tried to retain an object with maximum refcount");
         }
+    }
+}
+
+/* Free only the VALUE of an object (inner allocations reachable from o->ptr),
+ * leaving the robj/kvobj header allocation and its key metadata alone. Used
+ * by the hybrid snapshot merge to release a fork-instant original whose header
+ * was cloned (the clone carries the key metadata) but whose value was not
+ * shared with the clone. */
+void kvobjFreeValueOnly(robj *o) {
+    switch(o->type) {
+    case OBJ_STRING: freeStringObject(o); break;
+    case OBJ_LIST: freeListObject(o); break;
+    case OBJ_SET: freeSetObject(o); break;
+    case OBJ_ZSET: freeZsetObject(o); break;
+    case OBJ_HASH: freeHashObject(o); break;
+    case OBJ_MODULE: freeModuleObject(o); break;
+    case OBJ_STREAM: freeStreamObject(o); break;
+#ifdef ENABLE_GCRA
+    case OBJ_GCRA: freeGCRAObject(o); break;
+#endif
+    case OBJ_ARRAY: freeArrayObject(o); break;
+    default: serverPanic("Unknown object type"); break;
     }
 }
 
@@ -1389,6 +1456,9 @@ size_t kvobjAllocSize(kvobj *o) {
     /* Add embedded string size */
     if (o->encoding == OBJ_ENCODING_EMBSTR)
         asize += sdsAllocSize(o->ptr);
+    /* Add the hybrid snapshot save epoch */
+    if (kvobjBits(o)->has_epoch)
+        asize += sizeof(uint32_t);
 
     if (o->type == OBJ_STRING) {
         asize += stringObjectAllocSize(o);

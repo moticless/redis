@@ -1,0 +1,230 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1614" height="1080" viewBox="0 0 1614 1080" font-family="Arial, Helvetica, sans-serif">
+<defs>
+<marker id="ay" markerWidth="17" markerHeight="12" refX="14" refY="6" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L17 6 L0 12 z" fill="#f1c232"/></marker>
+<marker id="ag" markerWidth="17" markerHeight="12" refX="14" refY="6" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L17 6 L0 12 z" fill="#38761d"/></marker>
+<marker id="ap" markerWidth="17" markerHeight="12" refX="14" refY="6" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L17 6 L0 12 z" fill="#9900ff"/></marker>
+<marker id="ak" markerWidth="17" markerHeight="12" refX="14" refY="6" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L17 6 L0 12 z" fill="#444"/></marker>
+</defs>
+<rect x="0" y="0" width="1614" height="1080" rx="0" fill="#ffffff" stroke="none" stroke-width="0" />
+<rect x="300" y="28" width="792" height="843" rx="0" fill="#eeeeee" stroke="#555" stroke-width="2.5" />
+<rect x="1160" y="84" width="203" height="800" rx="38" fill="#c4c4c4" stroke="#777" stroke-width="1.5" />
+<rect x="1145" y="72" width="203" height="800" rx="38" fill="#cccccc" stroke="#777" stroke-width="1.5" />
+<rect x="1386" y="15" width="160" height="856" rx="0" fill="#eeeeee" stroke="#999" stroke-width="1.5" />
+<text x="1246" y="113" font-size="27" fill="#555" text-anchor="middle">big/small</text>
+<text x="1246" y="148" font-size="27" fill="#555" text-anchor="middle">pipe</text>
+<text x="1246" y="175" font-size="19" fill="#111" text-anchor="middle">(Prioritize small pipe)</text>
+<text x="22" y="34" font-size="21" fill="#444" text-anchor="start">BGSAVE</text>
+<text x="22" y="60" font-size="21" fill="#444" text-anchor="start">disk-based sync</text>
+<text x="22" y="86" font-size="21" fill="#444" text-anchor="start">disk-less sync</text>
+<text x="22" y="112" font-size="21" fill="#444" text-anchor="start">BGREWRITEAOF(base file)</text>
+<line x1="176" y1="67" x2="319" y2="67" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<rect x="323" y="37" width="317" height="66" rx="10" fill="#f3f3f3" stroke="#f1c232" stroke-width="3.5" />
+<text x="481" y="78" font-size="22" fill="#111" text-anchor="middle">main: hybsnapSaveLaunch()</text>
+<line x1="640" y1="93" x2="779" y2="93" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<text x="660" y="85" font-size="22" fill="#666" text-anchor="start">create</text>
+<rect x="782" y="60" width="284" height="50" rx="8" fill="#ffffff" stroke="#38761d" stroke-width="3.5" />
+<text x="802" y="93" font-size="22" fill="#111" text-anchor="start">scan thread</text>
+<rect x="962" y="70" width="92" height="30" rx="0" fill="#ea5fe6" stroke="#333" stroke-width="1.5" />
+<text x="1008.0" y="92.2" font-size="20" fill="#111" text-anchor="middle">epoch=7</text>
+<line x1="640" y1="42" x2="1381" y2="42" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<text x="1260" y="34" font-size="22" fill="#555" text-anchor="start">fork()</text>
+<rect x="1404" y="26" width="122" height="47" rx="8" fill="#ffffff" stroke="#9900ff" stroke-width="3.5" />
+<text x="1465" y="58" font-size="22" fill="#111" text-anchor="middle">child</text>
+<line x1="472" y1="103" x2="472" y2="122" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<rect x="318" y="126" width="545" height="738" rx="0" fill="#cccccc" stroke="#555" stroke-width="2.5" />
+<text x="553" y="858" font-size="26" fill="#111" text-anchor="start" font-weight="bold">kvstore</text>
+<rect x="674" y="164" width="164" height="661" rx="0" fill="#6fa8dc" stroke="#3d6ea5" stroke-width="1.5" />
+<text x="676" y="157" font-size="26" fill="#111" text-anchor="start" font-weight="bold">dict</text>
+<text x="688" y="182" font-size="20" fill="#111" text-anchor="start">pause rehash</text>
+<rect x="686" y="214" width="140" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="756.0" y="240.92" font-size="22" fill="#111" text-anchor="middle">kv1</text>
+<rect x="686" y="258" width="140" height="34" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="756.0" y="282.92" font-size="22" fill="#111" text-anchor="middle">kv2→ kv2’</text>
+<rect x="686" y="364" width="140" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="756.0" y="390.92" font-size="22" fill="#111" text-anchor="middle">kv3</text>
+<rect x="686" y="410" width="140" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="756.0" y="436.92" font-size="22" fill="#111" text-anchor="middle">kv4</text>
+<rect x="686" y="455" width="140" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="756.0" y="481.92" font-size="22" fill="#111" text-anchor="middle">kv5</text>
+<rect x="686" y="516" width="140" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="756.0" y="542.92" font-size="22" fill="#111" text-anchor="middle">kv6</text>
+<rect x="686" y="588" width="140" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="756.0" y="614.92" font-size="22" fill="#111" text-anchor="middle">kv7</text>
+<rect x="686" y="656" width="140" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="756.0" y="682.92" font-size="22" fill="#111" text-anchor="middle">kv8</text>
+<rect x="686" y="772" width="140" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="756.0" y="798.92" font-size="22" fill="#111" text-anchor="middle">kv9</text>
+<rect x="704" y="744" width="128" height="30" rx="0" fill="#ea5fe6" stroke="#333" stroke-width="1.5" />
+<text x="768.0" y="766.2" font-size="20" fill="#111" text-anchor="middle">epoch 3→7</text>
+<line x1="212" y1="320" x2="1362" y2="320" stroke="#ff0000" stroke-width="3" stroke-dasharray="13 9"/>
+<text x="104" y="326" font-size="23" fill="#ff0000" text-anchor="start">low win</text>
+<line x1="212" y1="711" x2="1362" y2="711" stroke="#ff0000" stroke-width="3" stroke-dasharray="13 9"/>
+<text x="104" y="717" font-size="23" fill="#ff0000" text-anchor="start">high win</text>
+<text x="362" y="308" font-size="20" fill="#111" text-anchor="start">(Sliding window)</text>
+<line x1="106" y1="168" x2="106" y2="296" stroke="#444" stroke-width="1.5" marker-end="url(#ak)"/>
+<text x="100" y="232.0" font-size="21" fill="#444" text-anchor="middle" transform="rotate(-90 100 232.0)">behind win</text>
+<line x1="106" y1="364" x2="106" y2="690" stroke="#444" stroke-width="1.5" marker-end="url(#ak)"/>
+<text x="100" y="527.0" font-size="21" fill="#444" text-anchor="middle" transform="rotate(-90 100 527.0)">in active win (≤1024) buckets</text>
+<line x1="106" y1="738" x2="106" y2="868" stroke="#444" stroke-width="1.5" marker-end="url(#ak)"/>
+<text x="100" y="803.0" font-size="21" fill="#444" text-anchor="middle" transform="rotate(-90 100 803.0)">ahead win</text>
+<text x="202" y="269" font-size="24" fill="#4a86e8" text-anchor="start">CRUD</text>
+<line x1="206" y1="276" x2="683" y2="276" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<rect x="147" y="340" width="131" height="153" rx="14" fill="#c9daf8" stroke="#666" stroke-width="1.5" stroke-dasharray="2 4" />
+<text x="181" y="416" font-size="21" fill="#555" text-anchor="middle" font-weight="bold" transform="rotate(-90 181 416)">Small keys</text>
+<rect x="147" y="504" width="131" height="173" rx="14" fill="#ead1dc" stroke="#666" stroke-width="1.5" stroke-dasharray="2 4" />
+<text x="178" y="590" font-size="21" fill="#555" text-anchor="middle" font-weight="bold" transform="rotate(-90 178 590)">Big keys</text>
+<text x="202" y="371" font-size="22" fill="#4a86e8" text-anchor="start">read</text>
+<line x1="202" y1="378" x2="683" y2="378" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<text x="202" y="422" font-size="22" fill="#4a86e8" text-anchor="start">update</text>
+<line x1="202" y1="429" x2="683" y2="429" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<circle cx="440" cy="429" r="13" fill="#fff2cc" stroke="#e69138" stroke-width="2.5"/>
+<text x="440" y="435.5" font-size="17" fill="#b45f06" text-anchor="middle" font-weight="bold">Y</text>
+<text x="202" y="476" font-size="22" fill="#4a86e8" text-anchor="start">delete</text>
+<line x1="202" y1="484" x2="683" y2="484" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<circle cx="440" cy="484" r="13" fill="#fff2cc" stroke="#e69138" stroke-width="2.5"/>
+<text x="440" y="490.5" font-size="17" fill="#b45f06" text-anchor="middle" font-weight="bold">Y</text>
+<text x="202" y="526" font-size="22" fill="#4a86e8" text-anchor="start">read</text>
+<line x1="202" y1="535" x2="683" y2="535" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<text x="202" y="595" font-size="22" fill="#4a86e8" text-anchor="start">update</text>
+<line x1="202" y1="603" x2="683" y2="603" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<circle cx="440" cy="603" r="13" fill="#fff2cc" stroke="#e69138" stroke-width="2.5"/>
+<text x="440" y="609.5" font-size="17" fill="#b45f06" text-anchor="middle" font-weight="bold">Y</text>
+<text x="202" y="660" font-size="22" fill="#4a86e8" text-anchor="start">delete</text>
+<line x1="202" y1="668" x2="683" y2="668" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<circle cx="440" cy="668" r="13" fill="#fff2cc" stroke="#e69138" stroke-width="2.5"/>
+<text x="440" y="674.5" font-size="17" fill="#b45f06" text-anchor="middle" font-weight="bold">Y</text>
+<text x="208" y="780" font-size="21" fill="#4a86e8" text-anchor="start">update</text>
+<line x1="206" y1="789" x2="685" y2="789" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<rect x="338" y="550" width="300" height="32" rx="6" fill="#fff2cc" stroke="#e69138" stroke-width="1.5" />
+<text x="488" y="572" font-size="16" fill="#7f4a00" text-anchor="middle">lower high win, or wait for one bucket</text>
+<line x1="891" y1="110" x2="891" y2="304" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<text x="900" y="200" font-size="22" fill="#38761d" text-anchor="middle" transform="rotate(90 900 200)">Scan done</text>
+<line x1="891" y1="331" x2="891" y2="707" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<text x="900" y="518" font-size="22" fill="#38761d" text-anchor="middle" transform="rotate(90 900 518)">Scan active win</text>
+<path d="M826 232 l7 -5 l7 5 l-7 5 z" fill="#555" stroke="#555" stroke-width="1"/>
+<line x1="840" y1="232" x2="932" y2="232" stroke="#555" stroke-width="1.5"/>
+<rect x="932" y="214" width="108" height="36" rx="0" fill="#eeeeee" stroke="#555" stroke-width="1.5" stroke-dasharray="6 4" />
+<text x="986.0" y="239.56" font-size="21" fill="#111" text-anchor="middle">###</text>
+<line x1="1040" y1="232" x2="1164" y2="232" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<rect x="1167" y="214" width="165" height="34" rx="0" fill="#cccccc" stroke="#555" stroke-width="1.5" stroke-dasharray="6 4" />
+<text x="1249.5" y="238.56" font-size="21" fill="#111" text-anchor="middle">###</text>
+<line x1="1332" y1="231" x2="1584" y2="231" stroke="#9900ff" stroke-width="3" marker-end="url(#ap)"/>
+<path d="M826 276 l7 -5 l7 5 l-7 5 z" fill="#555" stroke="#555" stroke-width="1"/>
+<line x1="840" y1="276" x2="932" y2="276" stroke="#555" stroke-width="1.5"/>
+<rect x="932" y="258" width="108" height="36" rx="0" fill="#eeeeee" stroke="#555" stroke-width="1.5" stroke-dasharray="6 4" />
+<text x="986.0" y="283.56" font-size="21" fill="#111" text-anchor="middle">###</text>
+<line x1="1040" y1="276" x2="1164" y2="276" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<rect x="1167" y="258" width="165" height="34" rx="0" fill="#cccccc" stroke="#555" stroke-width="1.5" stroke-dasharray="6 4" />
+<text x="1249.5" y="282.56" font-size="21" fill="#111" text-anchor="middle">###</text>
+<line x1="1332" y1="275" x2="1584" y2="275" stroke="#9900ff" stroke-width="3" marker-end="url(#ap)"/>
+<path d="M826 383 l7 -5 l7 5 l-7 5 z" fill="#555" stroke="#555" stroke-width="1"/>
+<line x1="840" y1="383" x2="946" y2="383" stroke="#555" stroke-width="1.5"/>
+<rect x="946" y="364" width="108" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="1000.0" y="390.56" font-size="21" fill="#111" text-anchor="middle">listpack</text>
+<circle cx="1071" cy="383" r="12" fill="#ffffff" stroke="#38761d" stroke-width="2.5"/>
+<text x="1071" y="389.5" font-size="17" fill="#38761d" text-anchor="middle" font-weight="bold">D</text>
+<line x1="1084" y1="383" x2="1164" y2="383" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<rect x="1166" y="368" width="165" height="42" rx="0" fill="#ffffff" stroke="#555" stroke-width="1.5" />
+<text x="1248.5" y="396.56" font-size="21" fill="#111" text-anchor="middle">dump(key3)</text>
+<path d="M826 429 l7 -5 l7 5 l-7 5 z" fill="#555" stroke="#555" stroke-width="1"/>
+<line x1="840" y1="429" x2="946" y2="429" stroke="#555" stroke-width="1.5"/>
+<rect x="946" y="410" width="108" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="1000.0" y="436.56" font-size="21" fill="#111" text-anchor="middle">str</text>
+<circle cx="1071" cy="429" r="12" fill="#ffffff" stroke="#38761d" stroke-width="2.5"/>
+<text x="1071" y="435.5" font-size="17" fill="#38761d" text-anchor="middle" font-weight="bold">D</text>
+<line x1="1084" y1="429" x2="1164" y2="429" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<rect x="1166" y="414" width="165" height="42" rx="0" fill="#ffffff" stroke="#555" stroke-width="1.5" />
+<text x="1248.5" y="442.56" font-size="21" fill="#111" text-anchor="middle">dump(key4)</text>
+<path d="M826 474 l7 -5 l7 5 l-7 5 z" fill="#555" stroke="#555" stroke-width="1"/>
+<line x1="840" y1="474" x2="946" y2="474" stroke="#555" stroke-width="1.5"/>
+<rect x="946" y="455" width="108" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="1000.0" y="481.56" font-size="21" fill="#111" text-anchor="middle">intset</text>
+<circle cx="1071" cy="474" r="12" fill="#ffffff" stroke="#38761d" stroke-width="2.5"/>
+<text x="1071" y="480.5" font-size="17" fill="#38761d" text-anchor="middle" font-weight="bold">D</text>
+<line x1="1084" y1="474" x2="1164" y2="474" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<rect x="1166" y="459" width="165" height="42" rx="0" fill="#ffffff" stroke="#555" stroke-width="1.5" />
+<text x="1248.5" y="487.56" font-size="21" fill="#111" text-anchor="middle">dump(key5)</text>
+<line x1="1331" y1="472" x2="1584" y2="472" stroke="#9900ff" stroke-width="3" marker-end="url(#ap)"/>
+<path d="M826 535 l7 -5 l7 5 l-7 5 z" fill="#555" stroke="#555" stroke-width="1"/>
+<line x1="840" y1="535" x2="935" y2="535" stroke="#555" stroke-width="1.5"/>
+<rect x="935" y="516" width="108" height="38" rx="0" fill="#c27ba0" stroke="#7b3f61" stroke-width="1.5" />
+<text x="989.0" y="542.92" font-size="22" fill="#111" text-anchor="middle">hash</text>
+<line x1="1043" y1="535" x2="1163" y2="535" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<rect x="1166" y="521" width="165" height="46" rx="0" fill="#ffffff" stroke="#555" stroke-width="1.5" />
+<text x="1248.5" y="551.56" font-size="21" fill="#111" text-anchor="middle">dbid, kv6</text>
+<line x1="1331" y1="548" x2="1584" y2="548" stroke="#9900ff" stroke-width="3" marker-end="url(#ap)"/>
+<rect x="1399" y="516" width="108" height="38" rx="0" fill="#c27ba0" stroke="#7b3f61" stroke-width="1.5" />
+<text x="1453.0" y="542.92" font-size="22" fill="#111" text-anchor="middle">hash</text>
+<circle cx="1526" cy="548" r="12" fill="#ffffff" stroke="#9900ff" stroke-width="2.5"/>
+<text x="1526" y="554.5" font-size="17" fill="#9900ff" text-anchor="middle" font-weight="bold">D</text>
+<path d="M826 607 l7 -5 l7 5 l-7 5 z" fill="#555" stroke="#555" stroke-width="1"/>
+<line x1="840" y1="607" x2="935" y2="607" stroke="#555" stroke-width="1.5"/>
+<rect x="935" y="588" width="108" height="38" rx="0" fill="#c27ba0" stroke="#7b3f61" stroke-width="1.5" />
+<text x="989.0" y="614.92" font-size="22" fill="#111" text-anchor="middle">list</text>
+<line x1="1043" y1="607" x2="1163" y2="607" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<rect x="1166" y="593" width="165" height="46" rx="0" fill="#ffffff" stroke="#555" stroke-width="1.5" />
+<text x="1248.5" y="623.56" font-size="21" fill="#111" text-anchor="middle">dbid, kv7</text>
+<line x1="1331" y1="620" x2="1584" y2="620" stroke="#9900ff" stroke-width="3" marker-end="url(#ap)"/>
+<rect x="1399" y="588" width="108" height="38" rx="0" fill="#c27ba0" stroke="#7b3f61" stroke-width="1.5" />
+<text x="1453.0" y="614.92" font-size="22" fill="#111" text-anchor="middle">list</text>
+<circle cx="1526" cy="620" r="12" fill="#ffffff" stroke="#9900ff" stroke-width="2.5"/>
+<text x="1526" y="626.5" font-size="17" fill="#9900ff" text-anchor="middle" font-weight="bold">D</text>
+<path d="M826 675 l7 -5 l7 5 l-7 5 z" fill="#555" stroke="#555" stroke-width="1"/>
+<line x1="840" y1="675" x2="935" y2="675" stroke="#555" stroke-width="1.5"/>
+<rect x="935" y="656" width="108" height="38" rx="0" fill="#c27ba0" stroke="#7b3f61" stroke-width="1.5" />
+<text x="989.0" y="682.92" font-size="22" fill="#111" text-anchor="middle">module</text>
+<line x1="1043" y1="675" x2="1163" y2="675" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<rect x="1166" y="661" width="165" height="46" rx="0" fill="#ffffff" stroke="#555" stroke-width="1.5" />
+<text x="1248.5" y="691.56" font-size="21" fill="#111" text-anchor="middle">dbid, kv8</text>
+<line x1="1331" y1="688" x2="1584" y2="688" stroke="#9900ff" stroke-width="3" marker-end="url(#ap)"/>
+<rect x="1399" y="656" width="108" height="38" rx="0" fill="#c27ba0" stroke="#7b3f61" stroke-width="1.5" />
+<text x="1453.0" y="682.92" font-size="22" fill="#111" text-anchor="middle">module</text>
+<circle cx="1526" cy="688" r="12" fill="#ffffff" stroke="#9900ff" stroke-width="2.5"/>
+<text x="1526" y="694.5" font-size="17" fill="#9900ff" text-anchor="middle" font-weight="bold">D</text>
+<path d="M826 791 l7 -5 l7 5 l-7 5 z" fill="#555" stroke="#555" stroke-width="1"/>
+<line x1="840" y1="791" x2="889" y2="791" stroke="#555" stroke-width="1.5"/>
+<rect x="899" y="760" width="108" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<rect x="889" y="772" width="108" height="38" rx="0" fill="#c27ba0" stroke="#7b3f61" stroke-width="1.5" />
+<text x="943.0" y="798.92" font-size="22" fill="#111" text-anchor="middle">stream</text>
+<circle cx="1025" cy="768" r="12" fill="#ffffff" stroke="#f1c232" stroke-width="2.5"/>
+<text x="1025" y="774.5" font-size="17" fill="#bf9000" text-anchor="middle" font-weight="bold">D</text>
+<line x1="1038" y1="768" x2="1059" y2="768" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<line x1="997" y1="804" x2="1059" y2="804" stroke="#f1c232" stroke-width="3" marker-end="url(#ay)"/>
+<rect x="1166" y="752" width="163" height="104" rx="0" fill="#eeeeee" stroke="#555" stroke-width="1.5" stroke-dasharray="6 4" />
+<rect x="1062" y="733" width="204" height="98" rx="0" fill="#ffffff" stroke="#555" stroke-width="1.5" />
+<text x="1164" y="765" font-size="20" fill="#111" text-anchor="middle">main emits kv9</text>
+<text x="1164" y="790" font-size="20" fill="#111" text-anchor="middle">into buff.</text>
+<text x="1164" y="815" font-size="20" fill="#111" text-anchor="middle">bg forward it.</text>
+<circle cx="1073" cy="816" r="7" fill="#38761d"/>
+<path d="M1073 816 L1073 845 L1163 845" fill="none" stroke="#38761d" stroke-width="3" marker-end="url(#ag)"/>
+<line x1="1329" y1="764" x2="1584" y2="764" stroke="#9900ff" stroke-width="3" marker-end="url(#ap)"/>
+<line x1="1329" y1="802" x2="1584" y2="802" stroke="#9900ff" stroke-width="3" marker-end="url(#ap)"/>
+<rect x="1401" y="772" width="108" height="38" rx="0" fill="#c27ba0" stroke="#7b3f61" stroke-width="1.5" />
+<text x="1455.0" y="798.92" font-size="22" fill="#111" text-anchor="middle">stream</text>
+<circle cx="1528" cy="802" r="12" fill="#ffffff" stroke="#9900ff" stroke-width="2.5"/>
+<text x="1528" y="808.5" font-size="17" fill="#9900ff" text-anchor="middle" font-weight="bold">D</text>
+<text x="1558" y="791" font-size="19" fill="#444" text-anchor="start">OR</text>
+<rect x="147" y="893" width="942" height="180" rx="28" fill="#ffffff" stroke="#777" stroke-width="1.5" />
+<rect x="192" y="908" width="28" height="24" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="232" y="928" font-size="21" fill="#444" text-anchor="start">Allocated in dedicated jemalloc arena with</text>
+<rect x="640" y="909" width="199" height="24" rx="0" fill="#ffff00" stroke="none" stroke-width="0" />
+<text x="642" y="928" font-size="21" fill="#444" text-anchor="start" font-weight="bold">MADV_DONTFORK</text>
+<rect x="192" y="941" width="28" height="24" rx="0" fill="#c27ba0" stroke="#7b3f61" stroke-width="1.5" />
+<text x="232" y="961" font-size="21" fill="#444" text-anchor="start">Allocated in default jemalloc arena (forkable)</text>
+<rect x="192" y="974" width="28" height="24" rx="0" fill="#ea5fe6" stroke="#333" stroke-width="1.5" />
+<text x="232" y="994" font-size="21" fill="#444" text-anchor="start">On update, main thread emit ahead kv’s older than save’s epoch, and stamp it to latest</text>
+<circle cx="206" cy="1019" r="12" fill="#ffffff" stroke="#111" stroke-width="2.5"/>
+<text x="206" y="1025.5" font-size="17" fill="#111" text-anchor="middle" font-weight="bold">D</text>
+<text x="232" y="1026" font-size="21" fill="#444" text-anchor="start">Serialize the key (Color reflects related thread)</text>
+<circle cx="206" cy="1051" r="12" fill="#fff2cc" stroke="#e69138" stroke-width="2.5"/>
+<text x="206" y="1057.5" font-size="17" fill="#b45f06" text-anchor="middle" font-weight="bold">Y</text>
+<text x="232" y="1058" font-size="21" fill="#444" text-anchor="start">Yield: a write inside the window lowers high win to its bucket, or waits for it</text>
+<rect x="1135" y="899" width="418" height="158" rx="28" fill="#fff2cc" stroke="#777" stroke-width="1.5" />
+<rect x="1183" y="916" width="108" height="38" rx="0" fill="#6fa8dc" stroke="#2b5d91" stroke-width="1.5" />
+<text x="1237.0" y="942.92" font-size="22" fill="#111" text-anchor="middle">#</text>
+<rect x="1385" y="916" width="108" height="38" rx="0" fill="#c27ba0" stroke="#7b3f61" stroke-width="1.5" />
+<text x="1439.0" y="942.92" font-size="22" fill="#111" text-anchor="middle">#</text>
+<line x1="1360" y1="935" x2="1322" y2="935" stroke="#444" stroke-width="3" marker-end="url(#ak)"/>
+<text x="1164" y="1002" font-size="22" fill="#555" text-anchor="start">ROADMAP: Gradual imp transition</text>
+<text x="1164" y="1031" font-size="22" fill="#555" text-anchor="start">to friendly forkless encoding</text>
+</svg>

@@ -34,6 +34,7 @@ void asmFeedMigrationClient(robj **argv, int argc);
 int asmDebugSetFailPoint(char * channel, char *state);
 int asmDebugSetTrimMethod(const char *method, int active_trim_delay);
 unsigned long long asmGetTaskTotalKeys(struct asmTask *task);
+unsigned long long asmMigratingTotalKeys(void);
 void asmImportIncrReceivedBytes(struct asmTask *task, size_t bytes);
 void asmImportIncrAppliedBytes(struct asmTask *task, size_t bytes);
 struct slotRangeArray *asmTaskGetSlotRanges(const char *task_id);
@@ -62,4 +63,15 @@ int asmIsKeyInTrimJob(sds keyname);
 int asmModulePropagateForSlotMigration(struct redisCommand *cmd, robj **argv, int argc);
 int asmTrimSlots(struct slotRangeArray *slots, uint64_t client_id, int migration_cleanup);
 int asmIsBgTrimRunning(void);
+
+/* The running migrate task's slots (borrowed), NULL if none. */
+struct slotRangeArray *asmGetMigrateSlotRanges(void);
+
+/* The slot snapshot stream, written in this order by the classic child and the hybrid
+ * save: the header, then per slot its SLOT-INFO and one command per key, then EOF. */
+int slotSnapshotWriteHeader(rio *rdb);
+int slotSnapshotWriteSlotInfo(rio *rdb, int slot, unsigned long keys, unsigned long expires);
+int slotSnapshotSaveKeyValuePair(rio *rdb, kvobj *o, int dbid);
+int slotSnapshotWriteEOF(rio *rdb);
+
 #endif

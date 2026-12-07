@@ -644,6 +644,8 @@ dictType dbDictType = {
     .keys_are_odd = 0,      /* simple kvobj (robj) struct */
     .keyFromStoredKey = kvGetKey,    /* get key from stored-key */
     .prefetchEntryValue = dbDictPrefetchEntryValue,
+    .hybrid_arena_alloc = 1,      /* hybrid snapshot: tables live in the hybrid arena */
+    .pausedExpandAllowed = hybsnapDictPausedExpandAllowed,   /* a dict the save holds may grow a table 1 */
 };
 
 /* Db->expires */
@@ -658,6 +660,7 @@ dictType dbExpiresDictType = {
     .no_value = 1,              /* keys and values are unified (kvobj) */
     .keys_are_odd = 0,          /* simple kvobj (robj) struct */
     .keyFromStoredKey = kvGetKey,   /* get key from stored-key */
+    .hybrid_arena_alloc = 1,          /* hybrid snapshot: tables live in the hybrid arena */
 };
 
 /* Command table. sds string -> command struct pointer. */
@@ -814,7 +817,10 @@ void updateDictResizePolicy(void) {
     if (server.in_fork_child != CHILD_TYPE_NONE)
         dictSetResizeEnabled(DICT_RESIZE_FORBID);
     else if (hasActiveChildProcess())
-        dictSetResizeEnabled(DICT_RESIZE_AVOID);
+        /* A child that does not map the hybrid arena (hybsnapArenaIsForkable
+         * is 0) shares only the tables outside it: dicts whose tables are all
+         * in the arena keep resizing (dict.c dictResizePolicy). */
+        dictSetResizeEnabled(hybsnapArenaIsForkable() ? DICT_RESIZE_AVOID : DICT_RESIZE_AVOID_SHARED);
     else
         dictSetResizeEnabled(DICT_RESIZE_ENABLE);
 }
@@ -846,6 +852,10 @@ void resetChildState(void) {
     server.stat_current_save_keys_total = 0;
     updateDictResizePolicy();
     closeChildInfoPipe();
+    /* Reaped or killed (killRDBChild/killAppendOnlyChild/TerminateModuleForkChild
+     * come here without checkChildrenDone): the hybrid arena may go back
+     * to DONTFORK now that no exclusive child is left. */
+    hybsnapArenaChildExited();
     moduleFireServerEvent(REDISMODULE_EVENT_FORK_CHILD,
                           REDISMODULE_SUBEVENT_FORK_CHILD_DIED,
                           NULL);
@@ -1488,6 +1498,9 @@ void checkChildrenDone(void) {
                 strChildType(server.child_type),
                 (int) server.child_pid);
         } else if (pid == server.child_pid) {
+            /* Hybrid snapshot: release the save (scan thread, frozen dicts) before
+             * the type's done handler does the stock bookkeeping. */
+            hybsnapOnChildEnd(exitcode, bysignal);
             if (server.child_type == CHILD_TYPE_RDB) {
                 backgroundSaveDoneHandler(exitcode, bysignal);
             } else if (server.child_type == CHILD_TYPE_AOF) {
@@ -1499,12 +1512,15 @@ void checkChildrenDone(void) {
                 exit(1);
             }
             if (!bysignal && exitcode == 0) receiveChildInfo();
-            resetChildState();
+            resetChildState();   /* flips the hybrid arena back if needed */
         } else {
             if (!ldbRemoveChild(pid)) {
                 serverLog(LL_WARNING,
                           "Warning, detected child with unmatched pid: %ld",
                           (long) pid);
+            } else {
+                hybsnapArenaChildExited();   /* may restore DONTFORK under a running hybrid child */
+                updateDictResizePolicy();
             }
         }
 
@@ -1556,6 +1572,14 @@ void cronUpdateMemoryStats(void) {
                                                 &server.cron_malloc_stats.lua_allocator_active,
                                                 &server.cron_malloc_stats.lua_allocator_resident,
                                                 &server.cron_malloc_stats.lua_allocator_frag_smallbins_bytes);
+        }
+        if (hybsnapArenaExists()) {
+            zmalloc_get_allocator_info_by_arena(zmalloc_hybrid_arena_index(),
+                                                0,
+                                                &server.cron_malloc_stats.hybrid_arena_allocated,
+                                                &server.cron_malloc_stats.hybrid_arena_active,
+                                                &server.cron_malloc_stats.hybrid_arena_resident,
+                                                &server.cron_malloc_stats.hybrid_arena_frag_smallbins_bytes);
         }
         /* Publish the just-measured (Lua-arena-subtracted) fragmentation
          * values into the defrag-side tick-local cache so
@@ -1741,6 +1765,7 @@ int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
     }
 
     /* Check if a background saving or AOF rewrite in progress terminated. */
+    hybsnapSaveCron();
     if (hasActiveChildProcess() || ldbPendingChildren())
     {
         run_with_period(1000) receiveChildInfo();
@@ -1802,6 +1827,12 @@ int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
      * clear the AOF error in case of success to make the DB writable again,
      * however to try every second is enough in case of 'hz' is set to
      * a higher frequency. */
+    /* Hybrid arena: return this thread's cached regions to the bins, so
+     * an idle keyspace or an active-defrag pass (tcache bypassed) does not
+     * leave slabs pinned by the explicit tcache (see zmalloc.c). */
+    run_with_period(1000) zmalloc_hybrid_arena_tcache_flush();
+    run_with_period(1000) hybsnapArenaCron();
+
     run_with_period(1000) {
         if ((server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) &&
             server.aof_last_write_status == C_ERR) 
@@ -2200,6 +2231,13 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Before we are going to sleep, let the threads access the dataset by
      * releasing the GIL. Redis main thread will not touch anything at this
      * time. */
+    /* Hybrid snapshot: the write section, opened by the first keyspace access
+     * of this event loop iteration (commands, the expire cycle, module
+     * timers), ends here and nowhere else on the main thread: the scan
+     * thread's limit moves only while the main thread holds no link or kvobj
+     * pointer. Not reached when re-entered from processEventsWhileBlocked()
+     * (the early return above): a command is still running then. */
+    hybsnapSectionClose();
     if (moduleCount()) moduleReleaseGIL();
     /********************* WARNING ********************
      * Do NOT add anything below moduleReleaseGIL !!! *
@@ -2443,6 +2481,11 @@ void createSharedObjects(void) {
      * string in string comparisons for the ZRANGEBYLEX command. */
     shared.minstring = sdsnew("minstring");
     shared.maxstring = sdsnew("maxstring");
+
+    /* The shared objects stay in the default (forkable) arena: a child may
+     * touch them, and the hybrid child never maps the hybrid arena. They are
+     * created before hybsnapArenaInit() turns the arena on (initServer). */
+    serverAssert(!zmalloc_hybrid_arena_enabled() && !zmalloc_in_hybrid_arena(shared.ok));
 }
 
 void initServerClientMemUsageBuckets(void) {
@@ -3174,6 +3217,10 @@ void initServer(void) {
         exit(1);
     }
     server.db = zmalloc(sizeof(redisDb)*server.dbnum);
+
+    /* Create the HYBSNAP_NOFORK (MADV_DONTFORK) arena before any keyspace
+     * structure is allocated (see hybrid_snapshot.c). */
+    hybsnapArenaInit();
 
     /* Create the Redis databases, and initialize other internal state. */
     int slot_count_bits = 0;
@@ -4617,8 +4664,9 @@ static void afterCommandEx(client *c, long duration, int ops_before) {
 
     /* Flush other pending push messages. only when we are not in nested call.
      * So the messages are not interleaved with transaction response. */
-    if (!server.execution_nesting)
+    if (!server.execution_nesting) {
         listJoin(c->reply, server.pending_push_messages);
+    }
 
     /* Run debug assertions if any are enabled */
     if (unlikely(server.dbg_assert_flags))
@@ -6983,17 +7031,22 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "active_defrag_running:%d\r\n", server.active_defrag_running,
             "lazyfree_pending_objects:%zu\r\n", lazyfreeGetPendingObjectsCount(),
             "lazyfreed_objects:%zu\r\n", lazyfreeGetFreedObjectsCount()));
+        info = hybsnapInfoMemory(info);
         freeMemoryOverheadData(mh);
     }
 
     /* Persistence */
     if (all_sections || (dictFind(section_dict,"persistence") != NULL)) {
         if (sections++) info = sdscat(info,"\r\n");
+        /* Hybrid snapshot: the child only sees HYBSNAP_FORK keys; progress is what
+         * the scan thread and the main thread have dispatched so far. */
+        size_t save_keys_processed = hybsnapSaveKeysProcessed(server.stat_current_save_keys_processed);
         double fork_perc = 0;
         if (server.stat_module_progress) {
             fork_perc = server.stat_module_progress * 100;
         } else if (server.stat_current_save_keys_total) {
-            fork_perc = ((double)server.stat_current_save_keys_processed / server.stat_current_save_keys_total) * 100;
+            fork_perc = ((double)save_keys_processed / server.stat_current_save_keys_total) * 100;
+            if (fork_perc > 100) fork_perc = 100;
         }
         int aof_bio_fsync_status;
         atomicGet(server.aof_bio_fsync_status,aof_bio_fsync_status);
@@ -7006,7 +7059,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "current_cow_size_age:%lu\r\n", (server.stat_current_cow_updated ?
                                              (unsigned long) elapsedMs(server.stat_current_cow_updated) / 1000 : 0),
             "current_fork_perc:%.2f\r\n", fork_perc,
-            "current_save_keys_processed:%zu\r\n", server.stat_current_save_keys_processed,
+            "current_save_keys_processed:%zu\r\n", save_keys_processed,
             "current_save_keys_total:%zu\r\n", server.stat_current_save_keys_total,
             "rdb_changes_since_last_save:%lld\r\n", server.dirty,
             "rdb_bgsave_in_progress:%d\r\n", server.child_type == CHILD_TYPE_RDB,
@@ -7036,6 +7089,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "backup_in_progress:%d\r\n", backupIsInProgress(),
             "module_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_MODULE,
             "module_fork_last_cow_size:%zu\r\n", server.stat_module_cow_bytes));
+        info = hybsnapInfoPersistence(info);
 
         if (server.aof_enabled) {
             info = sdscatprintf(info, FMTARGS(
@@ -7903,8 +7957,8 @@ void closeChildUnusedResourceAfterFork(void) {
     server.pidfile = NULL;
 }
 
-/* purpose is one of CHILD_TYPE_ types */
-int redisFork(int purpose) {
+/* purpose is one of CHILD_TYPE_ types; flags is REDIS_FORK_DEFAULT or REDIS_FORK_NO_KEYSPACE. */
+int redisFork(int purpose, int flags) {
     if (isMutuallyExclusiveChildType(purpose)) {
         if (hasActiveChildProcess()) {
             errno = EEXIST;
@@ -7913,6 +7967,8 @@ int redisFork(int purpose) {
 
         openChildInfoPipe();
     }
+
+    hybsnapArenaBeforeFork(purpose, flags);   /* stock children must map the hybrid arena */
 
     int childpid;
     long long start = ustime();
@@ -7923,7 +7979,10 @@ int redisFork(int purpose) {
          * Setup signal handlers first because a signal could fire at any time.
          * Adjust OOM score before everything else to assist the OOM killer if
          * memory resources are low.
+         * A child without the keyspace reserves the hybrid arena's range before
+         * anything else, as nothing may allocate before that.
          */
+        if (flags & REDIS_FORK_NO_KEYSPACE) hybsnapChildNoKeyspaceInit();
         server.in_fork_child = purpose;
         setupChildSignalHandlers();
         crashWatchdogInit();
@@ -8090,7 +8149,11 @@ void dismissMemoryInChild(void) {
 
     /* Dismiss expires kvstore bucket arrays since the child process never
      * accesses them, expire times are embedded in key objects. */
-    if (server.in_fork_child == CHILD_TYPE_RDB || server.in_fork_child == CHILD_TYPE_AOF) {
+    /* Hybrid snapshot: the keyspace kvstores live in the hybrid arena and are
+     * not mapped in the child at all unless the arena was flipped forkable for
+     * this (stock) child; touching them here would fault otherwise. */
+    if (hybsnapForkSeesKeyspace() &&
+        (server.in_fork_child == CHILD_TYPE_RDB || server.in_fork_child == CHILD_TYPE_AOF)) {
         for (int dbid = 0; dbid < server.dbnum; dbid++) {
             dismissKvstoreBucketsMemory(server.db[dbid].expires);
         }
@@ -8455,6 +8518,7 @@ struct redisTest {
     {"zsetbtree", zsetBtreeTest},
     {"topk", chkTopKTest},
     {"fastfloat", fastFloatTest},
+    {"hybrid_snapshot", hybsnapTest},
     {"lzf", lzfTest},
     {"setentry", sEntryTest},
     {"ae", aeTest},
