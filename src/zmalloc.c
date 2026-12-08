@@ -560,10 +560,17 @@ static inline int hybridArenaFlags(void) {
 
 /* An arena block, or NULL when the arena has no room: its address range is
  * used up and it holds no free block of this size. */
-static inline void *hybridArenaTryAlloc(size_t size, int flags) {
+static inline void *hybridArenaTryAlloc(size_t size, int flags, size_t *usable) {
     if (size >= SIZE_MAX/2) return NULL;
-    void *ptr = mallocx(MALLOC_MIN_SIZE(size), flags);
-    if (ptr) update_zmalloc_stat_alloc(zmalloc_size(ptr));
+    size = MALLOC_MIN_SIZE(size);
+    void *ptr = mallocx(size, flags);
+    if (ptr) {
+        /* The request's size class, computed: zmalloc_size() reads the allocator's
+         * metadata of the block, which is rarely in the CPU cache. */
+        size_t usize = je_nallocx(size, flags);
+        update_zmalloc_stat_alloc(usize);
+        if (usable) *usable = usize;
+    }
     return ptr;
 }
 
@@ -578,23 +585,24 @@ static inline void hybridArenaFoundFull(void) {
  * arena exists. A full arena is not an error: the block comes from the
  * default arena, forkable like any other, and is never taken for an arena block. */
 void *zmalloc_hybrid_slow(size_t size) {
-    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags());
+    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags(), NULL);
     if (likely(ptr != NULL)) return ptr;
     hybridArenaFoundFull();
     return zmalloc(size);
 }
 
 void *zcalloc_hybrid_slow(size_t size) {
-    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags() | MALLOCX_ZERO);
+    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags() | MALLOCX_ZERO, NULL);
     if (likely(ptr != NULL)) return ptr;
     hybridArenaFoundFull();
     return zcalloc(size);
 }
 
 void *zmalloc_hybrid_usable_slow(size_t size, size_t *usable) {
-    void *ptr = zmalloc_hybrid_slow(size);
-    if (usable) *usable = zmalloc_size(ptr);
-    return ptr;
+    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags(), usable);
+    if (likely(ptr != NULL)) return ptr;
+    hybridArenaFoundFull();
+    return zmalloc_usable(size, usable);
 }
 
 void *zrealloc_hybrid(void *ptr, size_t size) {
@@ -604,7 +612,7 @@ void *zrealloc_hybrid(void *ptr, size_t size) {
 
 void *ztrycalloc_hybrid(size_t size) {
     if (!zmalloc_hybrid_arena_enabled()) return ztrycalloc(size);
-    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags() | MALLOCX_ZERO);
+    void *ptr = hybridArenaTryAlloc(size, hybridArenaFlags() | MALLOCX_ZERO, NULL);
     if (likely(ptr != NULL)) return ptr;
     hybridArenaFoundFull();
     return ztrycalloc(size);
@@ -613,7 +621,7 @@ void *ztrycalloc_hybrid(size_t size) {
 /* For defrag: bypass the thread cache so a freed block cannot be handed back. */
 void *zmalloc_hybrid_arena_no_tcache(size_t size) {
     if (zmalloc_hybrid_arena == UINT_MAX) return zmalloc(size);
-    void *ptr = hybridArenaTryAlloc(size, MALLOCX_ARENA(zmalloc_hybrid_arena) | MALLOCX_TCACHE_NONE);
+    void *ptr = hybridArenaTryAlloc(size, MALLOCX_ARENA(zmalloc_hybrid_arena) | MALLOCX_TCACHE_NONE, NULL);
     if (likely(ptr != NULL)) return ptr;
     hybridArenaFoundFull();
     return zmalloc_with_flags(MALLOC_MIN_SIZE(size), MALLOCX_TCACHE_NONE);

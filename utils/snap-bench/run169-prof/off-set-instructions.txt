@@ -1,0 +1,63 @@
+# Samples: 61K of event 'instructions'
+# Event count (approx.): 118464990808
+#
+# Overhead  Symbol                                                IPC   [IPC Coverage]
+# ........  ....................................................  ....................
+#
+     9.03%  [.] processInputBuffer                                -      -            
+     7.22%  [.] zmalloc_usable                                    -      -            
+     4.75%  [.] dbSetValue.lto_priv.0                             -      -            
+     4.39%  [.] prefetchCommands                                  -      -            
+     3.98%  [.] call                                              -      -            
+     3.20%  [.] resetClientInternal.lto_priv.0                    -      -            
+     3.00%  [.] findBucketForKey.lto_priv.0                       -      -            
+     2.79%  [.] siphash                                           -      -            
+     2.78%  [.] getMonotonicUs_x86                                -      -            
+     2.78%  [.] processCommand                                    -      -            
+     2.78%  [.] decrRefCount.part.0                               -      -            
+     2.40%  [.] tryObjectEncodingEx                               -      -            
+     1.97%  [.] hdr_record_value                                  -      -            
+     1.52%  [.] sdsfree                                           -      -            
+     1.50%  [.] dbFindByLink                                      -      -            
+     1.46%  [.] lpStringToInt64.part.0                            -      -            
+     1.44%  [.] addReply                                          -      -            
+     1.41%  [.] dictPrefetchNext                                  -      -            
+     1.39%  [.] createStringObject                                -      -            
+     1.39%  [.] sdsnewplacement                                   -      -            
+     1.32%  [.] zfree                                             -      -            
+     1.30%  [.] ACLCheckAllUserCommandPerm                        -      -            
+     1.16%  [.] dictFindLinkInternal.lto_priv.0                   -      -            
+     1.04%  [.] notifyKeyspaceEventImpl.lto_priv.0                -      -            
+     1.01%  [.] firePostExecutionUnitJobs                         -      -            
+     0.98%  [.] preprocessCommand                                 -      -            
+     0.94%  [.] addCommandToBatch                                 -      -            
+     0.92%  [.] stringObjectLen                                   -      -            
+     0.90%  [.] kvGetKey.lto_priv.0                               -      -            
+     0.79%  [.] setKeyByLink                                      -      -            
+     0.78%  [.] hotkeyStatsUpdateCurrentCmd                       -      -            
+     0.77%  [.] dictPrefetcherReset                               -      -            
+     0.76%  [.] setGenericCommand                                 -      -            
+     0.76%  [.] getObjectLength                                   -      -            
+     0.75%  [.] kvsUpdateHistogram                                -      -            
+     0.75%  [.] afterCommandEx.lto_priv.0                         -      -            
+     0.68%  [.] getCommandFlags                                   -      -            
+     0.67%  [.] moduleNotifyKeyUnlink                             -      -            
+     0.64%  [.] dictSdsHash                                       -      -            
+     0.62%  [.] zmalloc                                           -      -            
+     0.61%  [.] _addReplyToBufferOrList.part.0                    -      -            
+     0.60%  [.] decrRefCount                                      -      -            
+     0.60%  [.] incrRefCount                                      -      -            
+     0.59%  [.] acquirePendingCommand                             -      -            
+     0.55%  [.] dictSdsCompareKV                                  -      -            
+     0.49%  [.] moduleFireServerEvent                             -      -            
+     0.48%  [.] shouldPropagate                                   -      -            
+     0.47%  [.] 0x00000000001a1676                                -      -            
+     0.46%  [.] 0x000000000019869e                                -      -            
+     0.41%  [.] _sdsnewlen.constprop.0                            -      -            
+     0.41%  [.] extractSlotFromKeysResult                         -      -            
+     0.40%  [.] 0x000000000019842f                                -      -            
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

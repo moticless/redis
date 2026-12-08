@@ -1,7 +1,7 @@
 #!/bin/bash
 # Start each binary with identical flags (pinned to cores 0-7), run bench.py (snapload.py traffic), stop it.
 #   run.sh <csv> [rates] [datasets] [scale] [reps]
-# CFGS env: space-separated subset of "base up up-1ch up-nocomp hybrid hybrid-off hybrid-nocomp hybrid-q16 hybrid-q2 hybrid-1ch hybrid-before hybrid2 hybrid3 valkey-fork valkey-forkless yinon-fork yinon-hybrid yinon-forkless"
+# CFGS env: space-separated subset of "base up up-1ch up-nocomp hybrid hybrid-off hybrid-nocomp hybrid-q16 hybrid-q2 hybrid-1ch hybrid-before hybrid2 hybrid3 hybrid-w<W>b<B>[q<M>] valkey-fork valkey-forkless yinon-fork yinon-hybrid yinon-forkless"
 # Parity: small-value cap pinned to 4096 B on both POCs (ours hybrid-snapshot-small-max-bytes, theirs forkless-string-max);
 # retained-memory budgets left at each POC's default (ours 256 MB retained limit, theirs unlimited) and recorded in the CSV.
 cd "$(dirname "$0")"
@@ -24,6 +24,7 @@ HYB3=${HYB3:-/tmp/redis-hyb3/src/redis-server}                     # a third bui
 VALKEY=${VALKEY:-/tmp/valkey-bench/src/valkey-server} # valkey unstable (fork and forkless saves)
 YINON=${YINON:-/home/moti/git/tmp/redis-yinon/src/redis-server} # teammate POC 1204d0970 (bgsave-mode fork|hybrid|forkless)
 CLI=${CLI:-$(dirname "$HYB")/redis-cli}                 # any redis-cli
+VALKEY_FORKLESS_ARGS=${VALKEY_FORKLESS_ARGS:---forkless-policy prefer-forkless}   # runs up to 43 (valkey 06d35aca6): --bgsave-default-method forkless
 
 start() {  # start <name> <binary> [flags...]
   local name=$1 bin=$2; shift 2
@@ -44,6 +45,12 @@ for cfg in ${CFGS:-base hybrid}; do
     up)              start up "$UP" ;;
     hybrid)          start hybrid "$HYB" --hybrid-snapshot yes ;;
     hybrid-cap64k)   start hybrid-cap64k "$HYB" --hybrid-snapshot yes --hybrid-snapshot-small-max-bytes 65536 ;;   # listpacks up to their encoding limit go to the scan thread
+    hybrid-w[0-9]*b[0-9]*)   # hybrid-w<W>b<B>[q<M>]: a window of W buckets, a scan batch of B buckets, a queue bound of M MB
+                     wb=${cfg#hybrid-w}; qarg=""
+                     case $wb in *q*) qarg="--hybrid-snapshot-max-queued-bytes ${wb#*q}mb"; wb=${wb%q*} ;; esac
+                     start $cfg "$HYB" --hybrid-snapshot yes $qarg &&
+                       [ "$($CLI -p $PORT debug hybrid-snapshot window-buckets ${wb%b*})" = "${wb%b*}" ] &&
+                       [ "$($CLI -p $PORT debug hybrid-snapshot scan-batch ${wb#*b})" = "${wb#*b}" ] ;;
     hybrid-off)      start hybrid-off "$HYB" --hybrid-snapshot no ;;   # our tree on its stock paths (for features upstream lacks, e.g. slot migration)
     hybrid-nocomp)   start hybrid-nocomp "$HYB" --hybrid-snapshot yes --rdbcompression no ;;   # where does the serializer's time go: LZF or the rest
     up-nocomp)       start up-nocomp "$UP" --rdbcompression no ;;
@@ -55,7 +62,7 @@ for cfg in ${CFGS:-base hybrid}; do
     hybrid2)         start hybrid2 "$HYB2" --hybrid-snapshot yes ;;
     hybrid3)         start hybrid3 "$HYB3" --hybrid-snapshot yes ;;
     valkey-fork)     start valkey-fork "$VALKEY" ;;
-    valkey-forkless) start valkey-forkless "$VALKEY" --forkless-infrastructure-enabled yes --bgsave-default-method forkless ;;
+    valkey-forkless) start valkey-forkless "$VALKEY" --forkless-infrastructure-enabled yes $VALKEY_FORKLESS_ARGS ;;
     yinon-fork)      start yinon-fork "$YINON" --bgsave-mode fork ;;
     yinon-hybrid)    start yinon-hybrid "$YINON" --bgsave-mode hybrid --forkless-string-max 4096 ;;
     yinon-forkless)  start yinon-forkless "$YINON" --bgsave-mode forkless --forkless-string-max 4096 ;;

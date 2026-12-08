@@ -1,0 +1,1965 @@
+
+Sorted summary for file /home/ubuntu/redis-head/src/redis-server
+----------------------------------------------
+
+   16.00 thread_event.h:135
+    9.72 jemalloc.c:3959
+    7.01 sz.h:191
+    6.45 thread_event.h:284
+    6.39 jemalloc.c:3340
+    5.97 jemalloc.c:3930
+    5.80 sz.h:192
+    5.48 tsd.h:269
+    5.45 cache_bin.h:435
+    5.44 :0
+    4.82 tcache_inlines.h:184
+    3.51 tsd.h:324
+    2.04 cache_bin.h:427
+    1.94 sz.h:205
+    1.46 arena_inlines_b.h:416
+    1.21 thread_event.h:206
+    1.15 cache_bin.h:439
+    1.10 cache_bin.h:440
+    0.61 tsd.h:421
+    0.60 tsd.h:323
+    0.55 jemalloc.c:2298
+    0.52 thread_event.h:281
+ Percent |	Source code & Disassembly of redis-server for cycles (824 samples, percent: local period)
+---------------------------------------------------------------------------------------------------------
+         :
+         :
+         :
+         : 3      Disassembly of section .text:
+         :
+         : 5      0000000000338d50 <je_sdallocx_default>:
+    0.12 :   338d50: endbr64
+         : 7      check_entry_exit_locking(tsdn);
+         : 8      return usize;
+         : 9      }
+         :
+         : 11     JEMALLOC_NOINLINE void
+         : 12     sdallocx_default(void *ptr, size_t size, int flags) {
+    0.00 :   338d54: push   %r15
+    0.12 :   338d56: push   %r14
+    5.44 :   338d58: mov    %rsi,%r14 // :0
+    0.00 :   338d5b: push   %r13
+    0.00 :   338d5d: mov    %edx,%r13d
+    0.12 :   338d60: push   %r12
+    0.49 :   338d62: mov    %rdi,%r12
+    0.00 :   338d65: push   %rbp
+    0.00 :   338d66: push   %rbx
+    0.00 :   338d67: sub    $0xc8,%rsp
+         : 23     * This should be atomic.  Unfortunately, compilers right now can't tell
+         : 24     * that this can be done as a memory comparison, and forces a load into
+         : 25     * a register that hurts fast-path performance.
+         : 26     */
+         : 27     /* return atomic_load_u8(&tsd->state, ATOMIC_RELAXED); */
+         : 28     return *(uint8_t *)&tsd->state;
+    5.48 :   338d6e: mov    $0xfffffffffffff540,%rbx // tsd.h:269
+    0.00 :   338d75: mov    %fs:0x28,%rax
+    0.12 :   338d7e: mov    %rax,0xb8(%rsp)
+    0.12 :   338d86: xor    %eax,%eax
+    0.12 :   338d88: movzbl %fs:0x340(%rbx),%esi
+         : 34     return tsd_fetch_slow(tsd, minimal);
+         : 35     }
+         : 36     assert(tsd_fast(tsd));
+         : 37     tsd_assert_fast(tsd);
+         :
+         : 39     return tsd;
+    0.00 :   338d90: add    %fs:0x0,%rbx
+         : 41     if (unlikely(tsd_state_get(tsd) != tsd_state_nominal)) {
+    0.61 :   338d99: test   %sil,%sil // tsd.h:421
+    0.00 :   338d9c: jne    339090 <je_sdallocx_default+0x340>
+         : 44     aligned_usize_get(size, MALLOCX_ALIGN_GET(flags), &usize, NULL, false);
+    0.12 :   338da2: mov    $0x1,%edi
+    5.97 :   338da7: mov    %r13d,%ecx // jemalloc.c:3930
+    0.13 :   338daa: mov    %rdi,%rdx
+    0.00 :   338dad: shl    %cl,%rdx
+         : 49     if (alignment == 0) {
+    0.55 :   338db0: and    $0xfffffffffffffffe,%rdx // jemalloc.c:2298
+    0.00 :   338db4: jne    338e18 <je_sdallocx_default+0xc8>
+         : 52     * Compute usable size that would result from allocating an object with the
+         : 53     * specified size.
+         : 54     */
+         : 55     JEMALLOC_ALWAYS_INLINE size_t
+         : 56     sz_s2u(size_t size) {
+         : 57     if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   338db6: cmp    $0x1000,%r14
+    0.00 :   338dbd: ja     339000 <je_sdallocx_default+0x2b0>
+         : 60     return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.48 :   338dc3: lea    0x7(%r14),%r9
+         : 62     return sz_index2size_tab[index];
+    0.00 :   338dc7: lea    0x460c72(%rip),%r10        # 799a40 <je_sz_size2index_tab>
+         : 64     >> SC_LG_TINY_MIN];
+    5.80 :   338dce: shr    $0x3,%r9 // sz.h:192
+         : 66     return sz_index2size_tab[index];
+    0.00 :   338dd2: lea    0x253067(%rip),%r11        # 58be40 <je_sz_index2size_tab>
+    0.00 :   338dd9: movzbl (%r10,%r9,1),%edx
+    0.11 :   338dde: mov    (%r11,%rdx,8),%rbp
+         : 70     if (likely((flags & MALLOCX_TCACHE_MASK) == 0)) {
+    0.24 :   338de2: mov    %r13d,%eax
+    0.00 :   338de5: and    $0xfff00,%eax
+    0.00 :   338dea: jne    339138 <je_sdallocx_default+0x3e8>
+         : 74     if (likely(!slow)) {
+    0.00 :   338df0: test   %sil,%sil
+    0.00 :   338df3: jne    3394f0 <je_sdallocx_default+0x7a0>
+         : 77     TSD_DATA_FAST
+    0.00 :   338df9: lea    0x368(%rbx),%r15
+         : 79     if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   338e00: cmp    $0x1000,%rbp
+    0.00 :   338e07: jbe    33907d <je_sdallocx_default+0x32d>
+    0.00 :   338e0d: jmp    338f23 <je_sdallocx_default+0x1d3>
+    0.00 :   338e12: nopw   0x0(%rax,%rax,1)
+         : 84     size_t usize;
+         :
+         : 86     assert(alignment != 0 && ((alignment - 1) & alignment) == 0);
+         :
+         : 88     /* Try for a small size class. */
+         : 89     if (size <= SC_SMALL_MAXCLASS && alignment <= PAGE) {
+    0.00 :   338e18: cmp    $0x3800,%r14
+    0.00 :   338e1f: ja     338e80 <je_sdallocx_default+0x130>
+    0.00 :   338e21: cmp    $0x1000,%rdx
+    0.00 :   338e28: ja     338e80 <je_sdallocx_default+0x130>
+         : 94     *   -----+----------+------------------
+         : 95     *     96 |  1100000 |  32
+         : 96     *    144 | 10100000 |  32
+         : 97     *    192 | 11000000 |  64
+         : 98     */
+         : 99     usize = sz_s2u(ALIGNMENT_CEILING(size, alignment));
+    0.00 :   338e2a: mov    %rdx,%rbp
+    0.00 :   338e2d: lea    -0x1(%rdx,%r14,1),%rax
+    0.00 :   338e32: neg    %rbp
+    0.00 :   338e35: and    %rbp,%rax
+         : 104    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   338e38: cmp    $0x1000,%rax
+    0.00 :   338e3e: ja     339470 <je_sdallocx_default+0x720>
+         : 107    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   338e44: add    $0x7,%rax
+         : 109    return sz_index2size_tab[index];
+    0.00 :   338e48: lea    0x460bf1(%rip),%r9        # 799a40 <je_sz_size2index_tab>
+    0.00 :   338e4f: lea    0x252fea(%rip),%r11        # 58be40 <je_sz_index2size_tab>
+         : 112    >> SC_LG_TINY_MIN];
+    0.00 :   338e56: shr    $0x3,%rax
+         : 114    return sz_index2size_tab[index];
+    0.00 :   338e5a: movzbl (%r9,%rax,1),%r10d
+    0.00 :   338e5f: mov    (%r11,%r10,8),%rbp
+         : 117    if (usize < SC_LARGE_MINCLASS) {
+    0.00 :   338e63: cmp    $0x3fff,%rbp
+    0.00 :   338e6a: jbe    339050 <je_sdallocx_default+0x300>
+         : 120    return 0;
+         : 121    }
+         :
+         : 123    /* Make sure result is a large size class. */
+         : 124    if (size <= SC_LARGE_MINCLASS) {
+         : 125    usize = SC_LARGE_MINCLASS;
+    0.00 :   338e70: mov    $0x4000,%ebp
+    0.00 :   338e75: jmp    338edf <je_sdallocx_default+0x18f>
+    0.00 :   338e77: nopw   0x0(%rax,%rax,1)
+         : 129    if (unlikely(alignment > SC_LARGE_MAXCLASS)) {
+    0.00 :   338e80: movabs $0x7000000000000000,%rdi
+    0.00 :   338e8a: cmp    %rdx,%rdi
+    0.00 :   338e8d: jb     339018 <je_sdallocx_default+0x2c8>
+         : 133    if (size <= SC_LARGE_MINCLASS) {
+    0.00 :   338e93: cmp    $0x4000,%r14
+    0.00 :   338e9a: jbe    338e70 <je_sdallocx_default+0x120>
+         : 136    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   338e9c: cmp    %r14,%rdi
+    0.00 :   338e9f: jb     339018 <je_sdallocx_default+0x2c8>
+         : 139    size_t x = lg_floor((size<<1)-1);
+    0.00 :   338ea5: lea    -0x1(%r14,%r14,1),%rax
+         : 141    ?  LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   338eaa: mov    $0x6,%r8d
+         : 143    size_t delta = ZU(1) << lg_delta;
+    0.00 :   338eb0: mov    $0x1,%r9d
+         : 145    }
+         :
+         : 147    static inline unsigned
+         : 148    fls_lu(unsigned long x) {
+         : 149    util_assume(x != 0);
+         : 150    return (8 * sizeof(x) - 1) ^ __builtin_clzl(x);
+    0.00 :   338eb6: bsr    %rax,%rbp
+         : 152    size_t x = lg_floor((size<<1)-1);
+    0.00 :   338eba: movslq %ebp,%rcx
+         : 154    ?  LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   338ebd: cmp    %r8,%rcx
+    0.00 :   338ec0: cmovb  %r8,%rcx
+         : 157    size_t lg_delta = (x < SC_LG_NGROUP + LG_QUANTUM + 1)
+    0.00 :   338ec4: sub    $0x3,%rcx
+         : 159    size_t delta = ZU(1) << lg_delta;
+    0.00 :   338ec8: shl    %cl,%r9
+         : 161    size_t usize = (size + delta_mask) & ~delta_mask;
+    0.00 :   338ecb: lea    -0x1(%r9,%r14,1),%rbp
+    0.00 :   338ed0: neg    %r9
+    0.00 :   338ed3: and    %r9,%rbp
+         : 165    } else {
+         : 166    usize = sz_s2u(size);
+         : 167    if (usize < size) {
+    0.00 :   338ed6: cmp    %r14,%rbp
+    0.00 :   338ed9: jb     339018 <je_sdallocx_default+0x2c8>
+         :
+         : 171    /*
+         : 172    * Calculate the multi-page mapping that large_palloc() would need in
+         : 173    * order to guarantee the alignment.
+         : 174    */
+         : 175    if (usize + sz_large_pad + PAGE_CEILING(alignment) - PAGE < usize) {
+    0.00 :   338edf: add    $0xfff,%rdx
+    0.00 :   338ee6: mov    0x475bd3(%rip),%r10        # 7aeac0 <je_sz_large_pad>
+    0.00 :   338eed: and    $0xfffffffffffff000,%rdx
+    0.00 :   338ef4: lea    -0x1000(%rdx,%r10,1),%rdx
+    0.00 :   338efc: add    %rbp,%rdx
+    0.00 :   338eff: jb     339018 <je_sdallocx_default+0x2c8>
+         : 182    if (likely((flags & MALLOCX_TCACHE_MASK) == 0)) {
+    0.00 :   338f05: mov    %r13d,%eax
+    0.00 :   338f08: and    $0xfff00,%eax
+    0.00 :   338f0d: jne    339138 <je_sdallocx_default+0x3e8>
+         : 186    if (likely(!slow)) {
+    0.00 :   338f13: test   %sil,%sil
+    0.00 :   338f16: jne    3394f0 <je_sdallocx_default+0x7a0>
+    0.00 :   338f1c: lea    0x368(%rbx),%r15
+         : 190    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   338f23: movabs $0x7000000000000000,%rax
+    0.00 :   338f2d: cmp    %rbp,%rax
+    0.00 :   338f30: jb     3390c3 <je_sdallocx_default+0x373>
+         : 194    if (size == 0) {
+    0.00 :   338f36: mov    %rbp,%rdi
+    0.00 :   338f39: call   3348c0 <sz_size2index_compute.part.0.lto_priv.0.lto_priv.0>
+    0.00 :   338f3e: mov    %eax,%edi
+         : 198    ptr);
+         : 199    assert(alloc_ctx.szind == edata_szind_get(edata));
+         : 200    assert(alloc_ctx.slab == edata_slab_get(edata));
+         : 201    }
+         :
+         : 203    if (likely(alloc_ctx.slab)) {
+    1.46 :   338f40: cmp    $0x26,%edi // arena_inlines_b.h:416
+    0.00 :   338f43: ja     3390d0 <je_sdallocx_default+0x380>
+         : 206    return n;
+         : 207    }
+         :
+         : 209    JEMALLOC_ALWAYS_INLINE bool
+         : 210    cache_bin_full(cache_bin_t *bin) {
+         : 211    return ((uint16_t)(uintptr_t)bin->stack_head == bin->low_bits_full);
+    0.00 :   338f49: mov    %edi,%r9d
+    0.00 :   338f4c: lea    (%r9,%r9,2),%rax
+    0.13 :   338f50: shl    $0x3,%rax
+    2.04 :   338f54: lea    (%r15,%rax,1),%r13 // cache_bin.h:427
+    0.37 :   338f58: mov    0x8(%r13),%rdx
+         : 217    /*
+         : 218    * Free an object into the given bin.  Fails only if the bin is full.
+         : 219    */
+         : 220    JEMALLOC_ALWAYS_INLINE bool
+         : 221    cache_bin_dalloc_easy(cache_bin_t *bin, void *ptr) {
+         : 222    if (unlikely(cache_bin_full(bin))) {
+    5.45 :   338f5c: cmp    %dx,0x1a(%r13) // cache_bin.h:435
+    0.00 :   338f61: je     3392e0 <je_sdallocx_default+0x590>
+         : 225    return false;
+         : 226    }
+         :
+         : 228    bin->stack_head--;
+    0.48 :   338f67: lea    -0x8(%rdx),%rdi
+    1.15 :   338f6b: mov    %rdi,0x8(%r13) // cache_bin.h:439
+         : 231    *bin->stack_head = ptr;
+    1.10 :   338f6f: mov    %r12,-0x8(%rdx) // cache_bin.h:440
+         : 233    return ctx->is_alloc;
+         : 234    }
+         :
+         : 236    JEMALLOC_ALWAYS_INLINE uint64_t
+         : 237    te_ctx_current_bytes_get(te_ctx_t *ctx) {
+         : 238    return *ctx->current;
+   16.00 :   338f73: mov    0x358(%rbx),%r13 // thread_event.h:135
+         :
+         : 241    uint64_t bytes_before = te_ctx_current_bytes_get(&ctx);
+         : 242    te_ctx_current_bytes_set(&ctx, bytes_before + usize);
+         :
+         : 244    /* The subtraction is intentionally susceptible to underflow. */
+         : 245    if (likely(usize < te_ctx_next_event_get(&ctx) - bytes_before)) {
+    1.68 :   338f7a: mov    0x20(%rbx),%r8 // thread_event.h:284
+         : 247    TSD_DATA_SLOW
+    0.60 :   338f7e: lea    0x18(%rbx),%r14 // tsd.h:323
+    0.00 :   338f82: lea    0x20(%rbx),%r11
+         : 250    TSD_DATA_FAST
+    2.06 :   338f86: lea    0x358(%rbx),%r12 // tsd.h:324
+    0.00 :   338f8d: lea    0x360(%rbx),%rsi
+         : 253    ctx->is_alloc = is_alloc;
+    1.21 :   338f94: movb   $0x0,0x70(%rsp) // thread_event.h:206
+         : 255    te_ctx_current_bytes_set(&ctx, bytes_before + usize);
+    0.52 :   338f99: lea    0x0(%r13,%rbp,1),%rdx // thread_event.h:281
+         : 257    if (likely(usize < te_ctx_next_event_get(&ctx) - bytes_before)) {
+    3.28 :   338f9e: sub    %r13,%r8 // thread_event.h:284
+    0.00 :   338fa1: mov    %r12,0x78(%rsp)
+         : 260    TSD_DATA_SLOW
+    0.35 :   338fa6: mov    %r14,0x80(%rsp)
+    0.00 :   338fae: mov    %r11,0x88(%rsp)
+         : 263    TSD_DATA_FAST
+    1.45 :   338fb6: mov    %rsi,0x90(%rsp) // tsd.h:324
+         : 265    te_ctx_current_bytes_set(&ctx, bytes_before + usize);
+    0.00 :   338fbe: mov    %rdx,0x358(%rbx)
+         : 267    if (likely(usize < te_ctx_next_event_get(&ctx) - bytes_before)) {
+    1.49 :   338fc5: cmp    %r8,%rbp // thread_event.h:284
+    0.00 :   338fc8: jae    3390a8 <je_sdallocx_default+0x358>
+         : 270    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+         : 271    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+         : 272    isfree(tsd, ptr, usize, tcache, true);
+         : 273    }
+         : 274    check_entry_exit_locking(tsd_tsdn(tsd));
+         : 275    }
+    1.33 :   338fce: mov    0xb8(%rsp),%rax // jemalloc.c:3959
+    3.64 :   338fd6: sub    %fs:0x28,%rax
+    0.00 :   338fdf: jne    339726 <je_sdallocx_default+0x9d6>
+    0.00 :   338fe5: add    $0xc8,%rsp
+    0.12 :   338fec: pop    %rbx
+    0.37 :   338fed: pop    %rbp
+    1.60 :   338fee: pop    %r12
+    0.00 :   338ff0: pop    %r13
+    0.48 :   338ff2: pop    %r14
+    0.85 :   338ff4: pop    %r15
+    2.30 :   338ff6: ret
+    0.00 :   338ff7: nopw   0x0(%rax,%rax,1)
+         : 288    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   339000: movabs $0x7000000000000000,%r11
+    0.00 :   33900a: cmp    %r14,%r11
+    0.00 :   33900d: jae    339350 <je_sdallocx_default+0x600>
+    0.00 :   339013: nopl   0x0(%rax,%rax,1)
+         : 293    if (likely((flags & MALLOCX_TCACHE_MASK) == 0)) {
+    0.00 :   339018: mov    %r13d,%edi
+    0.00 :   33901b: and    $0xfff00,%edi
+    0.00 :   339021: jne    339490 <je_sdallocx_default+0x740>
+         : 297    if (likely(!slow)) {
+    0.00 :   339027: test   %sil,%sil
+    0.00 :   33902a: jne    3391e8 <je_sdallocx_default+0x498>
+    0.00 :   339030: lea    0x368(%rbx),%r15
+    0.00 :   339037: xor    %r10d,%r10d
+         : 302    return 0;
+    0.00 :   33903a: xor    %ebp,%ebp
+         : 304    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.72 :   33903c: lea    0x4609fd(%rip),%r14        # 799a40 <je_sz_size2index_tab> // sz.h:191
+    5.44 :   339043: movzbl (%r14,%r10,1),%edi
+         : 307    return sz_size2index_lookup(size);
+    1.94 :   339048: jmp    338f40 <je_sdallocx_default+0x1f0> // sz.h:205
+    0.00 :   33904d: nopl   (%rax)
+         : 310    if (likely((flags & MALLOCX_TCACHE_MASK) == 0)) {
+    0.00 :   339050: mov    %r13d,%r15d
+    0.00 :   339053: and    $0xfff00,%r15d
+    0.00 :   33905a: jne    33960f <je_sdallocx_default+0x8bf>
+         : 314    if (likely(!slow)) {
+    0.00 :   339060: test   %sil,%sil
+    0.00 :   339063: jne    3394f0 <je_sdallocx_default+0x7a0>
+    0.00 :   339069: lea    0x368(%rbx),%r15
+         : 318    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   339070: cmp    $0x1000,%rbp
+    0.00 :   339077: ja     338f36 <je_sdallocx_default+0x1e6>
+         : 321    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   33907d: lea    0x7(%rbp),%r10
+         : 323    >> SC_LG_TINY_MIN];
+    0.00 :   339081: shr    $0x3,%r10
+    0.12 :   339085: jmp    33903c <je_sdallocx_default+0x2ec>
+    0.00 :   339087: nopw   0x0(%rax,%rax,1)
+         : 327    return tsd_fetch_slow(tsd, minimal);
+    0.00 :   339090: call   3a93e0 <je_tsd_fetch_slow.constprop.1>
+         : 329    return *(uint8_t *)&tsd->state;
+    0.00 :   339095: movzbl 0x340(%rax),%esi
+         : 331    return tsd_fetch_slow(tsd, minimal);
+    0.00 :   33909c: mov    %rax,%rbx
+    0.00 :   33909f: jmp    338da2 <je_sdallocx_default+0x52>
+    0.00 :   3390a4: nopl   0x0(%rax)
+         : 335    te_assert_invariants(tsd);
+         : 336    } else {
+         : 337    te_event_trigger(tsd, &ctx);
+    0.00 :   3390a8: lea    0x70(%rsp),%rsi
+    0.12 :   3390ad: mov    %rbx,%rdi
+    0.00 :   3390b0: call   38dd30 <je_te_event_trigger>
+         : 341    }
+    0.00 :   3390b5: jmp    338fce <je_sdallocx_default+0x27e>
+         : 343    if (unlikely(tcache == NULL)) {
+    0.00 :   3390ba: test   %rax,%rax
+    0.00 :   3390bd: je     339590 <je_sdallocx_default+0x840>
+         : 346    return SC_NSIZES;
+    0.00 :   3390c3: mov    $0xeb,%edi
+    0.00 :   3390c8: nopl   0x0(%rax,%rax,1)
+         : 349    if (szind < nhbins) {
+    0.00 :   3390d0: cmp    0x475dda(%rip),%edi        # 7aeeb0 <je_nhbins>
+    0.00 :   3390d6: jae    3393e8 <je_sdallocx_default+0x698>
+         : 352    return ((uint16_t)(uintptr_t)bin->stack_head == bin->low_bits_full);
+    0.00 :   3390dc: mov    %edi,%r11d
+    0.00 :   3390df: lea    (%r11,%r11,2),%rsi
+    0.00 :   3390e3: shl    $0x3,%rsi
+    0.00 :   3390e7: lea    (%r15,%rsi,1),%r13
+    0.00 :   3390eb: mov    0x8(%r13),%rdx
+         : 358    if (unlikely(cache_bin_full(bin))) {
+    0.00 :   3390ef: cmp    %dx,0x1a(%r13)
+    0.00 :   3390f4: jne    338f67 <je_sdallocx_default+0x217>
+         : 361    return info->ncached_max;
+    0.00 :   3390fa: mov    0x475d37(%rip),%r8        # 7aee38 <je_tcache_bin_info>
+         :
+         : 364    cache_bin_t *bin = &tcache->bins[binind];
+         : 365    if (unlikely(!cache_bin_dalloc_easy(bin, ptr))) {
+         : 366    unsigned remain = cache_bin_info_ncached_max(
+         : 367    &tcache_bin_info[binind]) >> opt_lg_tcache_flush_large_div;
+         : 368    tcache_bin_flush_large(tsd, tcache, bin, binind, remain);
+    0.00 :   339101: mov    0x23bc19(%rip),%ecx        # 574d20 <je_opt_lg_tcache_flush_large_div>
+         : 370    cache_bin_t *bin = &tcache->bins[binind];
+    0.00 :   339107: lea    0x8(%r15,%rsi,1),%rdx
+         : 372    tcache_bin_flush_large(tsd, tcache, bin, binind, remain);
+    0.00 :   33910c: mov    %r15,%rsi
+         : 374    unsigned remain = cache_bin_info_ncached_max(
+    0.00 :   33910f: movzwl (%r8,%r11,2),%r8d
+         : 376    tcache_bin_flush_large(tsd, tcache, bin, binind, remain);
+    0.00 :   339114: sar    %cl,%r8d
+    0.00 :   339117: mov    %edi,%ecx
+    0.00 :   339119: mov    %rbx,%rdi
+    0.00 :   33911c: call   397780 <je_tcache_bin_flush_large>
+         : 381    return ((uint16_t)(uintptr_t)bin->stack_head == bin->low_bits_full);
+    0.00 :   339121: mov    0x8(%r13),%r15
+         : 383    if (unlikely(cache_bin_full(bin))) {
+    0.00 :   339125: cmp    %r15w,0x1a(%r13)
+    0.00 :   33912a: jne    339320 <je_sdallocx_default+0x5d0>
+    0.00 :   339130: jmp    338f73 <je_sdallocx_default+0x223>
+    0.00 :   339135: nopl   (%rax)
+         : 388    } else if ((flags & MALLOCX_TCACHE_MASK) == MALLOCX_TCACHE_NONE) {
+    0.00 :   339138: cmp    $0x100,%eax
+    0.00 :   33913d: je     3391a0 <je_sdallocx_default+0x450>
+         : 391    return MALLOCX_TCACHE_GET(flags);
+    0.36 :   33913f: mov    %r13d,%ecx
+    3.99 :   339142: sar    $0x8,%ecx // jemalloc.c:3340
+    2.40 :   339145: and    $0xfff,%ecx
+    0.12 :   33914b: lea    -0x2(%rcx),%edi
+         : 396    if (tcache_ind == TCACHE_IND_AUTOMATIC) {
+    0.00 :   33914e: je     338df0 <je_sdallocx_default+0xa0>
+         : 398    if (tcache_ind == TCACHE_IND_NONE) {
+    0.36 :   339154: cmp    $0xffffffff,%edi
+    0.00 :   339157: je     3391a0 <je_sdallocx_default+0x450>
+         : 401    }
+         : 402    }
+         :
+         : 404    JEMALLOC_ALWAYS_INLINE tcache_t *
+         : 405    tcaches_get(tsd_t *tsd, unsigned ind) {
+         : 406    tcaches_t *elm = &tcaches[ind];
+    0.00 :   339159: mov    0x475260(%rip),%r15        # 7ae3c0 <je_tcaches>
+    0.12 :   339160: mov    %edi,%r8d
+    0.12 :   339163: lea    (%r15,%r8,8),%r9
+         : 410    if (unlikely(elm->tcache == NULL)) {
+    4.82 :   339167: mov    (%r9),%r15 // tcache_inlines.h:184
+    0.25 :   33916a: test   %r15,%r15
+    0.00 :   33916d: je     339338 <je_sdallocx_default+0x5e8>
+         : 414    malloc_printf("<jemalloc>: invalid tcache id (%u).\n", ind);
+         : 415    abort();
+         : 416    } else if (unlikely(elm->tcache == TCACHES_ELM_NEED_REINIT)) {
+    0.12 :   339173: cmp    $0x1,%r15
+    0.00 :   339177: je     339418 <je_sdallocx_default+0x6c8>
+         : 419    if (likely(fast)) {
+    0.37 :   33917d: test   %sil,%sil
+    0.00 :   339180: jne    339204 <je_sdallocx_default+0x4b4>
+         : 422    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.85 :   339186: lea    0x7(%rbp),%r10 // sz.h:191
+         : 424    >> SC_LG_TINY_MIN];
+    0.00 :   33918a: shr    $0x3,%r10
+         : 426    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.11 :   33918e: cmp    $0x1000,%rbp
+    0.00 :   339195: jbe    33903c <je_sdallocx_default+0x2ec>
+    0.00 :   33919b: jmp    338f23 <je_sdallocx_default+0x1d3>
+    0.00 :   3391a0: test   %sil,%sil
+    0.00 :   3391a3: jne    339500 <je_sdallocx_default+0x7b0>
+    0.00 :   3391a9: cmp    $0x1000,%rbp
+    0.00 :   3391b0: ja     3394d0 <je_sdallocx_default+0x780>
+    0.00 :   3391b6: lea    0x7(%rbp),%rdx
+         : 435    >> SC_LG_TINY_MIN];
+    0.00 :   3391ba: shr    $0x3,%rdx
+         : 437    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   3391be: lea    0x46087b(%rip),%r11        # 799a40 <je_sz_size2index_tab>
+    0.00 :   3391c5: movzbl (%r11,%rdx,1),%eax
+         : 440    if (likely(alloc_ctx.slab)) {
+    0.00 :   3391ca: cmp    $0x26,%eax
+    0.00 :   3391cd: ja     339590 <je_sdallocx_default+0x840>
+         : 443    arena_dalloc_small(tsd_tsdn(tsd), ptr);
+    0.00 :   3391d3: mov    %r12,%rsi
+    0.00 :   3391d6: mov    %rbx,%rdi
+    0.00 :   3391d9: call   338330 <je_arena_dalloc_small>
+         : 447    return;
+    0.00 :   3391de: jmp    338f73 <je_sdallocx_default+0x223>
+    0.00 :   3391e3: nopl   0x0(%rax,%rax,1)
+         : 450    } else if (is_alloc ||
+    0.00 :   3391e8: cmpb   $0x0,0x1(%rbx)
+    0.00 :   3391ec: jne    3396ad <je_sdallocx_default+0x95d>
+         : 453    return 0;
+    0.00 :   3391f2: xor    %ebp,%ebp
+         : 455    /*
+         : 456    * Thread specific auto tcache might be unavailable if: 1) during tcache
+         : 457    * initialization, or 2) disabled through thread.tcache.enabled mallctl
+         : 458    * or config options.  This check covers all cases.
+         : 459    */
+         : 460    if (likely(tsd_tcache_enabled_get(tsd))) {
+    0.00 :   3391f4: cmpb   $0x0,(%rbx)
+    0.00 :   3391f7: je     339668 <je_sdallocx_default+0x918>
+         : 463    TSD_DATA_FAST
+    0.00 :   3391fd: lea    0x368(%rbx),%r15
+         : 465    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   339204: movslq %r13d,%rax
+         : 467    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   339207: lea    0xa0(%rsp),%rdx
+    0.00 :   33920f: mov    %r12,%rsi
+    0.00 :   339212: mov    $0x2,%edi
+         : 471    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   339217: mov    %r12,0xa0(%rsp)
+    0.00 :   33921f: mov    %r14,0xa8(%rsp)
+    0.00 :   339227: mov    %rax,0xb0(%rsp)
+         : 475    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   33922f: call   37d990 <je_hook_invoke_dalloc>
+         : 477    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   339234: cmp    $0x1000,%rbp
+    0.00 :   33923b: ja     339508 <je_sdallocx_default+0x7b8>
+         : 480    if (config_fill && slow_path && opt_junk_free) {
+    0.00 :   339241: cmpb   $0x0,0x475d12(%rip)        # 7aef5a <je_opt_junk_free>
+    0.00 :   339248: je     339380 <je_sdallocx_default+0x630>
+         : 483    junk_free_callback(ptr, usize);
+    0.00 :   33924e: mov    %rbp,%rsi
+    0.00 :   339251: mov    %r12,%rdi
+    0.00 :   339254: call   31da00 <default_junk_free.lto_priv.0>
+         : 487    if (unlikely(tcache == NULL)) {
+    0.00 :   339259: test   %r15,%r15
+    0.00 :   33925c: jne    339389 <je_sdallocx_default+0x639>
+         : 490    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   339262: lea    0x7(%rbp),%r15
+    0.00 :   339266: lea    0x4607d3(%rip),%r10        # 799a40 <je_sz_size2index_tab>
+         : 493    >> SC_LG_TINY_MIN];
+    0.00 :   33926d: shr    $0x3,%r15
+         : 495    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   339271: movzbl (%r10,%r15,1),%edx
+         : 497    if (likely(alloc_ctx.slab)) {
+    0.00 :   339276: cmp    $0x26,%edx
+    0.00 :   339279: jbe    3391d3 <je_sdallocx_default+0x483>
+         : 500    return (key & mask);
+         : 501    }
+         :
+         : 503    JEMALLOC_ALWAYS_INLINE size_t
+         : 504    rtree_cache_direct_map(uintptr_t key) {
+         : 505    return (size_t)((key >> rtree_leaf_maskbits()) &
+    0.00 :   33927f: mov    %r12,%rdx
+         : 507    return (key & mask);
+    0.00 :   339282: mov    %r12,%r14
+         : 509    return (size_t)((key >> rtree_leaf_maskbits()) &
+    0.00 :   339285: shr    $0x1a,%rdx
+         : 511    return (key & mask);
+    0.00 :   339289: and    $0xffffffffc0000000,%r14
+    0.00 :   339290: and    $0xf0,%edx
+    0.00 :   339296: add    %rbx,%rdx
+         : 515    size_t slot = rtree_cache_direct_map(key);
+         : 516    uintptr_t leafkey = rtree_leafkey(key);
+         : 517    assert(leafkey != RTREE_LEAFKEY_INVALID);
+         :
+         : 519    /* Fast path: L1 direct mapped cache. */
+         : 520    if (likely(rtree_ctx->cache[slot].leafkey == leafkey)) {
+    0.00 :   339299: mov    0x1c0(%rdx),%r13
+    0.00 :   3392a0: cmp    %r13,%r14
+    0.00 :   3392a3: jne    33972b <je_sdallocx_default+0x9db>
+         : 524    return ((key >> shiftbits) & mask);
+    0.00 :   3392a9: mov    %r12,%rax
+    0.00 :   3392ac: shr    $0x9,%rax
+         : 527    rtree_leaf_elm_t *leaf = rtree_ctx->cache[slot].leaf;
+         : 528    assert(leaf != NULL);
+         : 529    uintptr_t subkey = rtree_subkey(key, RTREE_HEIGHT-1);
+         : 530    return &leaf[subkey];
+    0.00 :   3392b0: and    $0x1ffff8,%eax
+    0.00 :   3392b5: add    0x1c8(%rdx),%rax
+         : 533    */
+         : 534    #if (LG_SIZEOF_PTR == 3 || LG_SIZEOF_INT == 3)
+         : 535    #  define JEMALLOC_ATOMIC_U64
+         : 536    #endif
+         :
+         : 538    JEMALLOC_GENERATE_ATOMICS(void *, p, LG_SIZEOF_PTR)
+    0.00 :   3392bc: mov    (%rax),%rsi
+         : 540    large_dalloc(tsdn, edata);
+    0.00 :   3392bf: mov    %rbx,%rdi
+         : 542    contents.edata = (edata_t *)((uintptr_t)((intptr_t)(bits << RTREE_NHIB)
+    0.00 :   3392c2: shl    $0x10,%rsi
+         : 544    >> RTREE_NHIB) & low_bit_mask);
+    0.00 :   3392c6: sar    $0x10,%rsi
+         : 546    contents.edata = (edata_t *)((uintptr_t)((intptr_t)(bits << RTREE_NHIB)
+    0.00 :   3392ca: and    $0xffffffffffffff80,%rsi
+    0.00 :   3392ce: call   389780 <je_large_dalloc>
+    0.00 :   3392d3: jmp    338f73 <je_sdallocx_default+0x223>
+    0.00 :   3392d8: nopl   0x0(%rax,%rax,1)
+         : 551    return info->ncached_max;
+    0.00 :   3392e0: mov    0x475b51(%rip),%r10        # 7aee38 <je_tcache_bin_info>
+    0.00 :   3392e7: movzwl (%r10,%r9,2),%r8d
+         : 554    if (unlikely(tcache_small_bin_disabled(binind, bin))) {
+    0.00 :   3392ec: test   %r8w,%r8w
+    0.00 :   3392f0: je     3391d3 <je_sdallocx_default+0x483>
+         : 557    tcache_bin_flush_small(tsd, tcache, bin, binind, remain);
+    0.00 :   3392f6: mov    0x23ba28(%rip),%ecx        # 574d24 <je_opt_lg_tcache_flush_small_div>
+         : 559    cache_bin_t *bin = &tcache->bins[binind];
+    0.00 :   3392fc: lea    0x8(%r15,%rax,1),%rdx
+         : 561    tcache_bin_flush_small(tsd, tcache, bin, binind, remain);
+    0.00 :   339301: mov    %r15,%rsi
+    0.00 :   339304: sar    %cl,%r8d
+    0.00 :   339307: mov    %edi,%ecx
+    0.00 :   339309: mov    %rbx,%rdi
+    0.00 :   33930c: call   389b30 <je_tcache_bin_flush_small>
+         : 567    return ((uint16_t)(uintptr_t)bin->stack_head == bin->low_bits_full);
+    0.00 :   339311: mov    0x8(%r13),%r15
+         : 569    if (unlikely(cache_bin_full(bin))) {
+    0.00 :   339315: cmp    %r15w,0x1a(%r13)
+    0.00 :   33931a: je     338f73 <je_sdallocx_default+0x223>
+         : 572    bin->stack_head--;
+    0.00 :   339320: lea    -0x8(%r15),%rax
+    0.00 :   339324: mov    %rax,0x8(%r13)
+         : 575    *bin->stack_head = ptr;
+    0.00 :   339328: mov    %r12,-0x8(%r15)
+         : 577    cache_bin_assert_earlier(bin, bin->low_bits_full,
+         : 578    (uint16_t)(uintptr_t)bin->stack_head);
+         :
+         : 580    return true;
+    0.00 :   33932c: jmp    338f73 <je_sdallocx_default+0x223>
+    0.00 :   339331: nopl   0x0(%rax)
+         : 583    malloc_printf("<jemalloc>: invalid tcache id (%u).\n", ind);
+    0.00 :   339338: mov    %edi,%esi
+    0.00 :   33933a: xor    %eax,%eax
+    0.00 :   33933c: lea    0x16c235(%rip),%rdi        # 4a5578 <threads_mngr.c.4e71e1d6+0x46>
+    0.00 :   339343: call   9adf0 <je_malloc_printf>
+         : 588    abort();
+    0.00 :   339348: call   97440 <abort@plt>
+    0.00 :   33934d: nopl   (%rax)
+         : 591    size_t x = lg_floor((size<<1)-1);
+    0.00 :   339350: lea    -0x1(%r14,%r14,1),%r15
+         : 593    ?  LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   339355: mov    $0x6,%ebp
+    0.00 :   33935a: bsr    %r15,%rax
+         : 596    size_t x = lg_floor((size<<1)-1);
+    0.00 :   33935e: cltq
+         : 598    ?  LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   339360: cmp    %rbp,%rax
+    0.00 :   339363: cmovb  %rbp,%rax
+         : 601    size_t lg_delta = (x < SC_LG_NGROUP + LG_QUANTUM + 1)
+    0.00 :   339367: lea    -0x3(%rax),%rcx
+         : 603    size_t delta = ZU(1) << lg_delta;
+    0.00 :   33936b: shl    %cl,%rdi
+         : 605    size_t usize = (size + delta_mask) & ~delta_mask;
+    0.00 :   33936e: lea    -0x1(%rdi,%r14,1),%rbp
+    0.00 :   339373: neg    %rdi
+    0.00 :   339376: and    %rdi,%rbp
+         : 609    return usize;
+    0.00 :   339379: jmp    338de2 <je_sdallocx_default+0x92>
+    0.00 :   33937e: xchg   %ax,%ax
+         : 612    if (unlikely(tcache == NULL)) {
+    0.00 :   339380: test   %r15,%r15
+    0.00 :   339383: je     339262 <je_sdallocx_default+0x512>
+         : 615    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   339389: lea    0x7(%rbp),%r13
+    0.00 :   33938d: lea    0x4606ac(%rip),%r11        # 799a40 <je_sz_size2index_tab>
+         : 618    >> SC_LG_TINY_MIN];
+    0.00 :   339394: shr    $0x3,%r13
+         : 620    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   339398: movzbl (%r11,%r13,1),%edi
+         : 622    if (likely(alloc_ctx.slab)) {
+    0.00 :   33939d: cmp    $0x26,%edi
+    0.00 :   3393a0: ja     3395da <je_sdallocx_default+0x88a>
+         : 625    return ((uint16_t)(uintptr_t)bin->stack_head == bin->low_bits_full);
+    0.00 :   3393a6: mov    %edi,%r8d
+    0.00 :   3393a9: lea    (%r8,%r8,2),%rax
+    0.00 :   3393ad: shl    $0x3,%rax
+    0.00 :   3393b1: lea    (%r15,%rax,1),%r13
+    0.00 :   3393b5: mov    0x8(%r13),%rdx
+         : 631    if (unlikely(cache_bin_full(bin))) {
+    0.00 :   3393b9: cmp    %dx,0x1a(%r13)
+    0.00 :   3393be: jne    338f67 <je_sdallocx_default+0x217>
+         : 634    return info->ncached_max;
+    0.00 :   3393c4: mov    0x475a6d(%rip),%r9        # 7aee38 <je_tcache_bin_info>
+    0.00 :   3393cb: movzwl (%r9,%r8,2),%ecx
+         : 637    unsigned remain = max >> opt_lg_tcache_flush_small_div;
+    0.00 :   3393d0: movzwl %cx,%r8d
+         : 639    if (unlikely(tcache_small_bin_disabled(binind, bin))) {
+    0.00 :   3393d4: test   %cx,%cx
+    0.00 :   3393d7: jne    3392f6 <je_sdallocx_default+0x5a6>
+    0.00 :   3393dd: jmp    3391d3 <je_sdallocx_default+0x483>
+    0.00 :   3393e2: nopw   0x0(%rax,%rax,1)
+         :
+         : 645    JEMALLOC_ALWAYS_INLINE edata_t *
+         : 646    emap_edata_lookup(tsdn_t *tsdn, emap_t *emap, const void *ptr) {
+         : 647    EMAP_DECLARE_RTREE_CTX;
+         :
+         : 649    return rtree_read(tsdn, &emap->rtree, rtree_ctx, (uintptr_t)ptr).edata;
+    0.00 :   3393e8: lea    0x10(%rsp),%rdi
+    0.00 :   3393ed: mov    %rbx,%rsi
+         : 652    TSD_DATA_SLOW
+    0.00 :   3393f0: lea    0x1c0(%rbx),%rdx
+    0.00 :   3393f7: mov    %r12,%rcx
+    0.00 :   3393fa: call   3a4ee0 <rtree_read.constprop.0>
+         : 656    large_dalloc(tsdn, edata);
+    0.00 :   3393ff: mov    0x10(%rsp),%rsi
+    0.00 :   339404: mov    %rbx,%rdi
+    0.00 :   339407: call   389780 <je_large_dalloc>
+         : 660    ctx->is_alloc = is_alloc;
+    0.00 :   33940c: jmp    338f73 <je_sdallocx_default+0x223>
+    0.00 :   339411: nopl   0x0(%rax)
+         : 663    elm->tcache = tcache_create_explicit(tsd);
+    0.00 :   339418: mov    %rbx,%rdi
+    0.00 :   33941b: mov    %sil,0xf(%rsp)
+    0.00 :   339420: mov    %r9,(%rsp)
+    0.00 :   339424: call   38b080 <je_tcache_create_explicit>
+    0.00 :   339429: mov    (%rsp),%rsi
+         : 669    if (likely(fast)) {
+    0.00 :   33942d: movzbl 0xf(%rsp),%r10d
+    0.00 :   339433: mov    %rax,%r15
+    0.00 :   339436: mov    %rax,(%rsi)
+    0.00 :   339439: test   %r10b,%r10b
+    0.00 :   33943c: jne    339204 <je_sdallocx_default+0x4b4>
+         : 675    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   339442: cmp    $0x1000,%rbp
+    0.00 :   339449: ja     3396f7 <je_sdallocx_default+0x9a7>
+         : 678    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   33944f: lea    0x7(%rbp),%rdx
+         : 680    >> SC_LG_TINY_MIN];
+    0.00 :   339453: mov    %rdx,%r10
+    0.00 :   339456: shr    $0x3,%r10
+         : 683    if (unlikely(tcache == NULL)) {
+    0.00 :   33945a: test   %rax,%rax
+    0.00 :   33945d: jne    33903c <je_sdallocx_default+0x2ec>
+    0.00 :   339463: jmp    3391ba <je_sdallocx_default+0x46a>
+    0.00 :   339468: nopl   0x0(%rax,%rax,1)
+         : 688    size_t x = lg_floor((size<<1)-1);
+    0.00 :   339470: lea    -0x1(%rax,%rax,1),%r8
+    0.00 :   339475: bsr    %r8,%rcx
+         : 691    size_t lg_delta = (x < SC_LG_NGROUP + LG_QUANTUM + 1)
+    0.00 :   339479: sub    $0x3,%ecx
+         : 693    size_t delta = ZU(1) << lg_delta;
+    0.00 :   33947c: shl    %cl,%rdi
+         : 695    size_t usize = (size + delta_mask) & ~delta_mask;
+    0.00 :   33947f: lea    -0x1(%rax,%rdi,1),%rbp
+    0.00 :   339484: neg    %rdi
+    0.00 :   339487: and    %rdi,%rbp
+         : 699    return usize;
+    0.00 :   33948a: jmp    338e63 <je_sdallocx_default+0x113>
+    0.00 :   33948f: nop
+         : 702    } else if ((flags & MALLOCX_TCACHE_MASK) == MALLOCX_TCACHE_NONE) {
+    0.00 :   339490: cmp    $0x100,%edi
+    0.00 :   339496: je     339658 <je_sdallocx_default+0x908>
+         : 705    return MALLOCX_TCACHE_GET(flags);
+    0.00 :   33949c: mov    %r13d,%r8d
+         : 707    return 0;
+    0.00 :   33949f: mov    $0x0,%ebp
+    0.00 :   3394a4: sar    $0x8,%r8d
+    0.00 :   3394a8: and    $0xfff,%r8d
+    0.00 :   3394af: lea    -0x2(%r8),%edi
+         : 712    if (tcache_ind == TCACHE_IND_AUTOMATIC) {
+    0.00 :   3394b3: jne    339154 <je_sdallocx_default+0x404>
+         : 714    if (likely(!slow)) {
+    0.00 :   3394b9: test   %sil,%sil
+    0.00 :   3394bc: jne    3394f0 <je_sdallocx_default+0x7a0>
+         : 717    TSD_DATA_FAST
+    0.00 :   3394be: lea    0x368(%rbx),%r15
+         : 719    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   3394c5: jmp    33907d <je_sdallocx_default+0x32d>
+    0.00 :   3394ca: nopw   0x0(%rax,%rax,1)
+         : 722    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   3394d0: movabs $0x7000000000000000,%r13
+    0.00 :   3394da: cmp    %rbp,%r13
+    0.00 :   3394dd: jb     339590 <je_sdallocx_default+0x840>
+         : 726    if (size == 0) {
+    0.00 :   3394e3: mov    %rbp,%rdi
+    0.00 :   3394e6: call   3348c0 <sz_size2index_compute.part.0.lto_priv.0.lto_priv.0>
+    0.00 :   3394eb: jmp    3391ca <je_sdallocx_default+0x47a>
+         : 730    } else if (is_alloc ||
+    0.00 :   3394f0: cmpb   $0x0,0x1(%rbx)
+    0.00 :   3394f4: jne    339500 <je_sdallocx_default+0x7b0>
+    0.00 :   3394f6: cmpb   $0x0,(%rbx)
+    0.00 :   3394f9: jne    3391fd <je_sdallocx_default+0x4ad>
+    0.00 :   3394ff: nop
+         : 736    tcache = NULL;
+    0.00 :   339500: xor    %r15d,%r15d
+    0.00 :   339503: jmp    339204 <je_sdallocx_default+0x4b4>
+         : 739    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   339508: movabs $0x7000000000000000,%rdi
+         : 741    if (config_fill && slow_path && opt_junk_free) {
+    0.00 :   339512: movzbl 0x475a41(%rip),%ecx        # 7aef5a <je_opt_junk_free>
+    0.00 :   339519: cmp    %rbp,%rdi
+    0.00 :   33951c: jb     3395b9 <je_sdallocx_default+0x869>
+    0.00 :   339522: test   %cl,%cl
+    0.00 :   339524: je     339640 <je_sdallocx_default+0x8f0>
+         : 747    junk_free_callback(ptr, usize);
+    0.00 :   33952a: mov    %rbp,%rsi
+    0.00 :   33952d: mov    %r12,%rdi
+    0.00 :   339530: call   31da00 <default_junk_free.lto_priv.0>
+    0.00 :   339535: test   %r15,%r15
+    0.00 :   339538: jne    339649 <je_sdallocx_default+0x8f9>
+         : 753    szind_t x = lg_floor((size<<1)-1);
+    0.00 :   33953e: lea    0x0(%rbp,%rbp,1),%r8
+         : 755    ? LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   339543: mov    $0x6,%r9d
+         : 757    szind_t mod = ((((size-1) & delta_inverse_mask) >> lg_delta)) &
+    0.00 :   339549: lea    -0x1(%rbp),%rsi
+         : 759    szind_t shift = (x < SC_LG_NGROUP + LG_QUANTUM) ? 0 :
+    0.00 :   33954d: mov    $0x5,%r14d
+         : 761    szind_t x = lg_floor((size<<1)-1);
+    0.00 :   339553: sub    $0x1,%r8
+    0.00 :   339557: bsr    %r8,%r15
+         : 764    ? LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   33955b: cmp    %r9d,%r15d
+    0.00 :   33955e: cmovae %r15d,%r9d
+         : 767    size_t delta_inverse_mask = ZU(-1) << lg_delta;
+    0.00 :   339562: or     $0xffffffffffffffff,%r10
+         : 769    szind_t lg_delta = (x < SC_LG_NGROUP + LG_QUANTUM + 1)
+    0.00 :   339566: lea    -0x3(%r9),%ecx
+         : 771    size_t delta_inverse_mask = ZU(-1) << lg_delta;
+    0.00 :   33956a: shl    %cl,%r10
+         : 773    szind_t mod = ((((size-1) & delta_inverse_mask) >> lg_delta)) &
+    0.00 :   33956d: and    %rsi,%r10
+    0.00 :   339570: shr    %cl,%r10
+    0.00 :   339573: and    $0x3,%r10d
+         : 777    szind_t shift = (x < SC_LG_NGROUP + LG_QUANTUM) ? 0 :
+    0.00 :   339577: cmp    %r14d,%r15d
+    0.00 :   33957a: cmovb  %r14d,%r15d
+         : 780    szind_t index = SC_NTINY + grp + mod;
+    0.00 :   33957e: lea    -0x14(%r10,%r15,4),%edx
+    0.00 :   339583: jmp    339276 <je_sdallocx_default+0x526>
+    0.00 :   339588: nopl   0x0(%rax,%rax,1)
+    0.00 :   339590: lea    0x50(%rsp),%rdi
+    0.00 :   339595: mov    %rbx,%rsi
+         : 786    TSD_DATA_SLOW
+    0.00 :   339598: lea    0x1c0(%rbx),%rdx
+    0.00 :   33959f: mov    %r12,%rcx
+    0.00 :   3395a2: call   3a4ee0 <rtree_read.constprop.0>
+         : 790    large_dalloc(tsdn, edata);
+    0.00 :   3395a7: mov    0x50(%rsp),%rsi
+    0.00 :   3395ac: mov    %rbx,%rdi
+    0.00 :   3395af: call   389780 <je_large_dalloc>
+    0.00 :   3395b4: jmp    338f73 <je_sdallocx_default+0x223>
+         : 795    if (config_fill && slow_path && opt_junk_free) {
+    0.00 :   3395b9: test   %cl,%cl
+    0.00 :   3395bb: je     339718 <je_sdallocx_default+0x9c8>
+         : 798    junk_free_callback(ptr, usize);
+    0.00 :   3395c1: mov    %rbp,%rsi
+    0.00 :   3395c4: mov    %r12,%rdi
+    0.00 :   3395c7: call   31da00 <default_junk_free.lto_priv.0>
+         : 802    if (unlikely(tcache == NULL)) {
+    0.00 :   3395cc: test   %r15,%r15
+    0.00 :   3395cf: je     33927f <je_sdallocx_default+0x52f>
+         : 805    return SC_NSIZES;
+    0.00 :   3395d5: mov    $0xeb,%edi
+         : 807    if (szind < nhbins) {
+    0.00 :   3395da: cmp    0x4758d0(%rip),%edi        # 7aeeb0 <je_nhbins>
+    0.00 :   3395e0: jb     3390dc <je_sdallocx_default+0x38c>
+    0.00 :   3395e6: lea    0x30(%rsp),%rdi
+    0.00 :   3395eb: mov    %rbx,%rsi
+    0.00 :   3395ee: lea    0x1c0(%rbx),%rdx
+    0.00 :   3395f5: mov    %r12,%rcx
+    0.00 :   3395f8: call   3a4ee0 <rtree_read.constprop.0>
+         : 815    large_dalloc(tsdn, edata);
+    0.00 :   3395fd: mov    0x30(%rsp),%rsi
+    0.00 :   339602: mov    %rbx,%rdi
+    0.00 :   339605: call   389780 <je_large_dalloc>
+    0.00 :   33960a: jmp    338f73 <je_sdallocx_default+0x223>
+         : 820    } else if ((flags & MALLOCX_TCACHE_MASK) == MALLOCX_TCACHE_NONE) {
+    0.00 :   33960f: cmp    $0x100,%r15d
+    0.00 :   339616: jne    33913f <je_sdallocx_default+0x3ef>
+         : 823    if (likely(fast)) {
+    0.00 :   33961c: test   %sil,%sil
+    0.00 :   33961f: jne    339500 <je_sdallocx_default+0x7b0>
+         : 826    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   339625: lea    0x7(%rbp),%rdx
+    0.00 :   339629: cmp    $0x1000,%rbp
+    0.00 :   339630: jbe    3391ba <je_sdallocx_default+0x46a>
+    0.00 :   339636: jmp    3394e3 <je_sdallocx_default+0x793>
+    0.00 :   33963b: nopl   0x0(%rax,%rax,1)
+         : 832    if (unlikely(tcache == NULL)) {
+    0.00 :   339640: test   %r15,%r15
+    0.00 :   339643: je     33953e <je_sdallocx_default+0x7ee>
+         : 835    if (size == 0) {
+    0.00 :   339649: mov    %rbp,%rdi
+    0.00 :   33964c: call   3348c0 <sz_size2index_compute.part.0.lto_priv.0.lto_priv.0>
+    0.00 :   339651: mov    %eax,%edi
+    0.00 :   339653: jmp    33939d <je_sdallocx_default+0x64d>
+         : 840    return 0;
+    0.00 :   339658: xor    %ebp,%ebp
+    0.00 :   33965a: mov    $0x7,%edx
+    0.00 :   33965f: test   %sil,%sil
+    0.00 :   339662: je     3391ba <je_sdallocx_default+0x46a>
+         : 845    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   339668: movslq %r13d,%r13
+         : 847    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   33966b: lea    0xa0(%rsp),%rdx
+    0.00 :   339673: mov    %r12,%rsi
+    0.00 :   339676: mov    $0x2,%edi
+         : 851    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   33967b: mov    %r12,0xa0(%rsp)
+    0.00 :   339683: mov    %r14,0xa8(%rsp)
+    0.00 :   33968b: mov    %r13,0xb0(%rsp)
+         : 855    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   339693: call   37d990 <je_hook_invoke_dalloc>
+         : 857    if (config_fill && slow_path && opt_junk_free) {
+    0.00 :   339698: cmpb   $0x0,0x4758bb(%rip)        # 7aef5a <je_opt_junk_free>
+    0.00 :   33969f: je     339262 <je_sdallocx_default+0x512>
+         : 860    tcache = NULL;
+    0.00 :   3396a5: xor    %r15d,%r15d
+    0.00 :   3396a8: jmp    33924e <je_sdallocx_default+0x4fe>
+         : 863    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   3396ad: mov    %r14,0xa8(%rsp)
+         : 865    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   3396b5: mov    %r12,%rsi
+         : 867    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   3396b8: movslq %r13d,%r14
+         : 869    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   3396bb: mov    $0x2,%edi
+    0.00 :   3396c0: lea    0xa0(%rsp),%rdx
+         : 872    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   3396c8: mov    %r12,0xa0(%rsp)
+    0.00 :   3396d0: mov    %r14,0xb0(%rsp)
+         : 875    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   3396d8: call   37d990 <je_hook_invoke_dalloc>
+         : 877    if (config_fill && slow_path && opt_junk_free) {
+    0.00 :   3396dd: cmpb   $0x0,0x475876(%rip)        # 7aef5a <je_opt_junk_free>
+    0.00 :   3396e4: je     3396f0 <je_sdallocx_default+0x9a0>
+         : 880    junk_free_callback(ptr, usize);
+    0.00 :   3396e6: xor    %esi,%esi
+    0.00 :   3396e8: mov    %r12,%rdi
+    0.00 :   3396eb: call   31da00 <default_junk_free.lto_priv.0>
+    0.00 :   3396f0: xor    %ebp,%ebp
+    0.00 :   3396f2: jmp    339262 <je_sdallocx_default+0x512>
+         : 886    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   3396f7: mov    $0x7,%r14d
+    0.00 :   3396fd: shl    $0x3c,%r14
+    0.00 :   339701: cmp    %rbp,%r14
+    0.00 :   339704: jb     3390ba <je_sdallocx_default+0x36a>
+    0.00 :   33970a: test   %rax,%rax
+    0.00 :   33970d: jne    338f36 <je_sdallocx_default+0x1e6>
+    0.00 :   339713: jmp    3394e3 <je_sdallocx_default+0x793>
+    0.00 :   339718: test   %r15,%r15
+    0.00 :   33971b: jne    3395d5 <je_sdallocx_default+0x885>
+    0.00 :   339721: jmp    33927f <je_sdallocx_default+0x52f>
+         : 897    }
+    0.00 :   339726: call   97e10 <__stack_chk_fail@plt>
+         : 899    uintptr_t subkey = rtree_subkey(key, RTREE_HEIGHT-1);   \
+         : 900    return &leaf[subkey];                                   \
+         : 901    }                                                               \
+         : 902    } while (0)
+         : 903    /* Check the first cache entry. */
+         : 904    RTREE_CACHE_CHECK_L2(0);
+    0.00 :   33972b: cmp    0x2c0(%rbx),%r14
+    0.00 :   339732: jne    339771 <je_sdallocx_default+0xa21>
+    0.00 :   339734: mov    %r13,0x2c0(%rbx)
+    0.00 :   33973b: mov    0x1c8(%rdx),%rcx
+    0.00 :   339742: mov    0x2c8(%rbx),%rax
+    0.00 :   339749: mov    %rcx,0x2c8(%rbx)
+         : 911    return ((key >> shiftbits) & mask);
+    0.00 :   339750: shr    $0x9,%r12
+         : 913    /* Search the remaining cache elements. */
+         : 914    for (unsigned i = 1; i < RTREE_CTX_NCACHE_L2; i++) {
+         : 915    RTREE_CACHE_CHECK_L2(i);
+    0.00 :   339754: mov    %rax,0x1c8(%rdx)
+    0.00 :   33975b: and    $0x1ffff8,%r12d
+    0.00 :   339762: mov    %r14,0x1c0(%rdx)
+    0.00 :   339769: add    %r12,%rax
+    0.00 :   33976c: jmp    3392bc <je_sdallocx_default+0x56c>
+    0.00 :   339771: mov    $0x1,%r11d
+    0.00 :   339777: mov    %r11,%rsi
+    0.00 :   33977a: shl    $0x4,%rsi
+    0.00 :   33977e: cmp    0x2c0(%rbx,%rsi,1),%r14
+    0.00 :   339786: jne    3397d0 <je_sdallocx_default+0xa80>
+    0.00 :   339788: sub    $0x1,%r11d
+    0.00 :   33978c: add    %rbx,%rsi
+    0.00 :   33978f: shl    $0x4,%r11
+    0.00 :   339793: mov    0x2c8(%rsi),%rax
+    0.00 :   33979a: add    %rbx,%r11
+    0.00 :   33979d: mov    0x2c0(%r11),%rdi
+    0.00 :   3397a4: mov    %rdi,0x2c0(%rsi)
+    0.00 :   3397ab: mov    0x2c8(%r11),%r8
+    0.00 :   3397b2: mov    %r8,0x2c8(%rsi)
+    0.00 :   3397b9: mov    %r13,0x2c0(%r11)
+    0.00 :   3397c0: mov    0x1c8(%rdx),%r9
+    0.00 :   3397c7: mov    %r9,0x2c8(%r11)
+    0.00 :   3397ce: jmp    339750 <je_sdallocx_default+0xa00>
+         : 939    for (unsigned i = 1; i < RTREE_CTX_NCACHE_L2; i++) {
+    0.00 :   3397d0: add    $0x1,%r11
+    0.00 :   3397d4: cmp    $0x8,%r11
+    0.00 :   3397d8: jne    339777 <je_sdallocx_default+0xa27>
+    0.00 :   3397da: lea    0x1c0(%rbx),%rdx
+         : 944    }
+         : 945    #undef RTREE_CACHE_CHECK_L2
+         :
+         : 947    return rtree_leaf_elm_lookup_hard(tsdn, rtree, rtree_ctx, key,
+    0.00 :   3397e1: xor    %r9d,%r9d
+    0.00 :   3397e4: mov    %r12,%rcx
+    0.00 :   3397e7: mov    %rbx,%rdi
+    0.00 :   3397ea: mov    $0x1,%r8d
+    0.00 :   3397f0: lea    0x252da9(%rip),%rsi        # 58c5a0 <je_arena_emap_global>
+    0.00 :   3397f7: call   3884b0 <je_rtree_leaf_elm_lookup_hard>
+    0.00 :   3397fc: jmp    3392bc <je_sdallocx_default+0x56c>
+
+Sorted summary for file /home/ubuntu/redis-head/src/redis-server
+----------------------------------------------
+
+   12.03 thread_event.h:135
+   11.77 jemalloc.c:3959
+    8.30 sz.h:192
+    7.84 jemalloc.c:3930
+    7.30 sz.h:191
+    6.85 jemalloc.c:3340
+    6.32 cache_bin.h:435
+    6.08 jemalloc.c:3936
+    5.61 tcache_inlines.h:184
+    5.23 thread_event.h:284
+    2.90 tsd.h:324
+    2.52 cache_bin.h:427
+    1.67 cache_bin.h:439
+    1.65 tsd.h:269
+    1.42 cache_bin.h:440
+    1.37 tsd.h:323
+    1.33 jemalloc.c:2351
+    1.13 thread_event.h:206
+    1.11 sz.h:205
+    1.01 arena_inlines_b.h:416
+    0.71 jemalloc.c:3335
+ Percent |	Source code & Disassembly of redis-server for instructions (2104 samples, percent: local period)
+----------------------------------------------------------------------------------------------------------------
+         :
+         :
+         :
+         : 3      Disassembly of section .text:
+         :
+         : 5      0000000000338d50 <je_sdallocx_default>:
+    0.05 :   338d50: endbr64
+         : 7      check_entry_exit_locking(tsdn);
+         : 8      return usize;
+         : 9      }
+         :
+         : 11     JEMALLOC_NOINLINE void
+         : 12     sdallocx_default(void *ptr, size_t size, int flags) {
+    0.00 :   338d54: push   %r15
+    0.00 :   338d56: push   %r14
+    6.08 :   338d58: mov    %rsi,%r14 // jemalloc.c:3936
+    0.00 :   338d5b: push   %r13
+    0.00 :   338d5d: mov    %edx,%r13d
+    0.05 :   338d60: push   %r12
+    0.14 :   338d62: mov    %rdi,%r12
+    0.05 :   338d65: push   %rbp
+    0.05 :   338d66: push   %rbx
+    0.00 :   338d67: sub    $0xc8,%rsp
+         : 23     * This should be atomic.  Unfortunately, compilers right now can't tell
+         : 24     * that this can be done as a memory comparison, and forces a load into
+         : 25     * a register that hurts fast-path performance.
+         : 26     */
+         : 27     /* return atomic_load_u8(&tsd->state, ATOMIC_RELAXED); */
+         : 28     return *(uint8_t *)&tsd->state;
+    1.65 :   338d6e: mov    $0xfffffffffffff540,%rbx // tsd.h:269
+    0.09 :   338d75: mov    %fs:0x28,%rax
+    0.00 :   338d7e: mov    %rax,0xb8(%rsp)
+    0.27 :   338d86: xor    %eax,%eax
+    0.28 :   338d88: movzbl %fs:0x340(%rbx),%esi
+         : 34     return tsd_fetch_slow(tsd, minimal);
+         : 35     }
+         : 36     assert(tsd_fast(tsd));
+         : 37     tsd_assert_fast(tsd);
+         :
+         : 39     return tsd;
+    0.00 :   338d90: add    %fs:0x0,%rbx
+         : 41     if (unlikely(tsd_state_get(tsd) != tsd_state_nominal)) {
+    0.47 :   338d99: test   %sil,%sil
+    0.00 :   338d9c: jne    339090 <je_sdallocx_default+0x340>
+         : 44     aligned_usize_get(size, MALLOCX_ALIGN_GET(flags), &usize, NULL, false);
+    0.00 :   338da2: mov    $0x1,%edi
+    7.84 :   338da7: mov    %r13d,%ecx // jemalloc.c:3930
+    0.00 :   338daa: mov    %rdi,%rdx
+    0.00 :   338dad: shl    %cl,%rdx
+         : 49     if (alignment == 0) {
+    0.14 :   338db0: and    $0xfffffffffffffffe,%rdx
+    0.00 :   338db4: jne    338e18 <je_sdallocx_default+0xc8>
+         : 52     * Compute usable size that would result from allocating an object with the
+         : 53     * specified size.
+         : 54     */
+         : 55     JEMALLOC_ALWAYS_INLINE size_t
+         : 56     sz_s2u(size_t size) {
+         : 57     if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   338db6: cmp    $0x1000,%r14
+    0.00 :   338dbd: ja     339000 <je_sdallocx_default+0x2b0>
+         : 60     return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.10 :   338dc3: lea    0x7(%r14),%r9
+         : 62     return sz_index2size_tab[index];
+    0.00 :   338dc7: lea    0x460c72(%rip),%r10        # 799a40 <je_sz_size2index_tab>
+         : 64     >> SC_LG_TINY_MIN];
+    8.30 :   338dce: shr    $0x3,%r9 // sz.h:192
+         : 66     return sz_index2size_tab[index];
+    0.05 :   338dd2: lea    0x253067(%rip),%r11        # 58be40 <je_sz_index2size_tab>
+    0.00 :   338dd9: movzbl (%r10,%r9,1),%edx
+    0.00 :   338dde: mov    (%r11,%rdx,8),%rbp
+         : 70     if (likely((flags & MALLOCX_TCACHE_MASK) == 0)) {
+    0.71 :   338de2: mov    %r13d,%eax // jemalloc.c:3335
+    0.00 :   338de5: and    $0xfff00,%eax
+    0.00 :   338dea: jne    339138 <je_sdallocx_default+0x3e8>
+         : 74     if (likely(!slow)) {
+    0.00 :   338df0: test   %sil,%sil
+    0.00 :   338df3: jne    3394f0 <je_sdallocx_default+0x7a0>
+         : 77     TSD_DATA_FAST
+    0.00 :   338df9: lea    0x368(%rbx),%r15
+         : 79     if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   338e00: cmp    $0x1000,%rbp
+    0.00 :   338e07: jbe    33907d <je_sdallocx_default+0x32d>
+    0.00 :   338e0d: jmp    338f23 <je_sdallocx_default+0x1d3>
+    0.00 :   338e12: nopw   0x0(%rax,%rax,1)
+         : 84     size_t usize;
+         :
+         : 86     assert(alignment != 0 && ((alignment - 1) & alignment) == 0);
+         :
+         : 88     /* Try for a small size class. */
+         : 89     if (size <= SC_SMALL_MAXCLASS && alignment <= PAGE) {
+    0.00 :   338e18: cmp    $0x3800,%r14
+    0.00 :   338e1f: ja     338e80 <je_sdallocx_default+0x130>
+    0.00 :   338e21: cmp    $0x1000,%rdx
+    0.00 :   338e28: ja     338e80 <je_sdallocx_default+0x130>
+         : 94     *   -----+----------+------------------
+         : 95     *     96 |  1100000 |  32
+         : 96     *    144 | 10100000 |  32
+         : 97     *    192 | 11000000 |  64
+         : 98     */
+         : 99     usize = sz_s2u(ALIGNMENT_CEILING(size, alignment));
+    0.00 :   338e2a: mov    %rdx,%rbp
+    0.00 :   338e2d: lea    -0x1(%rdx,%r14,1),%rax
+    0.00 :   338e32: neg    %rbp
+    0.00 :   338e35: and    %rbp,%rax
+         : 104    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   338e38: cmp    $0x1000,%rax
+    0.00 :   338e3e: ja     339470 <je_sdallocx_default+0x720>
+         : 107    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   338e44: add    $0x7,%rax
+         : 109    return sz_index2size_tab[index];
+    0.00 :   338e48: lea    0x460bf1(%rip),%r9        # 799a40 <je_sz_size2index_tab>
+    0.00 :   338e4f: lea    0x252fea(%rip),%r11        # 58be40 <je_sz_index2size_tab>
+         : 112    >> SC_LG_TINY_MIN];
+    0.00 :   338e56: shr    $0x3,%rax
+         : 114    return sz_index2size_tab[index];
+    0.00 :   338e5a: movzbl (%r9,%rax,1),%r10d
+    0.00 :   338e5f: mov    (%r11,%r10,8),%rbp
+         : 117    if (usize < SC_LARGE_MINCLASS) {
+    0.00 :   338e63: cmp    $0x3fff,%rbp
+    0.00 :   338e6a: jbe    339050 <je_sdallocx_default+0x300>
+         : 120    return 0;
+         : 121    }
+         :
+         : 123    /* Make sure result is a large size class. */
+         : 124    if (size <= SC_LARGE_MINCLASS) {
+         : 125    usize = SC_LARGE_MINCLASS;
+    0.00 :   338e70: mov    $0x4000,%ebp
+    0.00 :   338e75: jmp    338edf <je_sdallocx_default+0x18f>
+    0.00 :   338e77: nopw   0x0(%rax,%rax,1)
+         : 129    if (unlikely(alignment > SC_LARGE_MAXCLASS)) {
+    0.00 :   338e80: movabs $0x7000000000000000,%rdi
+    0.00 :   338e8a: cmp    %rdx,%rdi
+    0.00 :   338e8d: jb     339018 <je_sdallocx_default+0x2c8>
+         : 133    if (size <= SC_LARGE_MINCLASS) {
+    0.00 :   338e93: cmp    $0x4000,%r14
+    0.00 :   338e9a: jbe    338e70 <je_sdallocx_default+0x120>
+         : 136    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   338e9c: cmp    %r14,%rdi
+    0.00 :   338e9f: jb     339018 <je_sdallocx_default+0x2c8>
+         : 139    size_t x = lg_floor((size<<1)-1);
+    0.00 :   338ea5: lea    -0x1(%r14,%r14,1),%rax
+         : 141    ?  LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   338eaa: mov    $0x6,%r8d
+         : 143    size_t delta = ZU(1) << lg_delta;
+    0.00 :   338eb0: mov    $0x1,%r9d
+         : 145    }
+         :
+         : 147    static inline unsigned
+         : 148    fls_lu(unsigned long x) {
+         : 149    util_assume(x != 0);
+         : 150    return (8 * sizeof(x) - 1) ^ __builtin_clzl(x);
+    0.00 :   338eb6: bsr    %rax,%rbp
+         : 152    size_t x = lg_floor((size<<1)-1);
+    0.00 :   338eba: movslq %ebp,%rcx
+         : 154    ?  LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   338ebd: cmp    %r8,%rcx
+    0.00 :   338ec0: cmovb  %r8,%rcx
+         : 157    size_t lg_delta = (x < SC_LG_NGROUP + LG_QUANTUM + 1)
+    0.00 :   338ec4: sub    $0x3,%rcx
+         : 159    size_t delta = ZU(1) << lg_delta;
+    0.00 :   338ec8: shl    %cl,%r9
+         : 161    size_t usize = (size + delta_mask) & ~delta_mask;
+    0.00 :   338ecb: lea    -0x1(%r9,%r14,1),%rbp
+    0.00 :   338ed0: neg    %r9
+    0.00 :   338ed3: and    %r9,%rbp
+         : 165    } else {
+         : 166    usize = sz_s2u(size);
+         : 167    if (usize < size) {
+    0.00 :   338ed6: cmp    %r14,%rbp
+    0.00 :   338ed9: jb     339018 <je_sdallocx_default+0x2c8>
+         :
+         : 171    /*
+         : 172    * Calculate the multi-page mapping that large_palloc() would need in
+         : 173    * order to guarantee the alignment.
+         : 174    */
+         : 175    if (usize + sz_large_pad + PAGE_CEILING(alignment) - PAGE < usize) {
+    0.00 :   338edf: add    $0xfff,%rdx
+    0.00 :   338ee6: mov    0x475bd3(%rip),%r10        # 7aeac0 <je_sz_large_pad>
+    0.00 :   338eed: and    $0xfffffffffffff000,%rdx
+    0.00 :   338ef4: lea    -0x1000(%rdx,%r10,1),%rdx
+    0.00 :   338efc: add    %rbp,%rdx
+    0.00 :   338eff: jb     339018 <je_sdallocx_default+0x2c8>
+         : 182    if (likely((flags & MALLOCX_TCACHE_MASK) == 0)) {
+    0.00 :   338f05: mov    %r13d,%eax
+    0.00 :   338f08: and    $0xfff00,%eax
+    0.00 :   338f0d: jne    339138 <je_sdallocx_default+0x3e8>
+         : 186    if (likely(!slow)) {
+    0.00 :   338f13: test   %sil,%sil
+    0.00 :   338f16: jne    3394f0 <je_sdallocx_default+0x7a0>
+    0.00 :   338f1c: lea    0x368(%rbx),%r15
+         : 190    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   338f23: movabs $0x7000000000000000,%rax
+    0.00 :   338f2d: cmp    %rbp,%rax
+    0.00 :   338f30: jb     3390c3 <je_sdallocx_default+0x373>
+         : 194    if (size == 0) {
+    0.00 :   338f36: mov    %rbp,%rdi
+    0.00 :   338f39: call   3348c0 <sz_size2index_compute.part.0.lto_priv.0.lto_priv.0>
+    0.00 :   338f3e: mov    %eax,%edi
+         : 198    ptr);
+         : 199    assert(alloc_ctx.szind == edata_szind_get(edata));
+         : 200    assert(alloc_ctx.slab == edata_slab_get(edata));
+         : 201    }
+         :
+         : 203    if (likely(alloc_ctx.slab)) {
+    1.01 :   338f40: cmp    $0x26,%edi // arena_inlines_b.h:416
+    0.00 :   338f43: ja     3390d0 <je_sdallocx_default+0x380>
+         : 206    return n;
+         : 207    }
+         :
+         : 209    JEMALLOC_ALWAYS_INLINE bool
+         : 210    cache_bin_full(cache_bin_t *bin) {
+         : 211    return ((uint16_t)(uintptr_t)bin->stack_head == bin->low_bits_full);
+    0.24 :   338f49: mov    %edi,%r9d
+    0.05 :   338f4c: lea    (%r9,%r9,2),%rax
+    0.29 :   338f50: shl    $0x3,%rax
+    2.52 :   338f54: lea    (%r15,%rax,1),%r13 // cache_bin.h:427
+    0.39 :   338f58: mov    0x8(%r13),%rdx
+         : 217    /*
+         : 218    * Free an object into the given bin.  Fails only if the bin is full.
+         : 219    */
+         : 220    JEMALLOC_ALWAYS_INLINE bool
+         : 221    cache_bin_dalloc_easy(cache_bin_t *bin, void *ptr) {
+         : 222    if (unlikely(cache_bin_full(bin))) {
+    6.32 :   338f5c: cmp    %dx,0x1a(%r13) // cache_bin.h:435
+    0.00 :   338f61: je     3392e0 <je_sdallocx_default+0x590>
+         : 225    return false;
+         : 226    }
+         :
+         : 228    bin->stack_head--;
+    0.37 :   338f67: lea    -0x8(%rdx),%rdi
+    1.67 :   338f6b: mov    %rdi,0x8(%r13) // cache_bin.h:439
+         : 231    *bin->stack_head = ptr;
+    1.42 :   338f6f: mov    %r12,-0x8(%rdx) // cache_bin.h:440
+         : 233    return ctx->is_alloc;
+         : 234    }
+         :
+         : 236    JEMALLOC_ALWAYS_INLINE uint64_t
+         : 237    te_ctx_current_bytes_get(te_ctx_t *ctx) {
+         : 238    return *ctx->current;
+   12.03 :   338f73: mov    0x358(%rbx),%r13 // thread_event.h:135
+         :
+         : 241    uint64_t bytes_before = te_ctx_current_bytes_get(&ctx);
+         : 242    te_ctx_current_bytes_set(&ctx, bytes_before + usize);
+         :
+         : 244    /* The subtraction is intentionally susceptible to underflow. */
+         : 245    if (likely(usize < te_ctx_next_event_get(&ctx) - bytes_before)) {
+    0.47 :   338f7a: mov    0x20(%rbx),%r8
+         : 247    TSD_DATA_SLOW
+    0.61 :   338f7e: lea    0x18(%rbx),%r14 // tsd.h:323
+    0.05 :   338f82: lea    0x20(%rbx),%r11
+         : 250    TSD_DATA_FAST
+    0.86 :   338f86: lea    0x358(%rbx),%r12 // tsd.h:324
+    0.05 :   338f8d: lea    0x360(%rbx),%rsi
+         : 253    ctx->is_alloc = is_alloc;
+    1.13 :   338f94: movb   $0x0,0x70(%rsp) // thread_event.h:206
+         : 255    te_ctx_current_bytes_set(&ctx, bytes_before + usize);
+    0.00 :   338f99: lea    0x0(%r13,%rbp,1),%rdx
+         : 257    if (likely(usize < te_ctx_next_event_get(&ctx) - bytes_before)) {
+    3.81 :   338f9e: sub    %r13,%r8 // thread_event.h:284
+    0.00 :   338fa1: mov    %r12,0x78(%rsp)
+         : 260    TSD_DATA_SLOW
+    0.76 :   338fa6: mov    %r14,0x80(%rsp) // tsd.h:323
+    0.05 :   338fae: mov    %r11,0x88(%rsp)
+         : 263    TSD_DATA_FAST
+    2.04 :   338fb6: mov    %rsi,0x90(%rsp) // tsd.h:324
+         : 265    te_ctx_current_bytes_set(&ctx, bytes_before + usize);
+    0.00 :   338fbe: mov    %rdx,0x358(%rbx)
+         : 267    if (likely(usize < te_ctx_next_event_get(&ctx) - bytes_before)) {
+    1.42 :   338fc5: cmp    %r8,%rbp // thread_event.h:284
+    0.00 :   338fc8: jae    3390a8 <je_sdallocx_default+0x358>
+         : 270    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+         : 271    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+         : 272    isfree(tsd, ptr, usize, tcache, true);
+         : 273    }
+         : 274    check_entry_exit_locking(tsd_tsdn(tsd));
+         : 275    }
+    1.76 :   338fce: mov    0xb8(%rsp),%rax // jemalloc.c:3959
+    3.35 :   338fd6: sub    %fs:0x28,%rax
+    0.00 :   338fdf: jne    339726 <je_sdallocx_default+0x9d6>
+    0.00 :   338fe5: add    $0xc8,%rsp
+    0.09 :   338fec: pop    %rbx
+    0.62 :   338fed: pop    %rbp
+    1.57 :   338fee: pop    %r12
+    0.00 :   338ff0: pop    %r13
+    1.43 :   338ff2: pop    %r14
+    0.47 :   338ff4: pop    %r15
+    3.04 :   338ff6: ret
+    0.00 :   338ff7: nopw   0x0(%rax,%rax,1)
+         : 288    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   339000: movabs $0x7000000000000000,%r11
+    0.00 :   33900a: cmp    %r14,%r11
+    0.00 :   33900d: jae    339350 <je_sdallocx_default+0x600>
+    0.00 :   339013: nopl   0x0(%rax,%rax,1)
+         : 293    if (likely((flags & MALLOCX_TCACHE_MASK) == 0)) {
+    0.00 :   339018: mov    %r13d,%edi
+    0.00 :   33901b: and    $0xfff00,%edi
+    0.00 :   339021: jne    339490 <je_sdallocx_default+0x740>
+         : 297    if (likely(!slow)) {
+    0.00 :   339027: test   %sil,%sil
+    0.00 :   33902a: jne    3391e8 <je_sdallocx_default+0x498>
+    0.00 :   339030: lea    0x368(%rbx),%r15
+    0.00 :   339037: xor    %r10d,%r10d
+         : 302    return 0;
+    0.00 :   33903a: xor    %ebp,%ebp
+         : 304    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.91 :   33903c: lea    0x4609fd(%rip),%r14        # 799a40 <je_sz_size2index_tab> // sz.h:191
+    5.34 :   339043: movzbl (%r14,%r10,1),%edi
+         : 307    return sz_size2index_lookup(size);
+    1.11 :   339048: jmp    338f40 <je_sdallocx_default+0x1f0> // sz.h:205
+    0.00 :   33904d: nopl   (%rax)
+         : 310    if (likely((flags & MALLOCX_TCACHE_MASK) == 0)) {
+    0.00 :   339050: mov    %r13d,%r15d
+    0.00 :   339053: and    $0xfff00,%r15d
+    0.00 :   33905a: jne    33960f <je_sdallocx_default+0x8bf>
+         : 314    if (likely(!slow)) {
+    0.00 :   339060: test   %sil,%sil
+    0.00 :   339063: jne    3394f0 <je_sdallocx_default+0x7a0>
+    0.00 :   339069: lea    0x368(%rbx),%r15
+         : 318    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   339070: cmp    $0x1000,%rbp
+    0.00 :   339077: ja     338f36 <je_sdallocx_default+0x1e6>
+         : 321    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   33907d: lea    0x7(%rbp),%r10
+         : 323    >> SC_LG_TINY_MIN];
+    0.05 :   339081: shr    $0x3,%r10
+    0.00 :   339085: jmp    33903c <je_sdallocx_default+0x2ec>
+    0.00 :   339087: nopw   0x0(%rax,%rax,1)
+         : 327    return tsd_fetch_slow(tsd, minimal);
+    0.00 :   339090: call   3a93e0 <je_tsd_fetch_slow.constprop.1>
+         : 329    return *(uint8_t *)&tsd->state;
+    0.00 :   339095: movzbl 0x340(%rax),%esi
+         : 331    return tsd_fetch_slow(tsd, minimal);
+    0.00 :   33909c: mov    %rax,%rbx
+    0.00 :   33909f: jmp    338da2 <je_sdallocx_default+0x52>
+    0.00 :   3390a4: nopl   0x0(%rax)
+         : 335    te_assert_invariants(tsd);
+         : 336    } else {
+         : 337    te_event_trigger(tsd, &ctx);
+    0.05 :   3390a8: lea    0x70(%rsp),%rsi
+    0.14 :   3390ad: mov    %rbx,%rdi
+    0.00 :   3390b0: call   38dd30 <je_te_event_trigger>
+         : 341    }
+    0.00 :   3390b5: jmp    338fce <je_sdallocx_default+0x27e>
+         : 343    if (unlikely(tcache == NULL)) {
+    0.00 :   3390ba: test   %rax,%rax
+    0.00 :   3390bd: je     339590 <je_sdallocx_default+0x840>
+         : 346    return SC_NSIZES;
+    0.00 :   3390c3: mov    $0xeb,%edi
+    0.00 :   3390c8: nopl   0x0(%rax,%rax,1)
+         : 349    if (szind < nhbins) {
+    0.00 :   3390d0: cmp    0x475dda(%rip),%edi        # 7aeeb0 <je_nhbins>
+    0.00 :   3390d6: jae    3393e8 <je_sdallocx_default+0x698>
+         : 352    return ((uint16_t)(uintptr_t)bin->stack_head == bin->low_bits_full);
+    0.00 :   3390dc: mov    %edi,%r11d
+    0.00 :   3390df: lea    (%r11,%r11,2),%rsi
+    0.00 :   3390e3: shl    $0x3,%rsi
+    0.00 :   3390e7: lea    (%r15,%rsi,1),%r13
+    0.00 :   3390eb: mov    0x8(%r13),%rdx
+         : 358    if (unlikely(cache_bin_full(bin))) {
+    0.00 :   3390ef: cmp    %dx,0x1a(%r13)
+    0.00 :   3390f4: jne    338f67 <je_sdallocx_default+0x217>
+         : 361    return info->ncached_max;
+    0.00 :   3390fa: mov    0x475d37(%rip),%r8        # 7aee38 <je_tcache_bin_info>
+         :
+         : 364    cache_bin_t *bin = &tcache->bins[binind];
+         : 365    if (unlikely(!cache_bin_dalloc_easy(bin, ptr))) {
+         : 366    unsigned remain = cache_bin_info_ncached_max(
+         : 367    &tcache_bin_info[binind]) >> opt_lg_tcache_flush_large_div;
+         : 368    tcache_bin_flush_large(tsd, tcache, bin, binind, remain);
+    0.00 :   339101: mov    0x23bc19(%rip),%ecx        # 574d20 <je_opt_lg_tcache_flush_large_div>
+         : 370    cache_bin_t *bin = &tcache->bins[binind];
+    0.00 :   339107: lea    0x8(%r15,%rsi,1),%rdx
+         : 372    tcache_bin_flush_large(tsd, tcache, bin, binind, remain);
+    0.00 :   33910c: mov    %r15,%rsi
+         : 374    unsigned remain = cache_bin_info_ncached_max(
+    0.00 :   33910f: movzwl (%r8,%r11,2),%r8d
+         : 376    tcache_bin_flush_large(tsd, tcache, bin, binind, remain);
+    0.00 :   339114: sar    %cl,%r8d
+    0.00 :   339117: mov    %edi,%ecx
+    0.00 :   339119: mov    %rbx,%rdi
+    0.00 :   33911c: call   397780 <je_tcache_bin_flush_large>
+         : 381    return ((uint16_t)(uintptr_t)bin->stack_head == bin->low_bits_full);
+    0.00 :   339121: mov    0x8(%r13),%r15
+         : 383    if (unlikely(cache_bin_full(bin))) {
+    0.00 :   339125: cmp    %r15w,0x1a(%r13)
+    0.00 :   33912a: jne    339320 <je_sdallocx_default+0x5d0>
+    0.00 :   339130: jmp    338f73 <je_sdallocx_default+0x223>
+    0.00 :   339135: nopl   (%rax)
+         : 388    } else if ((flags & MALLOCX_TCACHE_MASK) == MALLOCX_TCACHE_NONE) {
+    0.05 :   339138: cmp    $0x100,%eax
+    0.00 :   33913d: je     3391a0 <je_sdallocx_default+0x450>
+         : 391    return MALLOCX_TCACHE_GET(flags);
+    0.28 :   33913f: mov    %r13d,%ecx
+    5.21 :   339142: sar    $0x8,%ecx // jemalloc.c:3340
+    1.63 :   339145: and    $0xfff,%ecx
+    0.00 :   33914b: lea    -0x2(%rcx),%edi
+         : 396    if (tcache_ind == TCACHE_IND_AUTOMATIC) {
+    0.10 :   33914e: je     338df0 <je_sdallocx_default+0xa0>
+         : 398    if (tcache_ind == TCACHE_IND_NONE) {
+    1.33 :   339154: cmp    $0xffffffff,%edi // jemalloc.c:2351
+    0.00 :   339157: je     3391a0 <je_sdallocx_default+0x450>
+         : 401    }
+         : 402    }
+         :
+         : 404    JEMALLOC_ALWAYS_INLINE tcache_t *
+         : 405    tcaches_get(tsd_t *tsd, unsigned ind) {
+         : 406    tcaches_t *elm = &tcaches[ind];
+    0.00 :   339159: mov    0x475260(%rip),%r15        # 7ae3c0 <je_tcaches>
+    0.04 :   339160: mov    %edi,%r8d
+    0.05 :   339163: lea    (%r15,%r8,8),%r9
+         : 410    if (unlikely(elm->tcache == NULL)) {
+    5.61 :   339167: mov    (%r9),%r15 // tcache_inlines.h:184
+    0.24 :   33916a: test   %r15,%r15
+    0.00 :   33916d: je     339338 <je_sdallocx_default+0x5e8>
+         : 414    malloc_printf("<jemalloc>: invalid tcache id (%u).\n", ind);
+         : 415    abort();
+         : 416    } else if (unlikely(elm->tcache == TCACHES_ELM_NEED_REINIT)) {
+    0.29 :   339173: cmp    $0x1,%r15
+    0.00 :   339177: je     339418 <je_sdallocx_default+0x6c8>
+         : 419    if (likely(fast)) {
+    0.29 :   33917d: test   %sil,%sil
+    0.00 :   339180: jne    339204 <je_sdallocx_default+0x4b4>
+         : 422    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    1.05 :   339186: lea    0x7(%rbp),%r10 // sz.h:191
+         : 424    >> SC_LG_TINY_MIN];
+    0.00 :   33918a: shr    $0x3,%r10
+         : 426    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   33918e: cmp    $0x1000,%rbp
+    0.00 :   339195: jbe    33903c <je_sdallocx_default+0x2ec>
+    0.00 :   33919b: jmp    338f23 <je_sdallocx_default+0x1d3>
+    0.00 :   3391a0: test   %sil,%sil
+    0.00 :   3391a3: jne    339500 <je_sdallocx_default+0x7b0>
+    0.00 :   3391a9: cmp    $0x1000,%rbp
+    0.00 :   3391b0: ja     3394d0 <je_sdallocx_default+0x780>
+    0.00 :   3391b6: lea    0x7(%rbp),%rdx
+         : 435    >> SC_LG_TINY_MIN];
+    0.00 :   3391ba: shr    $0x3,%rdx
+         : 437    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   3391be: lea    0x46087b(%rip),%r11        # 799a40 <je_sz_size2index_tab>
+    0.00 :   3391c5: movzbl (%r11,%rdx,1),%eax
+         : 440    if (likely(alloc_ctx.slab)) {
+    0.00 :   3391ca: cmp    $0x26,%eax
+    0.00 :   3391cd: ja     339590 <je_sdallocx_default+0x840>
+         : 443    arena_dalloc_small(tsd_tsdn(tsd), ptr);
+    0.00 :   3391d3: mov    %r12,%rsi
+    0.00 :   3391d6: mov    %rbx,%rdi
+    0.00 :   3391d9: call   338330 <je_arena_dalloc_small>
+         : 447    return;
+    0.00 :   3391de: jmp    338f73 <je_sdallocx_default+0x223>
+    0.00 :   3391e3: nopl   0x0(%rax,%rax,1)
+         : 450    } else if (is_alloc ||
+    0.00 :   3391e8: cmpb   $0x0,0x1(%rbx)
+    0.00 :   3391ec: jne    3396ad <je_sdallocx_default+0x95d>
+         : 453    return 0;
+    0.00 :   3391f2: xor    %ebp,%ebp
+         : 455    /*
+         : 456    * Thread specific auto tcache might be unavailable if: 1) during tcache
+         : 457    * initialization, or 2) disabled through thread.tcache.enabled mallctl
+         : 458    * or config options.  This check covers all cases.
+         : 459    */
+         : 460    if (likely(tsd_tcache_enabled_get(tsd))) {
+    0.00 :   3391f4: cmpb   $0x0,(%rbx)
+    0.00 :   3391f7: je     339668 <je_sdallocx_default+0x918>
+         : 463    TSD_DATA_FAST
+    0.00 :   3391fd: lea    0x368(%rbx),%r15
+         : 465    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   339204: movslq %r13d,%rax
+         : 467    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   339207: lea    0xa0(%rsp),%rdx
+    0.00 :   33920f: mov    %r12,%rsi
+    0.00 :   339212: mov    $0x2,%edi
+         : 471    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   339217: mov    %r12,0xa0(%rsp)
+    0.00 :   33921f: mov    %r14,0xa8(%rsp)
+    0.00 :   339227: mov    %rax,0xb0(%rsp)
+         : 475    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   33922f: call   37d990 <je_hook_invoke_dalloc>
+         : 477    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   339234: cmp    $0x1000,%rbp
+    0.00 :   33923b: ja     339508 <je_sdallocx_default+0x7b8>
+         : 480    if (config_fill && slow_path && opt_junk_free) {
+    0.00 :   339241: cmpb   $0x0,0x475d12(%rip)        # 7aef5a <je_opt_junk_free>
+    0.00 :   339248: je     339380 <je_sdallocx_default+0x630>
+         : 483    junk_free_callback(ptr, usize);
+    0.00 :   33924e: mov    %rbp,%rsi
+    0.00 :   339251: mov    %r12,%rdi
+    0.00 :   339254: call   31da00 <default_junk_free.lto_priv.0>
+         : 487    if (unlikely(tcache == NULL)) {
+    0.00 :   339259: test   %r15,%r15
+    0.00 :   33925c: jne    339389 <je_sdallocx_default+0x639>
+         : 490    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   339262: lea    0x7(%rbp),%r15
+    0.00 :   339266: lea    0x4607d3(%rip),%r10        # 799a40 <je_sz_size2index_tab>
+         : 493    >> SC_LG_TINY_MIN];
+    0.00 :   33926d: shr    $0x3,%r15
+         : 495    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   339271: movzbl (%r10,%r15,1),%edx
+         : 497    if (likely(alloc_ctx.slab)) {
+    0.00 :   339276: cmp    $0x26,%edx
+    0.00 :   339279: jbe    3391d3 <je_sdallocx_default+0x483>
+         : 500    return (key & mask);
+         : 501    }
+         :
+         : 503    JEMALLOC_ALWAYS_INLINE size_t
+         : 504    rtree_cache_direct_map(uintptr_t key) {
+         : 505    return (size_t)((key >> rtree_leaf_maskbits()) &
+    0.00 :   33927f: mov    %r12,%rdx
+         : 507    return (key & mask);
+    0.00 :   339282: mov    %r12,%r14
+         : 509    return (size_t)((key >> rtree_leaf_maskbits()) &
+    0.00 :   339285: shr    $0x1a,%rdx
+         : 511    return (key & mask);
+    0.00 :   339289: and    $0xffffffffc0000000,%r14
+    0.00 :   339290: and    $0xf0,%edx
+    0.00 :   339296: add    %rbx,%rdx
+         : 515    size_t slot = rtree_cache_direct_map(key);
+         : 516    uintptr_t leafkey = rtree_leafkey(key);
+         : 517    assert(leafkey != RTREE_LEAFKEY_INVALID);
+         :
+         : 519    /* Fast path: L1 direct mapped cache. */
+         : 520    if (likely(rtree_ctx->cache[slot].leafkey == leafkey)) {
+    0.00 :   339299: mov    0x1c0(%rdx),%r13
+    0.00 :   3392a0: cmp    %r13,%r14
+    0.00 :   3392a3: jne    33972b <je_sdallocx_default+0x9db>
+         : 524    return ((key >> shiftbits) & mask);
+    0.00 :   3392a9: mov    %r12,%rax
+    0.00 :   3392ac: shr    $0x9,%rax
+         : 527    rtree_leaf_elm_t *leaf = rtree_ctx->cache[slot].leaf;
+         : 528    assert(leaf != NULL);
+         : 529    uintptr_t subkey = rtree_subkey(key, RTREE_HEIGHT-1);
+         : 530    return &leaf[subkey];
+    0.00 :   3392b0: and    $0x1ffff8,%eax
+    0.00 :   3392b5: add    0x1c8(%rdx),%rax
+         : 533    */
+         : 534    #if (LG_SIZEOF_PTR == 3 || LG_SIZEOF_INT == 3)
+         : 535    #  define JEMALLOC_ATOMIC_U64
+         : 536    #endif
+         :
+         : 538    JEMALLOC_GENERATE_ATOMICS(void *, p, LG_SIZEOF_PTR)
+    0.00 :   3392bc: mov    (%rax),%rsi
+         : 540    large_dalloc(tsdn, edata);
+    0.00 :   3392bf: mov    %rbx,%rdi
+         : 542    contents.edata = (edata_t *)((uintptr_t)((intptr_t)(bits << RTREE_NHIB)
+    0.00 :   3392c2: shl    $0x10,%rsi
+         : 544    >> RTREE_NHIB) & low_bit_mask);
+    0.00 :   3392c6: sar    $0x10,%rsi
+         : 546    contents.edata = (edata_t *)((uintptr_t)((intptr_t)(bits << RTREE_NHIB)
+    0.00 :   3392ca: and    $0xffffffffffffff80,%rsi
+    0.00 :   3392ce: call   389780 <je_large_dalloc>
+    0.00 :   3392d3: jmp    338f73 <je_sdallocx_default+0x223>
+    0.00 :   3392d8: nopl   0x0(%rax,%rax,1)
+         : 551    return info->ncached_max;
+    0.00 :   3392e0: mov    0x475b51(%rip),%r10        # 7aee38 <je_tcache_bin_info>
+    0.00 :   3392e7: movzwl (%r10,%r9,2),%r8d
+         : 554    if (unlikely(tcache_small_bin_disabled(binind, bin))) {
+    0.00 :   3392ec: test   %r8w,%r8w
+    0.00 :   3392f0: je     3391d3 <je_sdallocx_default+0x483>
+         : 557    tcache_bin_flush_small(tsd, tcache, bin, binind, remain);
+    0.00 :   3392f6: mov    0x23ba28(%rip),%ecx        # 574d24 <je_opt_lg_tcache_flush_small_div>
+         : 559    cache_bin_t *bin = &tcache->bins[binind];
+    0.00 :   3392fc: lea    0x8(%r15,%rax,1),%rdx
+         : 561    tcache_bin_flush_small(tsd, tcache, bin, binind, remain);
+    0.00 :   339301: mov    %r15,%rsi
+    0.00 :   339304: sar    %cl,%r8d
+    0.00 :   339307: mov    %edi,%ecx
+    0.00 :   339309: mov    %rbx,%rdi
+    0.00 :   33930c: call   389b30 <je_tcache_bin_flush_small>
+         : 567    return ((uint16_t)(uintptr_t)bin->stack_head == bin->low_bits_full);
+    0.00 :   339311: mov    0x8(%r13),%r15
+         : 569    if (unlikely(cache_bin_full(bin))) {
+    0.00 :   339315: cmp    %r15w,0x1a(%r13)
+    0.00 :   33931a: je     338f73 <je_sdallocx_default+0x223>
+         : 572    bin->stack_head--;
+    0.00 :   339320: lea    -0x8(%r15),%rax
+    0.00 :   339324: mov    %rax,0x8(%r13)
+         : 575    *bin->stack_head = ptr;
+    0.00 :   339328: mov    %r12,-0x8(%r15)
+         : 577    cache_bin_assert_earlier(bin, bin->low_bits_full,
+         : 578    (uint16_t)(uintptr_t)bin->stack_head);
+         :
+         : 580    return true;
+    0.00 :   33932c: jmp    338f73 <je_sdallocx_default+0x223>
+    0.00 :   339331: nopl   0x0(%rax)
+         : 583    malloc_printf("<jemalloc>: invalid tcache id (%u).\n", ind);
+    0.00 :   339338: mov    %edi,%esi
+    0.00 :   33933a: xor    %eax,%eax
+    0.00 :   33933c: lea    0x16c235(%rip),%rdi        # 4a5578 <threads_mngr.c.4e71e1d6+0x46>
+    0.00 :   339343: call   9adf0 <je_malloc_printf>
+         : 588    abort();
+    0.00 :   339348: call   97440 <abort@plt>
+    0.00 :   33934d: nopl   (%rax)
+         : 591    size_t x = lg_floor((size<<1)-1);
+    0.00 :   339350: lea    -0x1(%r14,%r14,1),%r15
+         : 593    ?  LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   339355: mov    $0x6,%ebp
+    0.00 :   33935a: bsr    %r15,%rax
+         : 596    size_t x = lg_floor((size<<1)-1);
+    0.00 :   33935e: cltq
+         : 598    ?  LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   339360: cmp    %rbp,%rax
+    0.00 :   339363: cmovb  %rbp,%rax
+         : 601    size_t lg_delta = (x < SC_LG_NGROUP + LG_QUANTUM + 1)
+    0.00 :   339367: lea    -0x3(%rax),%rcx
+         : 603    size_t delta = ZU(1) << lg_delta;
+    0.00 :   33936b: shl    %cl,%rdi
+         : 605    size_t usize = (size + delta_mask) & ~delta_mask;
+    0.00 :   33936e: lea    -0x1(%rdi,%r14,1),%rbp
+    0.00 :   339373: neg    %rdi
+    0.00 :   339376: and    %rdi,%rbp
+         : 609    return usize;
+    0.00 :   339379: jmp    338de2 <je_sdallocx_default+0x92>
+    0.00 :   33937e: xchg   %ax,%ax
+         : 612    if (unlikely(tcache == NULL)) {
+    0.00 :   339380: test   %r15,%r15
+    0.00 :   339383: je     339262 <je_sdallocx_default+0x512>
+         : 615    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   339389: lea    0x7(%rbp),%r13
+    0.00 :   33938d: lea    0x4606ac(%rip),%r11        # 799a40 <je_sz_size2index_tab>
+         : 618    >> SC_LG_TINY_MIN];
+    0.00 :   339394: shr    $0x3,%r13
+         : 620    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   339398: movzbl (%r11,%r13,1),%edi
+         : 622    if (likely(alloc_ctx.slab)) {
+    0.00 :   33939d: cmp    $0x26,%edi
+    0.00 :   3393a0: ja     3395da <je_sdallocx_default+0x88a>
+         : 625    return ((uint16_t)(uintptr_t)bin->stack_head == bin->low_bits_full);
+    0.00 :   3393a6: mov    %edi,%r8d
+    0.00 :   3393a9: lea    (%r8,%r8,2),%rax
+    0.00 :   3393ad: shl    $0x3,%rax
+    0.00 :   3393b1: lea    (%r15,%rax,1),%r13
+    0.00 :   3393b5: mov    0x8(%r13),%rdx
+         : 631    if (unlikely(cache_bin_full(bin))) {
+    0.00 :   3393b9: cmp    %dx,0x1a(%r13)
+    0.00 :   3393be: jne    338f67 <je_sdallocx_default+0x217>
+         : 634    return info->ncached_max;
+    0.00 :   3393c4: mov    0x475a6d(%rip),%r9        # 7aee38 <je_tcache_bin_info>
+    0.00 :   3393cb: movzwl (%r9,%r8,2),%ecx
+         : 637    unsigned remain = max >> opt_lg_tcache_flush_small_div;
+    0.00 :   3393d0: movzwl %cx,%r8d
+         : 639    if (unlikely(tcache_small_bin_disabled(binind, bin))) {
+    0.00 :   3393d4: test   %cx,%cx
+    0.00 :   3393d7: jne    3392f6 <je_sdallocx_default+0x5a6>
+    0.00 :   3393dd: jmp    3391d3 <je_sdallocx_default+0x483>
+    0.00 :   3393e2: nopw   0x0(%rax,%rax,1)
+         :
+         : 645    JEMALLOC_ALWAYS_INLINE edata_t *
+         : 646    emap_edata_lookup(tsdn_t *tsdn, emap_t *emap, const void *ptr) {
+         : 647    EMAP_DECLARE_RTREE_CTX;
+         :
+         : 649    return rtree_read(tsdn, &emap->rtree, rtree_ctx, (uintptr_t)ptr).edata;
+    0.00 :   3393e8: lea    0x10(%rsp),%rdi
+    0.00 :   3393ed: mov    %rbx,%rsi
+         : 652    TSD_DATA_SLOW
+    0.00 :   3393f0: lea    0x1c0(%rbx),%rdx
+    0.00 :   3393f7: mov    %r12,%rcx
+    0.00 :   3393fa: call   3a4ee0 <rtree_read.constprop.0>
+         : 656    large_dalloc(tsdn, edata);
+    0.00 :   3393ff: mov    0x10(%rsp),%rsi
+    0.00 :   339404: mov    %rbx,%rdi
+    0.00 :   339407: call   389780 <je_large_dalloc>
+         : 660    ctx->is_alloc = is_alloc;
+    0.00 :   33940c: jmp    338f73 <je_sdallocx_default+0x223>
+    0.00 :   339411: nopl   0x0(%rax)
+         : 663    elm->tcache = tcache_create_explicit(tsd);
+    0.00 :   339418: mov    %rbx,%rdi
+    0.00 :   33941b: mov    %sil,0xf(%rsp)
+    0.00 :   339420: mov    %r9,(%rsp)
+    0.00 :   339424: call   38b080 <je_tcache_create_explicit>
+    0.00 :   339429: mov    (%rsp),%rsi
+         : 669    if (likely(fast)) {
+    0.00 :   33942d: movzbl 0xf(%rsp),%r10d
+    0.00 :   339433: mov    %rax,%r15
+    0.00 :   339436: mov    %rax,(%rsi)
+    0.00 :   339439: test   %r10b,%r10b
+    0.00 :   33943c: jne    339204 <je_sdallocx_default+0x4b4>
+         : 675    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   339442: cmp    $0x1000,%rbp
+    0.00 :   339449: ja     3396f7 <je_sdallocx_default+0x9a7>
+         : 678    return sz_size2index_tab[(size + (ZU(1) << SC_LG_TINY_MIN) - 1)
+    0.00 :   33944f: lea    0x7(%rbp),%rdx
+         : 680    >> SC_LG_TINY_MIN];
+    0.00 :   339453: mov    %rdx,%r10
+    0.00 :   339456: shr    $0x3,%r10
+         : 683    if (unlikely(tcache == NULL)) {
+    0.00 :   33945a: test   %rax,%rax
+    0.00 :   33945d: jne    33903c <je_sdallocx_default+0x2ec>
+    0.00 :   339463: jmp    3391ba <je_sdallocx_default+0x46a>
+    0.00 :   339468: nopl   0x0(%rax,%rax,1)
+         : 688    size_t x = lg_floor((size<<1)-1);
+    0.00 :   339470: lea    -0x1(%rax,%rax,1),%r8
+    0.00 :   339475: bsr    %r8,%rcx
+         : 691    size_t lg_delta = (x < SC_LG_NGROUP + LG_QUANTUM + 1)
+    0.00 :   339479: sub    $0x3,%ecx
+         : 693    size_t delta = ZU(1) << lg_delta;
+    0.00 :   33947c: shl    %cl,%rdi
+         : 695    size_t usize = (size + delta_mask) & ~delta_mask;
+    0.00 :   33947f: lea    -0x1(%rax,%rdi,1),%rbp
+    0.00 :   339484: neg    %rdi
+    0.00 :   339487: and    %rdi,%rbp
+         : 699    return usize;
+    0.00 :   33948a: jmp    338e63 <je_sdallocx_default+0x113>
+    0.00 :   33948f: nop
+         : 702    } else if ((flags & MALLOCX_TCACHE_MASK) == MALLOCX_TCACHE_NONE) {
+    0.00 :   339490: cmp    $0x100,%edi
+    0.00 :   339496: je     339658 <je_sdallocx_default+0x908>
+         : 705    return MALLOCX_TCACHE_GET(flags);
+    0.00 :   33949c: mov    %r13d,%r8d
+         : 707    return 0;
+    0.00 :   33949f: mov    $0x0,%ebp
+    0.00 :   3394a4: sar    $0x8,%r8d
+    0.00 :   3394a8: and    $0xfff,%r8d
+    0.00 :   3394af: lea    -0x2(%r8),%edi
+         : 712    if (tcache_ind == TCACHE_IND_AUTOMATIC) {
+    0.00 :   3394b3: jne    339154 <je_sdallocx_default+0x404>
+         : 714    if (likely(!slow)) {
+    0.00 :   3394b9: test   %sil,%sil
+    0.00 :   3394bc: jne    3394f0 <je_sdallocx_default+0x7a0>
+         : 717    TSD_DATA_FAST
+    0.00 :   3394be: lea    0x368(%rbx),%r15
+         : 719    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   3394c5: jmp    33907d <je_sdallocx_default+0x32d>
+    0.00 :   3394ca: nopw   0x0(%rax,%rax,1)
+         : 722    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   3394d0: movabs $0x7000000000000000,%r13
+    0.00 :   3394da: cmp    %rbp,%r13
+    0.00 :   3394dd: jb     339590 <je_sdallocx_default+0x840>
+         : 726    if (size == 0) {
+    0.00 :   3394e3: mov    %rbp,%rdi
+    0.00 :   3394e6: call   3348c0 <sz_size2index_compute.part.0.lto_priv.0.lto_priv.0>
+    0.00 :   3394eb: jmp    3391ca <je_sdallocx_default+0x47a>
+         : 730    } else if (is_alloc ||
+    0.00 :   3394f0: cmpb   $0x0,0x1(%rbx)
+    0.00 :   3394f4: jne    339500 <je_sdallocx_default+0x7b0>
+    0.00 :   3394f6: cmpb   $0x0,(%rbx)
+    0.00 :   3394f9: jne    3391fd <je_sdallocx_default+0x4ad>
+    0.00 :   3394ff: nop
+         : 736    tcache = NULL;
+    0.00 :   339500: xor    %r15d,%r15d
+    0.00 :   339503: jmp    339204 <je_sdallocx_default+0x4b4>
+         : 739    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   339508: movabs $0x7000000000000000,%rdi
+         : 741    if (config_fill && slow_path && opt_junk_free) {
+    0.00 :   339512: movzbl 0x475a41(%rip),%ecx        # 7aef5a <je_opt_junk_free>
+    0.00 :   339519: cmp    %rbp,%rdi
+    0.00 :   33951c: jb     3395b9 <je_sdallocx_default+0x869>
+    0.00 :   339522: test   %cl,%cl
+    0.00 :   339524: je     339640 <je_sdallocx_default+0x8f0>
+         : 747    junk_free_callback(ptr, usize);
+    0.00 :   33952a: mov    %rbp,%rsi
+    0.00 :   33952d: mov    %r12,%rdi
+    0.00 :   339530: call   31da00 <default_junk_free.lto_priv.0>
+    0.00 :   339535: test   %r15,%r15
+    0.00 :   339538: jne    339649 <je_sdallocx_default+0x8f9>
+         : 753    szind_t x = lg_floor((size<<1)-1);
+    0.00 :   33953e: lea    0x0(%rbp,%rbp,1),%r8
+         : 755    ? LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   339543: mov    $0x6,%r9d
+         : 757    szind_t mod = ((((size-1) & delta_inverse_mask) >> lg_delta)) &
+    0.00 :   339549: lea    -0x1(%rbp),%rsi
+         : 759    szind_t shift = (x < SC_LG_NGROUP + LG_QUANTUM) ? 0 :
+    0.00 :   33954d: mov    $0x5,%r14d
+         : 761    szind_t x = lg_floor((size<<1)-1);
+    0.00 :   339553: sub    $0x1,%r8
+    0.00 :   339557: bsr    %r8,%r15
+         : 764    ? LG_QUANTUM : x - SC_LG_NGROUP - 1;
+    0.00 :   33955b: cmp    %r9d,%r15d
+    0.00 :   33955e: cmovae %r15d,%r9d
+         : 767    size_t delta_inverse_mask = ZU(-1) << lg_delta;
+    0.00 :   339562: or     $0xffffffffffffffff,%r10
+         : 769    szind_t lg_delta = (x < SC_LG_NGROUP + LG_QUANTUM + 1)
+    0.00 :   339566: lea    -0x3(%r9),%ecx
+         : 771    size_t delta_inverse_mask = ZU(-1) << lg_delta;
+    0.00 :   33956a: shl    %cl,%r10
+         : 773    szind_t mod = ((((size-1) & delta_inverse_mask) >> lg_delta)) &
+    0.00 :   33956d: and    %rsi,%r10
+    0.00 :   339570: shr    %cl,%r10
+    0.00 :   339573: and    $0x3,%r10d
+         : 777    szind_t shift = (x < SC_LG_NGROUP + LG_QUANTUM) ? 0 :
+    0.00 :   339577: cmp    %r14d,%r15d
+    0.00 :   33957a: cmovb  %r14d,%r15d
+         : 780    szind_t index = SC_NTINY + grp + mod;
+    0.00 :   33957e: lea    -0x14(%r10,%r15,4),%edx
+    0.00 :   339583: jmp    339276 <je_sdallocx_default+0x526>
+    0.00 :   339588: nopl   0x0(%rax,%rax,1)
+    0.00 :   339590: lea    0x50(%rsp),%rdi
+    0.00 :   339595: mov    %rbx,%rsi
+         : 786    TSD_DATA_SLOW
+    0.00 :   339598: lea    0x1c0(%rbx),%rdx
+    0.00 :   33959f: mov    %r12,%rcx
+    0.00 :   3395a2: call   3a4ee0 <rtree_read.constprop.0>
+         : 790    large_dalloc(tsdn, edata);
+    0.00 :   3395a7: mov    0x50(%rsp),%rsi
+    0.00 :   3395ac: mov    %rbx,%rdi
+    0.00 :   3395af: call   389780 <je_large_dalloc>
+    0.00 :   3395b4: jmp    338f73 <je_sdallocx_default+0x223>
+         : 795    if (config_fill && slow_path && opt_junk_free) {
+    0.00 :   3395b9: test   %cl,%cl
+    0.00 :   3395bb: je     339718 <je_sdallocx_default+0x9c8>
+         : 798    junk_free_callback(ptr, usize);
+    0.00 :   3395c1: mov    %rbp,%rsi
+    0.00 :   3395c4: mov    %r12,%rdi
+    0.00 :   3395c7: call   31da00 <default_junk_free.lto_priv.0>
+         : 802    if (unlikely(tcache == NULL)) {
+    0.00 :   3395cc: test   %r15,%r15
+    0.00 :   3395cf: je     33927f <je_sdallocx_default+0x52f>
+         : 805    return SC_NSIZES;
+    0.00 :   3395d5: mov    $0xeb,%edi
+         : 807    if (szind < nhbins) {
+    0.00 :   3395da: cmp    0x4758d0(%rip),%edi        # 7aeeb0 <je_nhbins>
+    0.00 :   3395e0: jb     3390dc <je_sdallocx_default+0x38c>
+    0.00 :   3395e6: lea    0x30(%rsp),%rdi
+    0.00 :   3395eb: mov    %rbx,%rsi
+    0.00 :   3395ee: lea    0x1c0(%rbx),%rdx
+    0.00 :   3395f5: mov    %r12,%rcx
+    0.00 :   3395f8: call   3a4ee0 <rtree_read.constprop.0>
+         : 815    large_dalloc(tsdn, edata);
+    0.00 :   3395fd: mov    0x30(%rsp),%rsi
+    0.00 :   339602: mov    %rbx,%rdi
+    0.00 :   339605: call   389780 <je_large_dalloc>
+    0.00 :   33960a: jmp    338f73 <je_sdallocx_default+0x223>
+         : 820    } else if ((flags & MALLOCX_TCACHE_MASK) == MALLOCX_TCACHE_NONE) {
+    0.00 :   33960f: cmp    $0x100,%r15d
+    0.00 :   339616: jne    33913f <je_sdallocx_default+0x3ef>
+         : 823    if (likely(fast)) {
+    0.00 :   33961c: test   %sil,%sil
+    0.00 :   33961f: jne    339500 <je_sdallocx_default+0x7b0>
+         : 826    if (likely(size <= SC_LOOKUP_MAXCLASS)) {
+    0.00 :   339625: lea    0x7(%rbp),%rdx
+    0.00 :   339629: cmp    $0x1000,%rbp
+    0.00 :   339630: jbe    3391ba <je_sdallocx_default+0x46a>
+    0.00 :   339636: jmp    3394e3 <je_sdallocx_default+0x793>
+    0.00 :   33963b: nopl   0x0(%rax,%rax,1)
+         : 832    if (unlikely(tcache == NULL)) {
+    0.00 :   339640: test   %r15,%r15
+    0.00 :   339643: je     33953e <je_sdallocx_default+0x7ee>
+         : 835    if (size == 0) {
+    0.00 :   339649: mov    %rbp,%rdi
+    0.00 :   33964c: call   3348c0 <sz_size2index_compute.part.0.lto_priv.0.lto_priv.0>
+    0.00 :   339651: mov    %eax,%edi
+    0.00 :   339653: jmp    33939d <je_sdallocx_default+0x64d>
+         : 840    return 0;
+    0.00 :   339658: xor    %ebp,%ebp
+    0.00 :   33965a: mov    $0x7,%edx
+    0.00 :   33965f: test   %sil,%sil
+    0.00 :   339662: je     3391ba <je_sdallocx_default+0x46a>
+         : 845    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   339668: movslq %r13d,%r13
+         : 847    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   33966b: lea    0xa0(%rsp),%rdx
+    0.00 :   339673: mov    %r12,%rsi
+    0.00 :   339676: mov    $0x2,%edi
+         : 851    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   33967b: mov    %r12,0xa0(%rsp)
+    0.00 :   339683: mov    %r14,0xa8(%rsp)
+    0.00 :   33968b: mov    %r13,0xb0(%rsp)
+         : 855    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   339693: call   37d990 <je_hook_invoke_dalloc>
+         : 857    if (config_fill && slow_path && opt_junk_free) {
+    0.00 :   339698: cmpb   $0x0,0x4758bb(%rip)        # 7aef5a <je_opt_junk_free>
+    0.00 :   33969f: je     339262 <je_sdallocx_default+0x512>
+         : 860    tcache = NULL;
+    0.00 :   3396a5: xor    %r15d,%r15d
+    0.00 :   3396a8: jmp    33924e <je_sdallocx_default+0x4fe>
+         : 863    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   3396ad: mov    %r14,0xa8(%rsp)
+         : 865    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   3396b5: mov    %r12,%rsi
+         : 867    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   3396b8: movslq %r13d,%r14
+         : 869    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   3396bb: mov    $0x2,%edi
+    0.00 :   3396c0: lea    0xa0(%rsp),%rdx
+         : 872    uintptr_t args_raw[3] = {(uintptr_t)ptr, size, flags};
+    0.00 :   3396c8: mov    %r12,0xa0(%rsp)
+    0.00 :   3396d0: mov    %r14,0xb0(%rsp)
+         : 875    hook_invoke_dalloc(hook_dalloc_sdallocx, ptr, args_raw);
+    0.00 :   3396d8: call   37d990 <je_hook_invoke_dalloc>
+         : 877    if (config_fill && slow_path && opt_junk_free) {
+    0.00 :   3396dd: cmpb   $0x0,0x475876(%rip)        # 7aef5a <je_opt_junk_free>
+    0.00 :   3396e4: je     3396f0 <je_sdallocx_default+0x9a0>
+         : 880    junk_free_callback(ptr, usize);
+    0.00 :   3396e6: xor    %esi,%esi
+    0.00 :   3396e8: mov    %r12,%rdi
+    0.00 :   3396eb: call   31da00 <default_junk_free.lto_priv.0>
+    0.00 :   3396f0: xor    %ebp,%ebp
+    0.00 :   3396f2: jmp    339262 <je_sdallocx_default+0x512>
+         : 886    if (unlikely(size > SC_LARGE_MAXCLASS)) {
+    0.00 :   3396f7: mov    $0x7,%r14d
+    0.00 :   3396fd: shl    $0x3c,%r14
+    0.00 :   339701: cmp    %rbp,%r14
+    0.00 :   339704: jb     3390ba <je_sdallocx_default+0x36a>
+    0.00 :   33970a: test   %rax,%rax
+    0.00 :   33970d: jne    338f36 <je_sdallocx_default+0x1e6>
+    0.00 :   339713: jmp    3394e3 <je_sdallocx_default+0x793>
+    0.00 :   339718: test   %r15,%r15
+    0.00 :   33971b: jne    3395d5 <je_sdallocx_default+0x885>
+    0.00 :   339721: jmp    33927f <je_sdallocx_default+0x52f>
+         : 897    }
+    0.00 :   339726: call   97e10 <__stack_chk_fail@plt>
+         : 899    uintptr_t subkey = rtree_subkey(key, RTREE_HEIGHT-1);   \
+         : 900    return &leaf[subkey];                                   \
+         : 901    }                                                               \
+         : 902    } while (0)
+         : 903    /* Check the first cache entry. */
+         : 904    RTREE_CACHE_CHECK_L2(0);
+    0.00 :   33972b: cmp    0x2c0(%rbx),%r14
+    0.00 :   339732: jne    339771 <je_sdallocx_default+0xa21>
+    0.00 :   339734: mov    %r13,0x2c0(%rbx)
+    0.00 :   33973b: mov    0x1c8(%rdx),%rcx
+    0.00 :   339742: mov    0x2c8(%rbx),%rax
+    0.00 :   339749: mov    %rcx,0x2c8(%rbx)
+         : 911    return ((key >> shiftbits) & mask);
+    0.00 :   339750: shr    $0x9,%r12
+         : 913    /* Search the remaining cache elements. */
+         : 914    for (unsigned i = 1; i < RTREE_CTX_NCACHE_L2; i++) {
+         : 915    RTREE_CACHE_CHECK_L2(i);
+    0.00 :   339754: mov    %rax,0x1c8(%rdx)
+    0.00 :   33975b: and    $0x1ffff8,%r12d
+    0.00 :   339762: mov    %r14,0x1c0(%rdx)
+    0.00 :   339769: add    %r12,%rax
+    0.00 :   33976c: jmp    3392bc <je_sdallocx_default+0x56c>
+    0.00 :   339771: mov    $0x1,%r11d
+    0.00 :   339777: mov    %r11,%rsi
+    0.00 :   33977a: shl    $0x4,%rsi
+    0.00 :   33977e: cmp    0x2c0(%rbx,%rsi,1),%r14
+    0.00 :   339786: jne    3397d0 <je_sdallocx_default+0xa80>
+    0.00 :   339788: sub    $0x1,%r11d
+    0.00 :   33978c: add    %rbx,%rsi
+    0.00 :   33978f: shl    $0x4,%r11
+    0.00 :   339793: mov    0x2c8(%rsi),%rax
+    0.00 :   33979a: add    %rbx,%r11
+    0.00 :   33979d: mov    0x2c0(%r11),%rdi
+    0.00 :   3397a4: mov    %rdi,0x2c0(%rsi)
+    0.00 :   3397ab: mov    0x2c8(%r11),%r8
+    0.00 :   3397b2: mov    %r8,0x2c8(%rsi)
+    0.00 :   3397b9: mov    %r13,0x2c0(%r11)
+    0.00 :   3397c0: mov    0x1c8(%rdx),%r9
+    0.00 :   3397c7: mov    %r9,0x2c8(%r11)
+    0.00 :   3397ce: jmp    339750 <je_sdallocx_default+0xa00>
+         : 939    for (unsigned i = 1; i < RTREE_CTX_NCACHE_L2; i++) {
+    0.00 :   3397d0: add    $0x1,%r11
+    0.00 :   3397d4: cmp    $0x8,%r11
+    0.00 :   3397d8: jne    339777 <je_sdallocx_default+0xa27>
+    0.00 :   3397da: lea    0x1c0(%rbx),%rdx
+         : 944    }
+         : 945    #undef RTREE_CACHE_CHECK_L2
+         :
+         : 947    return rtree_leaf_elm_lookup_hard(tsdn, rtree, rtree_ctx, key,
+    0.00 :   3397e1: xor    %r9d,%r9d
+    0.00 :   3397e4: mov    %r12,%rcx
+    0.00 :   3397e7: mov    %rbx,%rdi
+    0.00 :   3397ea: mov    $0x1,%r8d
+    0.00 :   3397f0: lea    0x252da9(%rip),%rsi        # 58c5a0 <je_arena_emap_global>
+    0.00 :   3397f7: call   3884b0 <je_rtree_leaf_elm_lookup_hard>
+    0.00 :   3397fc: jmp    3392bc <je_sdallocx_default+0x56c>

@@ -43,7 +43,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         assert_equal [expr {$queued - 1}] [llength $res]
         r config set rdb-key-save-delay 0
         rv_wait_done
-        r debug hybrid-snapshot window-buckets 2048
+        r debug hybrid-snapshot window-buckets 512
         # the scenario was reached: the EXEC wrote buckets inside the thread's
         # window, and rewrote in place the keys it had emitted (the counters
         # outlive the save, which may end while the reply is parsed)
@@ -167,7 +167,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         assert {$complete}
         close $s
         rv_wait_done
-        r debug hybrid-snapshot window-buckets 2048
+        r debug hybrid-snapshot window-buckets 512
         r flushall
         # every fork-instant value is 200 'a': uncompressed, each appears literally in the stream
         set plain [regexp -all $val $data]

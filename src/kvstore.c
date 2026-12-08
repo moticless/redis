@@ -367,10 +367,10 @@ dict *kvstoreDictRetain(kvstore *kvs, int didx) {
 void kvstoreDictRelease(dict *d) {
     if (__atomic_sub_fetch(&dictMeta(d)->refcount, 1, __ATOMIC_ACQ_REL) != 0) return;
     /* A save releases its state before its reference. */
-    if (dictMeta(d)->snapshot_attached || dictMeta(d)->ext != NULL)
-        _serverPanic(__FILE__, __LINE__, "dict of slot %d freed with save state: attached=%d ext=%p ext_word=%llx size=%lu",
-                     dictMeta(d)->didx, dictMeta(d)->snapshot_attached, dictMeta(d)->ext,
-                     (unsigned long long)__atomic_load_n(&dictMeta(d)->ext_word, __ATOMIC_RELAXED),
+    if (dictMeta(d)->snapshot_attached || dictMeta(d)->snapshot_priv != NULL)
+        _serverPanic(__FILE__, __LINE__, "dict of slot %d freed with save state: attached=%d snapshot_priv=%p snapshot_state=%llx size=%lu",
+                     dictMeta(d)->didx, dictMeta(d)->snapshot_attached, dictMeta(d)->snapshot_priv,
+                     (unsigned long long)__atomic_load_n(&dictMeta(d)->snapshot_state, __ATOMIC_RELAXED),
                      dictSize(d));
     dictRelease(d);
 }

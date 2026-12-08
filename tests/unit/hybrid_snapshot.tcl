@@ -137,6 +137,23 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             assert_equal 6 [dict get $st class_fork]
         }
 
+        snap_arena_test {SNAP placement: the size cap is compared with the value's own bytes} {
+            r flushall
+            # a string goes by its length (the allocation is 5 KB for both)
+            r set s:in [string repeat x 4096]
+            r set s:out [string repeat x 4097]
+            set st [snap_placement]
+            assert_equal 1 [dict get $st class_nofork]
+            assert_equal 1 [dict get $st class_fork]
+            # APPEND leaves spare room: 3000 bytes in an allocation of about 6 KB stay in
+            r set s:app [string repeat x 1500]
+            r append s:app [string repeat y 1500]
+            assert_equal 2 [dict get [snap_placement] class_nofork]
+            r append s:app [string repeat y 1200]
+            assert_equal 2 [dict get [snap_placement] class_fork]
+            snap_assert_placement_clean
+        }
+
         snap_arena_test {SNAP placement: encoding conversions keep placement consistent} {
             populate_all_types
             # listpack -> hashtable (hash), intset -> listpack -> hashtable (set), listpack -> skiplist (zset)
@@ -287,7 +304,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             assert_equal 512 $size0   ;# buckets of 7 slots: 3584 keys at 1:1
             # far more adds than an expand needs, but short of the 4:1 that
             # DICT_RESIZE_AVOID waits for (8000 < 4 x 3584): the tables are in
-            # the DONTFORK arena, so the dict grows as with no child, into a
+            # the hybrid arena, so the dict grows as with no child, into a
             # new table 1 while the thread keeps reading table 0
             for {set i 0} {$i < 6000} {incr i} { r set grow:$i x }
             lassign [snap_main_tables] s0 k0 s1 k1
@@ -304,7 +321,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
                 fail "table did not finish resizing after the save"
             }
             assert_equal 8000 [r dbsize]
-            r debug hybrid-snapshot window-buckets 2048
+            r debug hybrid-snapshot window-buckets 512
             r flushall
         }
 
@@ -363,7 +380,7 @@ start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save ""
             snap_assert_grow_keys 6000 xy   ;# after the save
             r debug reload nosave
             assert_equal $ref [debug_digest]
-            r debug hybrid-snapshot window-buckets 2048
+            r debug hybrid-snapshot window-buckets 512
             r flushall
         }
 
@@ -981,7 +998,7 @@ proc snap_cow_run {nkeys valsize delay writer} {
 # request gets forkable memory and placement is off until restart: a save that
 # is running finishes as hybrid, later ones use the classic fork child.
 start_server {tags {"snapshot placement external:skip"} overrides {hybrid-snapshot yes save "" appendonly no}} {
-    snap_arena_test {SNAP arena full during a hybrid save: that save finishes as hybrid, later ones use the classic child} {
+    snap_arena_test {Hybrid arena full during a hybrid save: that save finishes as hybrid, later ones use the classic child} {
         r config set hybrid-snapshot-small-max-bytes 4096
         # Placed while the arena has room: strings, listpack hashes with and without field TTLs, sets, lists.
         r debug populate 20000 in:s 300
@@ -1270,7 +1287,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             assert {[hybsnap_stat hybrid_snapshot_save_window_pullbacks] >= $pullbacks}
             r debug reload nosave
             assert_equal $ref [debug_digest]
-            r debug hybrid-snapshot window-buckets 2048
+            r debug hybrid-snapshot window-buckets 512
             snap_assert_placement_clean
         }
 

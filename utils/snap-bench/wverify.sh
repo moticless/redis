@@ -4,10 +4,11 @@
 # Each iteration: populate, DEBUG DIGEST, BGSAVE, then max-rate writes (overwrite, delete, append, hash and list edits,
 # new keys) until the save ends; the dump is loaded into a second server and its digest compared.
 # Env CLUSTER=1: both servers are cluster nodes owning every slot (16384 small dicts).
+# Env EXTRA_SETUP: eval'd once both servers are up; STRESS_DIR: parent of the work dir (default /dev/shm).
 T=$1; NAME=$2; KEYS=$3; IT=$4; MODE=$5
 S=$T/src/redis-server; CLI=$T/src/redis-cli; C="$CLI -p 7700"; C2="$CLI -p 7701"; B=$T/src/redis-benchmark
 LC=4-7,12-15
-D=/dev/shm/wverify; mkdir -p $D; OUT=$HOME/wv-$NAME.txt; : > $OUT
+D=${STRESS_DIR:-/dev/shm}/wverify; mkdir -p $D; OUT=$HOME/wv-$NAME.txt; : > $OUT
 X1=; X2=
 if [ "${CLUSTER:-0}" = 1 ]; then X1="--cluster-enabled yes --cluster-bus-port-protected-mode no --cluster-config-file n1.conf"; X2="--cluster-enabled yes --cluster-bus-port-protected-mode no --cluster-config-file n2.conf"; fi
 $C shutdown nosave > /dev/null 2>&1; $C2 shutdown nosave > /dev/null 2>&1; sleep 1
@@ -20,6 +21,7 @@ if [ "${CLUSTER:-0}" = 1 ]; then
   $C cluster addslotsrange 0 16383 > /dev/null; $C2 cluster addslotsrange 0 16383 > /dev/null
   for i in $(seq 1 50); do $C cluster info | grep -q cluster_state:ok && $C2 cluster info | grep -q cluster_state:ok && break; sleep 0.2; done
 fi
+if [ -n "$EXTRA_SETUP" ]; then eval "$EXTRA_SETUP"; fi   # e.g. '$C debug hybrid-snapshot window-buckets 512'
 H=$((KEYS / 10))
 bad=0
 for i in $(seq 1 $IT); do

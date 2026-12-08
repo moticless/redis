@@ -1,0 +1,272 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 10K of event 'cycles'
+# Event count (approx.): 23415490836
+#
+# Children      Self  Symbol                                                IPC   [IPC Coverage]
+# ........  ........  ....................................................  ....................
+#
+    98.88%     0.05%  [.] aeMain                                            -      -            
+    98.88%     0.00%  [.] __libc_start_call_main                            -      -            
+    98.88%     0.00%  [.] _start                                            -      -            
+    98.88%     0.00%  [.] aeProcessEvents (inlined)                         -      -            
+    98.88%     0.00%  [.] main                                              -      -            
+    98.88%     0.00%  [.] __libc_start_main_impl (inlined)                  -      -            
+    94.27%     0.15%  [.] connSocketEventHandler                            -      -            
+    94.16%     0.00%  [.] callHandler (inlined)                             -      -            
+    94.12%     0.19%  [.] readQueryFromClient                               -      -            
+    89.87%     5.14%  [.] processInputBuffer                                -      -            
+    55.74%     0.00%  [.] processCommandAndResetClient (inlined)            -      -            
+    49.83%     1.81%  [.] processCommand                                    -      -            
+    45.88%     3.86%  [.] call                                              -      -            
+    32.81%     0.40%  [.] setCommand                                        -      -            
+    30.90%     0.51%  [.] setGenericCommand                                 -      -            
+    16.33%     9.37%  [.] prefetchCommands                                  -      -            
+    14.92%     0.62%  [.] setKeyByLink                                      -      -            
+    14.15%     0.00%  [.] dictPrefetcherRun (inlined)                       -      -            
+    13.81%     0.00%  [.] dbSetValue (inlined)                              -      -            
+    13.78%     0.00%  [.] lookupKeyWriteWithLink (inlined)                  -      -            
+    13.76%     0.30%  [.] lookupKey.constprop.1                             -      -            
+    13.19%     0.96%  [.] dbFindByLink                                      -      -            
+    12.80%     0.00%  [.] kvstoreDictFindLink (inlined)                     -      -            
+    12.49%     0.00%  [.] dictFindLink (inlined)                            -      -            
+    12.12%     0.00%  [.] processMultibulkBuffer (inlined)                  -      -            
+    11.21%     0.00%  [.] dictFindLinkInternal (inlined)                    -      -            
+    10.90%     0.00%  [.] findBucketForKey (inlined)                        -      -            
+    10.37%     0.00%  [.] bucketFindKey (inlined)                           -      -            
+     9.63%     0.86%  [.] dictSdsCompareKV                                  -      -            
+     8.59%     8.54%  [.] __memcmp_evex_movbe                               -      -            
+     8.29%     0.00%  [.] dictPrefetchAdvance (inlined)                     -      -            
+     8.11%     0.00%  [.] 0xffffffffb0c00130                                -      -            
+     8.03%     0.00%  [.] 0xffffffffb0a078cf                                -      -            
+     6.61%     1.06%  [.] createStringObject                                -      -            
+     5.49%     1.94%  [.] dictPrefetchNext                                  -      -            
+     5.24%     5.21%  [.] getMonotonicUs_x86                                -      -            
+     5.11%     0.00%  [.] hybsnapEnsureValueArena (inlined)                 -      -            
+     5.06%     0.82%  [.] _hybsnapEnsureValueArena                          -      -            
+     4.99%     0.00%  [.] commandProcessed (inlined)                        -      -            
+     4.94%     0.00%  [.] commandProcessed (inlined)                        -      -            
+     4.80%     0.00%  [.] prepareForNextCommand (inlined)                   -      -            
+     4.77%     0.00%  [.] decrRefCount (inlined)                            -      -            
+     4.75%     0.00%  [.] resetClientInternal (inlined)                     -      -            
+     4.27%     0.00%  [.] hybsnapSdsMove (inlined)                          -      -            
+     4.26%     0.00%  [.] freeClientPendingCommands (inlined)               -      -            
+     4.12%     0.01%  [.] beforeSleep                                       -      -            
+     4.11%     0.00%  [.] __GI___libc_read (inlined)                        -      -            
+     4.07%     0.03%  [.] handleClientsWithPendingWrites                    -      -            
+     4.06%     0.01%  [.] connSocketRead                                    -      -            
+     4.05%     0.00%  [.] read (inlined)                                    -      -            
+     4.05%     0.00%  [.] clientConnRead (inlined)                          -      -            
+     4.05%     0.00%  [.] connRead (inlined)                                -      -            
+     4.04%     0.07%  [.] writeToClient                                     -      -            
+     3.96%     0.00%  [.] 0xffffffffaf807080                                -      -            
+     3.96%     0.00%  [.] 0xffffffffafcd9ce9                                -      -            
+     3.94%     0.00%  [.] _writeToClientNonSlave (inlined)                  -      -            
+     3.92%     0.02%  [.] __GI___libc_write                                 -      -            
+     3.92%     0.00%  [.] connSocketWrite                                   -      -            
+     3.92%     0.00%  [.] connWrite (inlined)                               -      -            
+     3.82%     0.00%  [.] 0xffffffffaf80550e                                -      -            
+     3.82%     0.00%  [.] 0xffffffffafcd9e79                                -      -            
+     3.81%     0.00%  [.] 0xffffffffafcd9c89                                -      -            
+     3.73%     0.00%  [.] 0xffffffffafcd8e5e                                -      -            
+     3.73%     0.00%  [.] 0xffffffffb06ae95f                                -      -            
+     3.72%     0.00%  [.] 0xffffffffafcd9e19                                -      -            
+     3.62%     0.00%  [.] 0xffffffffb06ae896                                -      -            
+     3.62%     0.00%  [.] 0xffffffffb0808ce2                                -      -            
+     3.61%     0.00%  [k] 0xffffffffafcd9950                                -      -            
+     3.58%     0.00%  [.] reclaimPendingCommand (inlined)                   -      -            
+     3.56%     0.00%  [.] 0xffffffffb07c1b14                                -      -            
+     3.55%     0.00%  [.] 0xffffffffb06af2bd                                -      -            
+     3.55%     0.00%  [.] 0xffffffffb0808c42                                -      -            
+     3.54%     0.00%  [.] __rdtsc (inlined)                                 -      -            
+     3.48%     0.00%  [.] 0xffffffffb07bf77c                                -      -            
+     3.44%     0.37%  [.] hybsnapSdsCopy                                    -      -            
+     3.35%     0.69%  [.] preprocessCommand                                 -      -            
+     3.11%     0.00%  [.] createRawStringObject (inlined)                   -      -            
+     3.06%     0.00%  [.] 0xffffffffb07c086a                                -      -            
+     3.05%     0.00%  [.] 0xffffffffb06cce67                                -      -            
+     3.00%     2.81%  [.] zmalloc_usable                                    -      -            
+     2.95%     0.00%  [.] 0xffffffffb06ccc94                                -      -            
+     2.81%     0.00%  [.] createEmbeddedStringObject (inlined)              -      -            
+     2.77%     2.77%  [.] resetClientInternal.lto_priv.0                    -      -            
+     2.76%     2.76%  [k] 0xffffffffb099088a                                -      -            
+     2.72%     0.00%  [.] 0xffffffffb07d9a37                                -      -            
+     2.72%     0.00%  [.] 0xffffffffb07be1c3                                -      -            
+     2.72%     0.00%  [.] 0xffffffffb07bf394                                -      -            
+     2.69%     0.00%  [.] 0xffffffffb06ccaa8                                -      -            
+     2.68%     0.00%  [.] decrRefCount (inlined)                            -      -            
+     2.63%     2.63%  [.] kvGetKey.lto_priv.0                               -      -            
+     2.63%     0.00%  [.] kvGetKey (inlined)                                -      -            
+     2.61%     1.84%  [.] sdsnewplacement                                   -      -            
+     2.56%     0.00%  [.] kvobjGetKey (inlined)                             -      -            
+     2.46%     0.00%  [.] 0xffffffffb07d93df                                -      -            
+     2.45%     0.00%  [.] freeStringObject (inlined)                        -      -            
+     2.32%     2.32%  [.] decrRefCount.part.0                               -      -            
+     2.31%     0.00%  [.] 0xffffffffb07ada85                                -      -            
+     2.31%     0.00%  [.] 0xffffffffb07d7976                                -      -            
+     2.28%     0.00%  [.] 0xffffffffb07ad581                                -      -            
+     2.28%     0.00%  [.] 0xffffffffb07ad723                                -      -            
+     2.25%     0.00%  [.] 0xffffffffb07abdf9                                -      -            
+     2.25%     0.00%  [.] 0xffffffffb07abf5b                                -      -            
+     2.23%     0.00%  [.] 0xffffffffb07abcf6                                -      -            
+     2.22%     0.30%  [.] _sdsnewlen.constprop.0                            -      -            
+     2.22%     0.00%  [.] ztrymalloc_usable_internal (inlined)              -      -            
+     2.22%     0.00%  [.] 0xffffffffb07aa573                                -      -            
+     2.22%     0.00%  [.] 0xffffffffb07aaf3a                                -      -            
+     2.19%     2.19%  [.] dbSetValue.lto_priv.0                             -      -            
+     2.19%     0.00%  [.] sdsnewlen (inlined)                               -      -            
+     2.15%     2.15%  [.] findBucketForKey.lto_priv.0                       -      -            
+     2.12%     0.00%  [.] 0xffffffffaf90ab15                                -      -            
+     2.06%     0.00%  [.] 0xffffffffb06e942b                                -      -            
+     2.05%     0.00%  [.] 0xffffffffaf90aeb8                                -      -            
+     2.04%     0.01%  [.] 0xffffffffaf90a811                                -      -            
+     2.04%     0.00%  [.] dictStoredKey2Key (inlined)                       -      -            
+     2.03%     1.96%  [.] je_sdallocx_default                               -      -            
+     2.03%     0.00%  [.] 0xffffffffb0a29020                                -      -            
+     1.99%     0.00%  [.] hybridArenaTryAlloc (inlined)                     -      -            
+     1.99%     0.00%  [.] zmalloc_hybrid_usable (inlined)                   -      -            
+     1.99%     0.00%  [.] zmalloc_hybrid_usable_slow (inlined)              -      -            
+     1.99%     0.00%  [.] imalloc_fastpath (inlined)                        -      -            
+     1.99%     0.00%  [.] je_malloc_internal (inlined)                      -      -            
+     1.99%     0.00%  [.] je_malloc_with_usize (inlined)                    -      -            
+     1.91%     0.00%  [.] afterCommandEx (inlined)                          -      -            
+     1.79%     0.00%  [.] 0xffffffffb06ec3a0                                -      -            
+     1.79%     0.00%  [.] 0xffffffffb06ec95a                                -      -            
+     1.75%     0.00%  [.] 0xffffffffb06eb5d1                                -      -            
+     1.75%     0.00%  [.] 0xffffffffb06eb635                                -      -            
+     1.75%     0.00%  [.] 0xffffffffb06eb86e                                -      -            
+     1.72%     0.00%  [.] 0xffffffffb07a6a7c                                -      -            
+     1.72%     0.00%  [.] 0xffffffffb07a700f                                -      -            
+     1.70%     0.00%  [.] 0xffffffffb07a69d2                                -      -            
+     1.69%     0.00%  [.] 0xffffffffb07a677c                                -      -            
+     1.68%     0.00%  [.] isCommandReusable (inlined)                       -      -            
+     1.58%     0.00%  [.] sdslen (inlined)                                  -      -            
+     1.55%     0.00%  [.] dictCompareKeys (inlined)                         -      -            
+     1.55%     1.54%  [.] siphash                                           -      -            
+     1.51%     0.00%  [.] zfree_with_size (inlined)                         -      -            
+     1.50%     1.49%  [.] __strcasecmp_l_evex                               -      -            
+     1.40%     1.39%  [.] je_mallocx                                        -      -            
+     1.35%     0.00%  [.] 0xffffffffb07e6401                                -      -            
+     1.35%     0.00%  [.] 0xffffffffb07e3569                                -      -            
+     1.35%     1.35%  [.] zfree                                             -      -            
+     1.33%     0.00%  [.] postExecutionUnitOperationsEx (inlined)           -      -            
+     1.32%     0.00%  [.] isfree (inlined)                                  -      -            
+     1.30%     0.00%  [.] free_fastpath (inlined)                           -      -            
+     1.30%     0.00%  [.] je_sdallocx (inlined)                             -      -            
+     1.28%     0.00%  [.] tryObjectEncoding (inlined)                       -      -            
+     1.28%     0.33%  [.] dictPrefetcherReset                               -      -            
+     1.25%     0.91%  [.] tryObjectEncodingEx                               -      -            
+     1.22%     0.00%  [.] dictPrefetchInit (inlined)                        -      -            
+     1.15%     1.15%  [.] sdsfree                                           -      -            
+     1.12%     0.00%  [.] imalloc (inlined)                                 -      -            
+     1.05%     0.00%  [.] findHashMatches (inlined)                         -      -            
+     1.05%     0.00%  [.] extractKeysAndSlot (inlined)                      -      -            
+     1.05%     0.00%  [.] dictGetHash (inlined)                             -      -            
+     1.04%     0.00%  [.] string2ll (inlined)                               -      -            
+     1.03%     0.00%  [.] dictGetHash (inlined)                             -      -            
+     1.03%     0.00%  [.] cache_bin_alloc_easy (inlined)                    -      -            
+     1.03%     0.00%  [.] cache_bin_alloc_impl (inlined)                    -      -            
+     0.97%     0.00%  [.] ACLCheckAllPerm (inlined)                         -      -            
+     0.96%     0.00%  [.] imalloc_body (inlined)                            -      -            
+     0.93%     0.00%  [.] free_fastpath (inlined)                           -      -            
+     0.93%     0.00%  [.] je_free_internal (inlined)                        -      -            
+     0.93%     0.00%  [.] je_free_with_usize (inlined)                      -      -            
+     0.92%     0.00%  [.] createObject (inlined)                            -      -            
+     0.91%     0.00%  [.] zfree_with_size (inlined)                         -      -            
+     0.89%     0.00%  [.] arena_sdalloc (inlined)                           -      -            
+     0.89%     0.00%  [.] isdalloct (inlined)                               -      -            
+     0.86%     0.00%  [.] updateKeysizesHist (inlined)                      -      -            
+     0.85%     0.84%  [.] ACLCheckAllUserCommandPerm                        -      -            
+     0.85%     0.80%  [.] addReply                                          -      -            
+     0.84%     0.00%  [.] updateCommandLatencyHistogram (inlined)           -      -            
+     0.83%     0.00%  [.] __memcpy_avx512_unaligned_erms (inlined)          -      -            
+     0.82%     0.00%  [.] updateClientMemUsageAndBucketInternal (inlined)   -      -            
+     0.82%     0.00%  [.] updateClientMemUsageAndBucket (inlined)           -      -            
+     0.82%     0.82%  [.] __memmove_avx512_unaligned_erms                   -      -            
+     0.81%     0.81%  [.] hdr_record_value                                  -      -            
+     0.81%     0.80%  [.] __memchr_evex                                     -      -            
+     0.80%     0.79%  [.] zmalloc                                           -      -            
+     0.80%     0.00%  [.] string2ll (inlined)                               -      -            
+     0.79%     0.79%  [.] lpStringToInt64.part.0                            -      -            
+     0.78%     0.00%  [.] memcpy (inlined)                                  -      -            
+     0.77%     0.00%  [.] imalloc_no_sample (inlined)                       -      -            
+     0.77%     0.00%  [.] record_value_counted (inlined)                    -      -            
+     0.77%     0.77%  [.] kvsUpdateHistogram                                -      -            
+     0.75%     0.00%  [.] 0xffffffffb07d09e2                                -      -            
+     0.69%     0.00%  [.] counts_inc_normalised (inlined)                   -      -            
+     0.69%     0.00%  [.] ztrymalloc_usable_internal (inlined)              -      -            
+     0.68%     0.00%  [.] findHashMatches (inlined)                         -      -            
+     0.67%     0.67%  [.] firePostExecutionUnitJobs                         -      -            
+     0.65%     0.00%  [.] sdslen (inlined)                                  -      -            
+     0.65%     0.00%  [.] cache_bin_dalloc_easy (inlined)                   -      -            
+     0.64%     0.00%  [.] popPendingCommandFromHead (inlined)               -      -            
+     0.63%     0.00%  [.] imalloc_fastpath (inlined)                        -      -            
+     0.63%     0.00%  [.] je_malloc_internal (inlined)                      -      -            
+     0.63%     0.00%  [.] je_malloc_with_usize (inlined)                    -      -            
+     0.62%     0.00%  [.] dictStoredKey2Key (inlined)                       -      -            
+     0.62%     0.00%  [.] 0xffffffffb06b635d                                -      -            
+     0.60%     0.00%  [.] 0xffffffffaf98a10e                                -      -            
+     0.60%     0.00%  [.] free_fastpath (inlined)                           -      -            
+     0.60%     0.00%  [.] je_sdallocx (inlined)                             -      -            
+     0.59%     0.00%  [.] sdslen (inlined)                                  -      -            
+     0.58%     0.58%  [.] stringObjectLen                                   -      -            
+     0.58%     0.00%  [.] _addReplyToBufferOrList (inlined)                 -      -            
+     0.58%     0.58%  [.] getCommandFlags                                   -      -            
+     0.57%     0.57%  [.] afterCommandEx.lto_priv.0                         -      -            
+     0.56%     0.39%  [.] moduleNotifyKeyUnlink                             -      -            
+     0.54%     0.54%  [.] __strchr_evex                                     -      -            
+     0.53%     0.00%  [.] 0xffffffffb0c00f4b                                -      -            
+     0.51%     0.00%  [.] 0xffffffffb07d19c8                                -      -            
+     0.51%     0.00%  [.] keyModified (inlined)                             -      -            
+     0.50%     0.00%  [.] 0xffffffffaf9843f6                                -      -            
+     0.49%     0.49%  [.] dictFindLinkInternal.lto_priv.0                   -      -            
+     0.48%     0.00%  [.] tcache_dalloc_small (inlined)                     -      -            
+     0.48%     0.00%  [.] _addReplySegmentsToBufferOrList (inlined)         -      -            
+     0.47%     0.47%  [.] addCommandToBatch                                 -      -            
+     0.47%     0.00%  [.] 0xffffffffaf8a980b                                -      -            
+     0.46%     0.00%  [.] arena_malloc (inlined)                            -      -            
+     0.46%     0.00%  [.] iallocztm (inlined)                               -      -            
+     0.46%     0.00%  [.] sdslen (inlined)                                  -      -            
+     0.45%     0.00%  [.] tcache_alloc_small (inlined)                      -      -            
+     0.45%     0.00%  [.] cache_bin_dalloc_easy (inlined)                   -      -            
+     0.45%     0.00%  [.] 0xffffffffb0a0e81b                                -      -            
+     0.45%     0.20%  [.] alsoPropagateEx                                   -      -            
+     0.45%     0.45%  [.] notifyKeyspaceEventImpl.lto_priv.0                -      -            
+     0.45%     0.00%  [.] notifyKeyspaceEventImpl (inlined)                 -      -            
+     0.44%     0.00%  [.] updateCachedTime (inlined)                        -      -            
+     0.44%     0.44%  [.] getKeysFromCommandWithSpecs                       -      -            
+     0.44%     0.00%  [.] cache_bin_alloc (inlined)                         -      -            
+     0.44%     0.00%  [.] cache_bin_alloc_impl (inlined)                    -      -            
+     0.42%     0.00%  [.] _addReplyPayloadToBuffer (inlined)                -      -            
+     0.41%     0.41%  [.] updateClientMemUsageAndBucketInternal.lto_priv.0  -      -            
+     0.41%     0.00%  [.] ustime (inlined)                                  -      -            
+     0.40%     0.00%  [.] te_event_advance (inlined)                        -      -            
+     0.40%     0.00%  [.] thread_dalloc_event (inlined)                     -      -            
+     0.39%     0.38%  [.] updateClientWatchPubsubMemoryUsage                -      -            
+     0.38%     0.00%  [.] 0xffffffffaf9ff3ef                                -      -            
+     0.38%     0.00%  [.] 0xffffffffafa002e6                                -      -            
+     0.38%     0.00%  [.] sdslen (inlined)                                  -      -            
+     0.37%     0.37%  [.] dictSdsHash                                       -      -            
+     0.36%     0.36%  [.] hotkeyStatsUpdateCurrentCmd                       -      -            
+     0.35%     0.34%  [.] moduleCallCommandFilters                          -      -            
+     0.35%     0.00%  [.] trimStringObjectIfNeeded (inlined)                -      -            
+     0.35%     0.00%  [.] cache_bin_alloc_easy (inlined)                    -      -            
+     0.35%     0.00%  [.] cache_bin_alloc_impl (inlined)                    -      -            
+     0.34%     0.22%  [.] setGetKeys                                        -      -            
+     0.34%     0.00%  [.] trimStringObjectIfNeeded (inlined)                -      -            
+     0.33%     0.00%  [.] te_ctx_current_bytes_get (inlined)                -      -            
+     0.33%     0.00%  [.] update_zmalloc_stat_alloc (inlined)               -      -            
+     0.33%     0.33%  [.] trimStringObjectIfNeeded.part.0                   -      -            
+     0.33%     0.00%  [.] memcpy (inlined)                                  -      -            
+     0.33%     0.00%  [.] 0xffffffffafa16998                                -      -            
+     0.33%     0.00%  [.] 0xffffffffafa17308                                -      -            
+     0.32%     0.00%  [.] 0xffffffffb07d15cf                                -      -            
+     0.30%     0.00%  [.] hybsnapEncodingIsNoforkClass (inlined)            -      -            
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

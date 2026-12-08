@@ -3,11 +3,11 @@
 # Max-rate pipelined SETs over an existing keyspace while BGSAVE runs in a loop; one line of
 # window counters per save in ~/ws-<name>.txt. Env: SERVER_CPUS, LOAD_CPUS, CLIENTS,
 # EXTRA_SETUP (eval'd once the server is up), EXTRA_POPULATE (eval'd after the populate), EXTRA_LOAD (eval'd in
-# the background with the load).
+# the background with the load), STRESS_DIR (parent of the work dir, default /dev/shm).
 T=$1; NAME=$2; KEYS=$3; SAVES=$4; PIPE=$5; VAL=$6; shift 6
 S=$T/src/redis-server; CLI=$T/src/redis-cli; C="$CLI -p 7700"; B=$T/src/redis-benchmark
 SERVER_CPUS=${SERVER_CPUS:-0-3,8-11}; LOAD_CPUS=${LOAD_CPUS:-4-7,12-15}
-D=/dev/shm/waitstress; mkdir -p $D; OUT=$HOME/ws-$NAME.txt; : > $OUT
+D=${STRESS_DIR:-/dev/shm}/waitstress; mkdir -p $D; OUT=$HOME/ws-$NAME.txt; : > $OUT
 $C shutdown nosave > /dev/null 2>&1; sleep 1
 taskset -c $SERVER_CPUS $S --port 7700 --bind 127.0.0.1 --save "" --appendonly no --daemonize yes --dir $D \
   --dbfilename $NAME.rdb --logfile $D/$NAME.log --enable-debug-command yes --latency-monitor-threshold 1 \

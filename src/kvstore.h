@@ -124,18 +124,22 @@ typedef struct kvstoreType {
 typedef struct {
     listNode *rehashing_node;   /* list node in rehashing list */
 
-    /* Snapshot (hybrid snapshot; 0 / NULL outside a save). ext_word and ext are
-     * the extension slot, owned by whatever extends the store's dicts (today the
-     * save's per-dict state, hybrid_snapshot.c): the store never reads them, the
-     * extension stamps the word and allocates and frees the state, with __atomic
-     * builtins where two threads meet. */
-    uint64_t ext_word;
-    void *ext;
+    /* Snapshot (hybrid snapshot; NULL / 0 outside a save). snapshot_priv and
+     * snapshot_state belong to the snapshot code (the save's per-dict state,
+     * hybrid_snapshot.c): the store does not interpret them, the snapshot code
+     * stamps the state and allocates and frees what snapshot_priv points to,
+     * with __atomic builtins where two threads meet. */
+    void *snapshot_priv;
+    uint32_t snapshot_state;
 
-    /* Dict identity and lifetime (set for every dict of the store). */
-    int didx;                   /* the dict's index in its kvstore (for the snapshot hooks) */
-    int snapshot_attached;      /* attached to the running save: its accesses take the 'enter' and 'prepare' hooks (main thread) */
-    int refcount;               /* holders: the owning store, a running save; atomic */
+    /* Dict identity and lifetime (set for every dict of the store). Narrow
+     * types, packed with snapshot_state into 8 bytes: the struct is 24 bytes,
+     * so a dict with its metadata fits a 96 byte allocation (128 with the
+     * server's per-slot stats). Not bit-fields: snapshot_state and refcount
+     * are atomic. */
+    uint16_t didx;              /* the dict's index in its kvstore (for the snapshot hooks); a store has at most 2^16 dicts */
+    uint8_t snapshot_attached;  /* attached to the running save: its accesses take the 'enter' and 'prepare' hooks (main thread) */
+    uint8_t refcount;           /* holders: the owning store, a running save; atomic */
 } kvstoreDictMetaBase;
 
 #define KVSTORE_ALLOCATE_DICTS_ON_DEMAND (1<<0)

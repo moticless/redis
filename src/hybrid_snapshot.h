@@ -9,17 +9,27 @@
  *
  * HYBRID SNAPSHOT
  * ---------------
- * A fork-based save (`hybrid-snapshot`; BGSAVE, full sync, AOF rewrite, slot
- * migration) that keeps most of the keyspace out of the child. Small values
- * held in one allocation, the kvobj headers and the kvstore live in a jemalloc
- * arena marked MADV_DONTFORK (the hybrid arena). A scan thread of the parent
- * reads the keyspace in a fixed bucket order, serializes the small (NOFORK)
- * values itself and sends the child a header copy of each big (FORK) key; the
- * child serializes those from its own fork-instant memory and writes the output.
+ * To reduce copy-on-write during a fork-based save (BGSAVE, full sync, AOF
+ * rewrite, slot migration), the hybrid snapshot feature (`hybrid-snapshot`)
+ * maintains two distinct jemalloc arenas. The hybrid arena is marked
+ * MADV_DONTFORK, so the child never maps it; it holds the kvstore, the kvobj
+ * headers and the small values held in one allocation (NOFORK). The default
+ * arena is forked as usual and holds the rest, including the big values (FORK).
  *
- * The thread publishes lo (every bucket position below it is read) and never
- * reads at or past hi, which the main thread caps W buckets past lo while a
- * write section is open. The zone of the bucket a command writes decides how:
+ * During a hybrid snapshot the keyspace dict being scanned has its rehashing
+ * and auto-resize paused, so its bucket positions are stable. A scan thread of
+ * the parent runs in the background and reads the buckets in a fixed order: it
+ * serializes the NOFORK values itself and sends the child a header copy of
+ * each FORK key; the child serializes those from its own fork-instant memory
+ * and writes the output. Before the main thread writes a key the scan has not
+ * reached, it emits the key itself (serialized, or as a header copy) and the
+ * thread forwards it to the child.
+ *
+ * The two threads synchronize through a sliding window of bucket positions,
+ * [lo, hi). The thread publishes lo (every bucket position below it is read)
+ * and never reads at or past hi, which the main thread caps W buckets past lo
+ * while a write section is open. The zone of the bucket a command writes
+ * decides how:
  *   behind  below lo      in place.
  *   inside  in [lo, hi)   the main thread lowers hi to the bucket, or waits
  *                         until the thread has read it or given it up (see
@@ -31,11 +41,18 @@
  *
  * A WRITE INSIDE THE WINDOW
  * -------------------------
- * The two threads meet on three atomic words, without a lock. Besides lo, the
- * thread publishes cur, the last bucket it announced: it reads a bucket only
- * after storing cur at or past it and then loading hi, and it loads hi again
- * before every bucket. The main thread, to write bucket p in [lo, hi), stores
- * hi = p and then loads cur:
+ * Here p is the position of the bucket a command writes. A position is one
+ * integer that packs the dict's ordinal in the scan order, the table (0, or 1
+ * while rehashing) and the bucket index, so integer order is scan order (lo,
+ * hi and cur are positions too).
+ *
+ * The two threads meet on three atomic words, without a lock. lo tells what
+ * the thread has finished, not what it is on: lo == p holds both while the
+ * thread reads p and while it is blocked before p. So the thread also
+ * publishes cur, the last bucket it announced: it reads a bucket only after
+ * storing cur at or past it and then loading hi, and it loads hi again before
+ * every bucket. The main thread, to write bucket p in [lo, hi), stores hi = p
+ * and then loads cur:
  *   cur < p    p is not announced, and the thread's next announcement sees
  *              hi = p and stays below it: p is ahead, no wait (a pullback).
  *   cur >= p   p is announced. The main thread spins (CPU pause, then
@@ -50,8 +67,7 @@
  * small values, each at most hybrid-snapshot-small-max-bytes, and a header
  * copy per big key. That bounds the work, not the time: the thread can be
  * descheduled inside a bucket.
- * Code: hybsnapWindowYield (main thread), hybsnapScanReach and
- * hybsnapScanHiPulledBack (scan thread).
+ * (main thread: hybsnapWindowYield, hybsnapScanReach. Scan thread: hybsnapScanHiPulledBack)
  *
  * rdbSaveBackground(), rdbSaveToSlavesSockets(), rewriteAppendOnlyFileBackground():
  * Ask hybsnapSaveEligible() and, on yes, call one of the hybsnapStart*() functions

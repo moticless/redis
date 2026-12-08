@@ -17,81 +17,72 @@ duplicated, and a 50-byte SET dirties a full page, as does the hash-table bucket
 it. Under write traffic a save can come close to doubling resident memory, and operators size
 for it.
 
-**The fork stall.** `fork()` copies the page tables, roughly 2 MB per gigabyte of resident
-memory, with the event loop stopped. The pause lands on whichever command was in flight. The
-dataset keeps growing, and so does the pause.
+**The fork stall.** `fork()` copies the page tables, which grow in step with resident memory,
+and the event loop is stopped while it does. The pause lands on whichever command was in flight.
+The dataset keeps growing, and so does the pause.
 
-## 2. The alternative: forkless, and what it costs
+## 2. The alternative: avoiding fork, and what it costs
 
-The obvious escape is to not fork at all: walk the keyspace, serialize each key, and
-make sure a key about to be modified is serialized first. Valkey recently landed a forkless
-BGSAVE on this idea, and when values are small the headline is real: a save under writes adds almost
-no memory, where a fork-based save adds a large share of the dataset.
+The obvious escape is to not fork at all: walk the keyspace inside the server process itself,
+serialize each key, and make sure a key about to be modified is serialized first. Valkey recently
+landed a forkless BGSAVE on this idea, and when values are small the headline is real: a save
+under writes adds almost no memory, where a fork-based save adds a large share of the dataset.
 
 But once the kernel stops doing the snapshotting, every guarantee it gave for free has to be
-re-earned in user space:
+re-earned in user space, and this time the bill is paid mostly in waiting.
 
-- **Stalled writes behind large keys**: Serializing a large value can take seconds or more, 
-  blocking both writers to that key and clients waiting for other keys queued behind it. One   
-  large key will therefore delay every write that follows and depends on the snapshot thread’s 
-  progress, reducing the server’s ability to keep up with incoming writes.
-- **Blocked writes even to small collections**: Valkey’s cloning shortcut covers only eligible 
-  strings whose combined key and value size is at most 512 bytes, within a 1 MB pool. Writes 
-  to other values still pending serialization can block—even small hashes, lists, and sets.
-- **Write latency tied to slow disks and replicas**: Anything that stalls the save thread also 
-  stalls writers waiting behind it: disk writes or incremental syncing on slow storage, or a 
-  replica that stops reading during full sync, potentially until repl-timeout. A fork child 
-  encounters the same output delays without making writers wait for it to release their keys.
-- **Entire transactions held up by pending keys**: Before executing MULTI/EXEC, Valkey checks 
-  the transaction’s write keys and may block the client until the required serialization completes. 
-  A dependency on one large or delayed key holds up the whole transaction.
-- **Server-wide stalls during scripts**: If a running script writes a key that still requires 
-  serialization—for example, an undeclared key or one accessed after switching databases—Valkey 
-  may synchronously wait on the main thread until the snapshot thread releases it. 
-  Unrelated clients cannot execute commands during that wait.
-- **Less command capacity and longer saves**: Scanning the keyspace, copying values before writes, 
-  feeding the background thread, and managing blocked clients consume CPU on the 
-  same thread that serves application requests. That coordination adds overhead and can increase 
-  both write latency and save duration.
-- **Module changes required to avoid falling back to fork**: Module value serializers run on the 
-  background thread while other module commands continue executing, so they must be thread-safe. 
-  Modules must also handle write-mode key opens returning NULL when the saver holds a key. 
-  Every loaded module must opt in; one that has not sends saves back to fork().
-- **Large module indexes can defeat forkless saving**: Auxiliary module data is serialized on the 
-  main thread before keyspace serialization begins. Large indexes saved through these callbacks 
-  can therefore cause prolonged server pauses. The forkless contract requires auxiliary output to 
-  stay small; moving per-key serializers to a background thread does not solve this problem.
+A write to a key the snapshot has not reached must wait until that key is serialized. For a large
+value that can take seconds, and every write queued behind it waits too. Valkey copies short
+strings out of the way instead, but only those: a write to a small hash, list or set can still
+block. A MULTI/EXEC transaction waits for every key it writes, and a script that writes an
+undeclared key can make the main thread itself wait, and every client with it. Whatever slows the
+save thread, a slow disk or a replica that stops reading during a full sync, now slows writers
+too; a fork child meets the same delays, but nobody is waiting on it.
 
-Most of the bullets follow from the decision to snapshot inside the live address space, 
-not from the rough edges of a first release.
+The coordination also costs CPU on the thread that serves commands, so the server has less
+capacity and the save takes longer. And modules have to change: thread-safe value serializers,
+handling a NULL from a write-mode key open while the saver holds the key, and an opt-in from
+every loaded module, or the save falls back to `fork()`. Even then a large module index is
+serialized on the main thread before the keyspace walk starts, pausing the server for as long as
+that takes; the forkless contract only asks that such auxiliary data stay small.
+
+Most of this follows from the decision to snapshot inside the live address space, not from the
+rough edges of a first release.
 
 ## 3. Hybrid snapshot: cut where the data already wants to be cut
 
-Forkless is the right answer for small values and the wrong one for big ones, and a typical
-dataset has both: millions of small keys and a handful of big, busy ones. There is a third
-option: keep `fork()` for exactly the values it is good at, and keep it away from everything else.
+A typical Redis database holds a few very big values and millions of small ones: sessions,
+counters, cached objects. Each kind is easy for one mechanism and hard for the other. A big value
+can take seconds or more to serialize, but `fork()` snapshots it without making any writer wait. A
+small one costs `fork()` a whole copied page for a write of a few bytes, but it is cheap to
+serialize atomically.
 
-The *bytes* of a Redis process are dominated by a few big values; the *pages* are dominated by
-millions of tiny things: key headers, short strings, listpacks, dict entries, hash-table buckets.
-Those are also exactly the things that are cheap to serialize atomically: a listpack is one
-allocation, and serializing it is one `memcpy`. The hybrid splits the dataset along that line:
+Why choose? There is a **third option**: keep `fork()` for the big values, where it is good, and
+keep it away from everything else. The hybrid splits the dataset along that line, into two
+jemalloc arenas. The **small** class is every key header and every single-allocation value up to a
+size cap (4 KB by default): strings, and the listpack or intset encodings of lists, sets, zsets
+and hashes. It lives in a dedicated arena, the *hybrid arena*, which is marked `MADV_DONTFORK` so
+the kernel never maps it into the child, and a scan thread in the parent serializes it. The
+**big** class is everything else: hash tables, skiplists, quicklists, streams, module types,
+anything above the cap. It stays in the normal arena, and the forked child serializes it exactly
+as today, from its copy-on-write snapshot. The child is still the single writer of the output: the
+scan thread sends it the small values already encoded, and for each big key a copy of the key's
+header (the key name and a pointer to the value), which the child follows into its own snapshot.
+The result is an ordinary RDB file.
 
-- **Small.** Every key header, the keyspace hash tables, and every single-allocation value up to
-  a size cap (4 KB by default): strings, and the listpack or intset encodings of lists, sets,
-  zsets and hashes. They live in a dedicated jemalloc arena marked `MADV_DONTFORK`: the kernel
-  does not map them into the child at all, and a scan thread in the parent serializes them.
-- **Big.** Everything else: hash tables, skiplists, quicklists, streams, module types, anything
-  above the cap. They stay in the normal arena and the forked child serializes them exactly as
-  today, from its copy-on-write snapshot.
+The hybrid arena also holds the keyspace hash tables themselves, so the whole index of keys stays
+out of the child (section 5). What qualifies a value for the arena is its encoding: a single
+allocation that can be serialized atomically. Redis already switches encoding at a size threshold,
+a hash is a listpack until it grows and then a hash table, and the hybrid line follows that
+switch, so no encoding had to change. That also makes the transition gradual: whenever a type
+gains a snapshot-friendly encoding, it moves to the arena side and its copy-on-write goes to zero.
 
-The child is still the single writer of the output. The scan thread sends it buffers of
-pre-encoded small records on one pipe; for a big key it sends a copy of the key's header on a
-second pipe, and the child follows the value pointer into its own snapshot. The output is an
-ordinary RDB file.
+## 4. Consistency without blocked clients
 
-**Consistency without blocked clients.** The scan thread walks the hash tables bucket by bucket
-and publishes the window of buckets it is reading. What a write does depends on where its bucket
-is:
+The big values are frozen for the child by copy-on-write. The small ones are not: they sit in
+memory the parent keeps writing while the scan thread is still reading it. So the scan thread
+walks the hash tables bucket by bucket and publishes the window of buckets it is reading, and what
+a write does depends on where its bucket is:
 
 - **Behind the window:** already saved. Just a write.
 - **Ahead of it:** the main thread first serializes that one key (a bounded memcpy, or a header
@@ -109,7 +100,7 @@ allocator slack: about 1% more memory on our 4 GB datasets.
 
 ![One hybrid save in flight](../../docs/images/hybrid-snapshot-flow.png)
 
-*Figure 1. One hybrid save in flight. Blue memory is the DONTFORK arena, never mapped in the
+*Figure 1. One hybrid save in flight. Blue memory is the hybrid arena, never mapped in the
 child; pink is forkable. Behind the window writes go in place. Inside it the scan reads the
 fork-instant keys: small values are serialized by the scan thread onto the small pipe, big values
 travel as header copies on the big pipe and the child serializes them from its own snapshot.
@@ -128,15 +119,9 @@ one bucket.*
   never for a big key to be serialized. No atomic-serialization requirement on hash tables or
   streams, and a runtime switch in both directions. The copy-before-write line sits where the
   encodings put it, not at 512-byte strings.
-- **Against both:** module save callbacks still run in a child, single-threaded (section 5).
+- **Against both:** module save callbacks still run in a child, single-threaded (section 6).
 
-**Why the cut is natural, and why it can move.** Redis already switches encoding at a size
-threshold: a hash is a listpack until it grows, then a hash table. The hybrid line follows that
-transition, so no encoding had to change. And it is a knob: whenever a type gains a
-snapshot-friendly encoding, that class moves to the arena side and its copy-on-write goes to
-zero.
-
-## 4. The keyspace itself stays out of the child
+## 5. The keyspace itself stays out of the child
 
 The pages a fork child copies most are not values. They are the key headers (every EXPIRE and
 overwrite rewrites one, and a page holds dozens) and the keyspace hash tables (every insert,
@@ -156,7 +141,7 @@ even when most bytes are in the large values. Client reply buffers and a large r
 backlog are also rewritten during every save and read by no child; moving them into the arena is
 planned and not yet measured.
 
-## 5. What it asks of modules
+## 6. What it asks of modules
 
 Module values are always big-value class, so the forked child serializes them through `rdb_save`
 exactly as today, single-threaded, with every module allocation mapped. Module commands keep
@@ -174,7 +159,7 @@ The forkless contract asks more: a thread-safe `rdb_save` and a NULL-handle bran
 open, audited across the whole module. A module type could later opt in to the hybrid's
 small-value class on the same terms, as a per-type choice rather than the price of admission.
 
-## 6. Replication: the same child, a different socket
+## 7. Replication: the same child, a different socket
 
 Full sync is the fork nobody schedules: it runs on the largest primaries, under live writes, and
 is the usual source of the "memory doubled during sync" incident. Nothing in the hybrid is
@@ -201,7 +186,7 @@ the primary to 1-13 MB, by splicing replicated commands into the RDB stream; it 
 sync, needs a new capability on every replica, and delivers 92% of the offered writes on the
 million-field hashes with a worst write near one second.
 
-## 7. Benchmark
+## 8. Benchmark
 
 EC2 c7i.4xlarge, server on 4 physical cores, load generator on the other 4, dumps on tmpfs.
 Datasets of about 4 GB, loaded from the same RDB for every configuration. Writes are uniform over
@@ -272,7 +257,7 @@ Forkless delivers 88-89% of the offered rate and stalls writers for more than ha
 **Steady state.** With the feature on and no save running, the instruction count per SET is
 +0.01% and per GET +0.9% (callgrind).
 
-## 8. Turning it on
+## 9. Turning it on
 
 ```
 redis-server --hybrid-snapshot yes      # or "hybrid-snapshot yes" in redis.conf
@@ -297,7 +282,7 @@ before, since a child still writes the RDB. Three knobs:
 `allocator_allocated_hybrid_arena` tells you, before any save, how much of your dataset the child
 will never see.
 
-## 9. Where it stands
+## 10. Where it stands
 
 A proof of concept on a branch, measured at 4 GB on one host type. Before extrapolating:
 
@@ -316,7 +301,7 @@ A proof of concept on a branch, measured at 4 GB on one host type. Before extrap
 - **Untuned.** The 4 KB cap and the encoding thresholds that feed it; the per-key epoch costs
   about 1% of memory. Slot migration is not yet measured at scale.
 
-## 10. Conclusion
+## 11. Conclusion
 
 Fork-based snapshots are the right tool for large values, module types and every encoding that
 was never designed to be read while written. Their cost is applying the same mechanism to

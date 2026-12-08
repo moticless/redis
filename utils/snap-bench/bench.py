@@ -241,6 +241,8 @@ def save_mode(r):
     if "bgsave_mode" in p: return p["bgsave_mode"]                      # teammate POC: fork | hybrid | forkless
     cfg = r.config_get("bgsave-default-method")
     if "bgsave-default-method" in cfg: return "valkey-" + cfg["bgsave-default-method"]
+    cfg = r.config_get("forkless-policy")                              # valkey since 2026-11: require-fork | prefer-forkless
+    if "forkless-policy" in cfg: return "valkey-forkless" if cfg["forkless-policy"] == "prefer-forkless" else "valkey-fork"
     return "fork"
 
 def pinfo(r):
@@ -271,7 +273,7 @@ IMPL_STATS = ["hybrid_snapshot_last_save_retained_peak", "hybrid_snapshot_last_s
 # Counters of the save in progress (0 once it ends): wait_save keeps the last value seen during the save.
 LIVE_STATS = ["hybrid_snapshot_save_main_keys", "snap_save_main_buckets", "hybrid_snapshot_save_scan_stamped_keys", "hybrid_snapshot_save_epoch_reallocs",
               "hybrid_snapshot_save_overlay_buckets", "hybrid_snapshot_save_overlay_clones", "hybrid_snapshot_save_inplace_writes",
-              "hybrid_snapshot_save_scan_stalls", "hybrid_snapshot_save_scan_stall_ms", "hybrid_snapshot_save_sections",
+              "hybrid_snapshot_save_scan_stalls", "hybrid_snapshot_save_scan_stall_ms", "hybrid_snapshot_save_scan_stall_us", "hybrid_snapshot_save_sections",
               "hybrid_snapshot_save_section_open_ms", "hybrid_snapshot_save_section_max_us", "hybrid_snapshot_save_section_buckets", "hybrid_snapshot_save_section_crossed"]
 LIVE_SEEN = {}
 
@@ -513,6 +515,8 @@ def run_cell(a, dataset, rate, est_save):
         row["temp_c_max"] = max((x.get("temp", 0) for x in rows), default=None)
     ms = [m for t, m in ping.samples if t0 <= t <= t1]
     row.update(ping_p50_ms=pct(ms, 50), ping_p99_ms=pct(ms, 99), ping_max_ms=pct(ms, 100))
+    worst = max(((m, t) for t, m in ping.samples if t0 <= t <= t1), default=None)
+    row["ping_max_at_s"] = round(worst[1] - t0, 2) if worst else None   # seconds into the save
     lat = r.execute_command("LATENCY", "HISTORY", "command") or []
     row["cmd_events_ge20ms"] = len(lat)
     try:
@@ -540,7 +544,7 @@ COLUMNS = ["name", "ts", "sha", "hybrid", "mode", "dataset", "rate", "hot", "sha
            "cmd_events_ge20ms", "ops", "load_avg_ms", "load_p99_ms", "load_p999_ms", "load_max_ms", "stall_s", "target_missed",
            "blocked_peak", "cpu_mhz_min", "cpu_mhz_avg", "temp_c_start", "temp_c_max", "cooled_s", "snap_retained_peak_mb", "hybrid_snapshot_retained_limit_aborts", "impl_stats", "latency_events", "load_err",
            "transfer_sec", "master_cob_peak_mb", "replica_buf_peak_mb", "replica_mem_growth_mb", "sync_full", "replica_dbsize_equal", "sync_err",
-           "asm_slots", "asm_write_pause_ms", "asm_back_sec", "asm_dbsize_restored", "asm_err", "load_redirects"]
+           "asm_slots", "asm_write_pause_ms", "asm_back_sec", "asm_dbsize_restored", "asm_err", "load_redirects", "ping_max_at_s"]
 
 def cmd_run(a):
     r = redis.Redis(port=a.port); r.ping()

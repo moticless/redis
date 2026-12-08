@@ -43,7 +43,7 @@
 
 /* Dict states, monotonic; the save holds the dict until DONE. The
  * order is relied on (st >= HYBSNAP_DICT_SCANNED: the thread is finished with
- * it); stored in the dict's word (kvstoreDictMetaBase.ext_word). */
+ * it); stored in the dict's kvstoreDictMetaBase.snapshot_state. */
 typedef enum hybsnapDictState {
     HYBSNAP_DICT_PENDING  = 0,   /* Not reached by the scan thread yet. */
     HYBSNAP_DICT_SCANNING = 1,   /* Being read by the scan thread. */
@@ -51,8 +51,9 @@ typedef enum hybsnapDictState {
     HYBSNAP_DICT_DONE     = 3,   /* Completed by the main thread: dict unfrozen. */
 } hybsnapDictState;
 
-/* The window size W (buckets per write section). */
-#define HYBSNAP_WINDOW_BUCKETS_DEFAULT 2048
+/* The window size W (buckets per write section): about 2,300 keys. A larger
+ * window or batch only adds writes that wait (utils/snap-bench/RESULTS.md, run 169). */
+#define HYBSNAP_WINDOW_BUCKETS_DEFAULT 512
 #define HYBSNAP_WINDOW_BUCKETS_MAX 65536
 #define HYBSNAP_SCAN_LOOKAHEAD 16   /* buckets past its batch the scan may read to prefetch (dict.c reads this far ahead) */
 /* A (store, dict) pair packed in one completion ring entry. */
@@ -125,7 +126,7 @@ typedef struct hybsnapScanStore {
     struct hybsnapGuardPriv guard;   /* the privdata of every hook on the store */
 } hybsnapScanStore;
 
-/* What the save keeps per dict in the kvstore extension slot, allocated the
+/* What the save keeps per dict behind kvstoreDictMetaBase.snapshot_priv, allocated the
  * first time the save touches the dict (a write before the scan thread
  * reached it, a pause before hi may pass its layout, or any access while the
  * thread is on it) and freed when the dict's scan
@@ -213,6 +214,7 @@ struct hybsnapSave {
     void **hooks_priv;              /* Per store. */
     int frozen_all;                 /* hybsnapScanFreeze() done. */
     unsigned long window_buckets;   /* copied from hybsnap_window_buckets at create: the window size W */
+    unsigned long scan_batch;       /* copied from hybsnap_scan_batch at create: buckets per announcement */
     uint64_t pos_end;               /* the position past every dict: the thread's lo and cur at the end */
     redisAtomic int64_t stalls;   /* thread: times it waited for hi */
     redisAtomic int64_t stall_us; /* thread: time spent waiting */
@@ -336,7 +338,7 @@ static int hybsnapArenaSetForkable(int forkable);
 /* Single-allocation encoding that MAY be HYBSNAP_NOFORK (strings, listpacks, intsets). */
 static int hybsnapEncodingIsNoforkClass(int type, int encoding);
 /* Placement policy: the class a value of this encoding and size should have. */
-static hybsnapValueClass hybsnapClassify(int type, int encoding, size_t alloc_bytes);
+static hybsnapValueClass hybsnapClassify(int type, int encoding, size_t bytes);
 /* Actual class of a stored value, decided by where its memory is. */
 static hybsnapValueClass hybsnapKeyClass(const robj *o);
 static void hybsnapPlacementScan(redisDb *db, hybsnapPlacementStats *st);
@@ -546,7 +548,7 @@ void hybsnapArenaChildExited(void) {
  * module fork). The keyspace module APIs are refused from here on
  * (hybsnapIsChildNoKeyspace), feature on or off.
  *
- * The DONTFORK arena is not mapped here, so the kernel could hand its
+ * The hybrid arena is not mapped here, so the kernel could hand its
  * addresses to our own heap; zmalloc routes frees and reallocs by address
  * (zmalloc_in_hybrid_arena) and would treat such a block as an arena block.
  * Reserve the range PROT_NONE. A forkable arena (feature off, a debugger
@@ -667,12 +669,28 @@ static inline int hybsnapValueIsInline(int type, int encoding) {
 }
 
 /* Placement policy: HYBSNAP_NOFORK iff the encoding qualifies and the value's
- * allocation is at most hybrid-snapshot-small-max-bytes (INT/EMBSTR values have no
- * separate allocation and are always HYBSNAP_NOFORK). */
-static hybsnapValueClass hybsnapClassify(int type, int encoding, size_t alloc_bytes) {
+ * bytes (hybsnapValueBytes) are at most hybrid-snapshot-small-max-bytes (INT/EMBSTR
+ * values have no separate allocation and are always HYBSNAP_NOFORK). */
+static hybsnapValueClass hybsnapClassify(int type, int encoding, size_t bytes) {
     if (!hybsnapEncodingIsNoforkClass(type, encoding)) return HYBSNAP_FORK;
     if (hybsnapValueIsInline(type, encoding)) return HYBSNAP_NOFORK;
-    return alloc_bytes <= server.hybrid_snapshot_small_max_bytes ? HYBSNAP_NOFORK : HYBSNAP_FORK;
+    return bytes <= server.hybrid_snapshot_small_max_bytes ? HYBSNAP_NOFORK : HYBSNAP_FORK;
+}
+
+/* The size placement goes by, read from the value's own header: the sds length,
+ * the listpack's or the intset's bytes. Not the allocation's size: asking the
+ * allocator reads its metadata of the block, which is rarely in the CPU cache. */
+static size_t hybsnapValueBytes(const robj *o) {
+    switch (o->encoding) {
+    case OBJ_ENCODING_RAW: return sdslen(o->ptr);
+    case OBJ_ENCODING_LISTPACK: return lpBytes(o->ptr);
+    case OBJ_ENCODING_INTSET: return intsetBlobLen(o->ptr);
+    case OBJ_ENCODING_LISTPACK_EX: {
+        listpackEx *lpt = o->ptr;
+        return lpt->lp ? lpBytes(lpt->lp) : 0;
+    }
+    default: return 0;
+    }
 }
 
 /* The single value allocation of a single-allocation value (the sds
@@ -698,10 +716,7 @@ static hybsnapValueClass hybsnapKeyClass(const robj *o) {
     if (!hybsnapEncodingIsNoforkClass(o->type, o->encoding)) return HYBSNAP_FORK;
     if (hybsnapValueIsInline(o->type, o->encoding)) return HYBSNAP_NOFORK;
     /* No arena: nothing is placed, the class is a pure size decision. */
-    if (!hybsnapArenaExists()) {
-        void *a = hybsnapValueAllocPtr(o);
-        return hybsnapClassify(o->type, o->encoding, a ? zmalloc_size(a) : 0);
-    }
+    if (!hybsnapArenaExists()) return hybsnapClassify(o->type, o->encoding, hybsnapValueBytes(o));
     /* LISTPACK_EX: o->ptr is the struct; placement keeps its listpack on the
      * same side. */
     /* The arena is a range: the value pointer is as good as its allocation
@@ -750,7 +765,7 @@ static void *hybsnapBlobMove(void *p, size_t bytes, int to_arena) {
  * pointer to it) stays. */
 void _hybsnapEnsureValueArena(robj *o) {
     if (!hybsnapEncodingIsNoforkClass(o->type, o->encoding)) return;
-    /* nothing to do if inline. kvobj already in no_fork arena */
+    /* nothing to do if inline. the kvobj is already in the hybrid arena */
     if (hybsnapValueIsInline(o->type, o->encoding)) return;
     /* Module key metadata is serialized through module callbacks, which only
      * run in the fork child: such a key is HYBSNAP_FORK whatever its size, so
@@ -761,7 +776,7 @@ void _hybsnapEnsureValueArena(robj *o) {
     case OBJ_ENCODING_RAW: {
         sds s = o->ptr;
         void *a = sdsAllocPtr(s);
-        hybsnapValueClass want = force_fork ? HYBSNAP_FORK : hybsnapClassify(o->type, o->encoding, zmalloc_size(a));
+        hybsnapValueClass want = force_fork ? HYBSNAP_FORK : hybsnapClassify(o->type, o->encoding, sdslen(s));
         int in = zmalloc_in_hybrid_arena(a);
         if (want == HYBSNAP_NOFORK && !in) o->ptr = hybsnapSdsMove(s, 1);
         else if (want == HYBSNAP_FORK && in) o->ptr = hybsnapSdsMove(s, 0);
@@ -769,7 +784,7 @@ void _hybsnapEnsureValueArena(robj *o) {
     }
     case OBJ_ENCODING_LISTPACK: {
         unsigned char *lp = o->ptr;
-        hybsnapValueClass want = force_fork ? HYBSNAP_FORK : hybsnapClassify(o->type, o->encoding, zmalloc_size(lp));
+        hybsnapValueClass want = force_fork ? HYBSNAP_FORK : hybsnapClassify(o->type, o->encoding, lpBytes(lp));
         int in = zmalloc_in_hybrid_arena(lp);
         if (want == HYBSNAP_NOFORK && !in) o->ptr = hybsnapBlobMove(lp, lpBytes(lp), 1);
         else if (want == HYBSNAP_FORK && in) o->ptr = hybsnapBlobMove(lp, lpBytes(lp), 0);
@@ -777,7 +792,7 @@ void _hybsnapEnsureValueArena(robj *o) {
     }
     case OBJ_ENCODING_INTSET: {
         intset *is = o->ptr;
-        hybsnapValueClass want = force_fork ? HYBSNAP_FORK : hybsnapClassify(o->type, o->encoding, zmalloc_size(is));
+        hybsnapValueClass want = force_fork ? HYBSNAP_FORK : hybsnapClassify(o->type, o->encoding, intsetBlobLen(is));
         int in = zmalloc_in_hybrid_arena(is);
         if (want == HYBSNAP_NOFORK && !in) o->ptr = hybsnapBlobMove(is, intsetBlobLen(is), 1);
         else if (want == HYBSNAP_FORK && in) o->ptr = hybsnapBlobMove(is, intsetBlobLen(is), 0);
@@ -789,7 +804,7 @@ void _hybsnapEnsureValueArena(robj *o) {
          * reference the hash object, not the struct. */
         listpackEx *lpt = o->ptr;
         if (lpt->lp == NULL) break;
-        hybsnapValueClass want = force_fork ? HYBSNAP_FORK : hybsnapClassify(o->type, o->encoding, zmalloc_size(lpt->lp));
+        hybsnapValueClass want = force_fork ? HYBSNAP_FORK : hybsnapClassify(o->type, o->encoding, lpBytes(lpt->lp));
         int to_arena = (want == HYBSNAP_NOFORK);
         if (!!zmalloc_in_hybrid_arena(lpt) != to_arena) {
             lpt = hybsnapBlobMove(lpt, sizeof(*lpt), to_arena);
@@ -858,13 +873,13 @@ static void hybsnapPlacementDriftReply(client *c, redisDb *db, int limit) {
         } else if (kv->encoding == OBJ_ENCODING_LISTPACK_EX) {
             listpackEx *lpt = kv->ptr;
             int in = !!zmalloc_in_hybrid_arena(lpt);
-            hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, zmalloc_size(lpt->lp));
+            hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, hybsnapValueBytes(kv));
             if (in != !!zmalloc_in_hybrid_arena(lpt->lp)) drift = "listpackex-split";
             else if (want == HYBSNAP_NOFORK && !in) drift = "nofork-outside";
             else if (want == HYBSNAP_FORK && in) drift = "fork-inside";
         } else {
             void *a = hybsnapValueAllocPtr(kv);
-            hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, zmalloc_size(a));
+            hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, hybsnapValueBytes(kv));
             int in = zmalloc_in_hybrid_arena(a);
             if (want == HYBSNAP_NOFORK && !in) drift = "nofork-outside";
             if (want == HYBSNAP_FORK && in) drift = "fork-inside";
@@ -923,14 +938,14 @@ static void hybsnapPlacementScan(redisDb *db, hybsnapPlacementStats *st) {
         if (kv->encoding == OBJ_ENCODING_LISTPACK_EX) {
             listpackEx *lpt = kv->ptr;
             int st_in = !!zmalloc_in_hybrid_arena(lpt), lp_in = !!zmalloc_in_hybrid_arena(lpt->lp);
-            hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, zmalloc_size(lpt->lp));
+            hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, hybsnapValueBytes(kv));
             if (st_in != lp_in) st->violations++;   /* the two pieces go together: one side reads both */
             else if (want == HYBSNAP_NOFORK && !st_in) st->drift_nofork_outside++;
             else if (want == HYBSNAP_FORK && st_in) st->drift_fork_inside++;
             continue;
         }
         void *a = hybsnapValueAllocPtr(kv);
-        hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, zmalloc_size(a));
+        hybsnapValueClass want = hybsnapClassify(kv->type, kv->encoding, hybsnapValueBytes(kv));
         int in = zmalloc_in_hybrid_arena(a);
         if (want == HYBSNAP_NOFORK && !in) st->drift_nofork_outside++;
         if (want == HYBSNAP_FORK && in) st->drift_fork_inside++;
@@ -984,7 +999,8 @@ static inline hybsnapDictState hybsnapDictStateOf(dict *d);
 #define HYBSNAP_POS_PHASE(p) ((int)(((p) >> HYBSNAP_POS_IDX_BITS) & 3))
 #define HYBSNAP_POS_IDX(p) ((unsigned long)((p) & ((1ULL << HYBSNAP_POS_IDX_BITS) - 1)))
 #define HYBSNAP_POS_INF UINT64_MAX            /* hi: no limit */
-#define HYBSNAP_SCAN_BATCH 128                /* buckets the thread reads per announcement */
+#define HYBSNAP_SCAN_BATCH 32                 /* buckets the thread reads per announcement (about 150 keys) */
+static unsigned long hybsnap_scan_batch = HYBSNAP_SCAN_BATCH;   /* DEBUG hybrid-snapshot SCAN-BATCH */
 #define HYBSNAP_ADVANCE_DICTS 64              /* dicts one window may open */
 
 /* The window (docs/hybrid-snapshot.md, section 4, "The window"). Here:
@@ -1341,7 +1357,7 @@ static void hybsnapEpochBegin(hybsnapSave *sv) {
     sv->epoch = ++hybsnap_epoch_stamp;
 }
 
-/* ---- Per-dict save state (the kvstore extension slot: kvstoreDictMetaBase.ext_word / ext) ----
+/* ---- Per-dict save state (kvstoreDictMetaBase.snapshot_state / snapshot_priv) ----
  *
  * At freeze the main thread takes one reference on every non-empty dict of
  * a scanned store, marks it PENDING and records it in the
@@ -1354,8 +1370,8 @@ static void hybsnapEpochBegin(hybsnapSave *sv) {
  * and freed when the dict completes. */
 
 static inline kvstoreDictMetaBase *hybsnapMeta(dict *d) { return (kvstoreDictMetaBase *)dictMetadata(d); }
-static inline uint64_t hybsnapWordLoad(dict *d) { return __atomic_load_n(&hybsnapMeta(d)->ext_word, __ATOMIC_ACQUIRE); }
-static inline void hybsnapWordStore(dict *d, uint64_t w) { __atomic_store_n(&hybsnapMeta(d)->ext_word, w, __ATOMIC_RELEASE); }
+static inline uint32_t hybsnapStateLoad(dict *d) { return __atomic_load_n(&hybsnapMeta(d)->snapshot_state, __ATOMIC_ACQUIRE); }
+static inline void hybsnapStateStore(dict *d, uint32_t st) { __atomic_store_n(&hybsnapMeta(d)->snapshot_state, st, __ATOMIC_RELEASE); }
 
 /* The save's table of fork-instant dicts (filled at freeze, one reference
  * each). Entries are cleared at completion, on the main thread, after the
@@ -1366,7 +1382,7 @@ static inline dict *hybsnapTableDict(hybsnapSave *sv, int s, int didx) {
 
 /* Either thread: the state of a table dict. */
 static inline hybsnapDictState hybsnapDictStateOf(dict *d) {
-    return (hybsnapDictState)hybsnapWordLoad(d);
+    return (hybsnapDictState)hybsnapStateLoad(d);
 }
 
 /* Main thread: the state of the live dict d of slot (s, didx): DONE for a
@@ -1382,7 +1398,7 @@ static hybsnapDictState hybsnapScanDictStateMain(hybsnapSave *sv, int s, int did
  * thread changes no word before SCANNED). */
 static void hybsnapScanClaim(dict *d) {
     serverAssert(hybsnapDictStateOf(d) == HYBSNAP_DICT_PENDING);
-    hybsnapWordStore(d, HYBSNAP_DICT_SCANNING);
+    hybsnapStateStore(d, HYBSNAP_DICT_SCANNING);
 }
 
 /* The scan's own tables: the per-store dict tables and the completion ring. */
@@ -1437,6 +1453,7 @@ static void hybsnapScanInit(hybsnapSave *sv, kvstore **stores) {
     serverAssert(ords < (1LL << HYBSNAP_POS_ORD_BITS));   /* hybsnapScanFits() */
     sv->pos_end = HYBSNAP_POS(ords, 0, 0);
     sv->window_buckets = hybsnap_window_buckets;
+    sv->scan_batch = hybsnap_scan_batch;
     sv->en = createEventNotifier();
     sv->wake = createEventNotifier();   /* NULL on failure: an abort then waits out the thread's poll timeout */
 }
@@ -1444,10 +1461,10 @@ static void hybsnapScanInit(hybsnapSave *sv, kvstore **stores) {
 /* Main thread: the dict's save state (the pause), allocated on first use. */
 static hybsnapDictLayout *hybsnapScanDictLayout(dict *d) {
     serverAssert(hybsnapDictStateOf(d) != HYBSNAP_DICT_DONE);
-    hybsnapDictLayout *sn = hybsnapMeta(d)->ext;   /* main thread: the only writer of the pointer */
+    hybsnapDictLayout *sn = hybsnapMeta(d)->snapshot_priv;   /* main thread: the only writer of the pointer */
     if (!sn) {
         sn = zcalloc(sizeof(*sn));
-        __atomic_store_n(&hybsnapMeta(d)->ext, sn, __ATOMIC_RELEASE);
+        __atomic_store_n(&hybsnapMeta(d)->snapshot_priv, sn, __ATOMIC_RELEASE);
     }
     return sn;
 }
@@ -1468,14 +1485,14 @@ static void hybsnapScanPauseLayout(dict *d, uint64_t ord) {
 }
 
 static inline int hybsnapDictPaused(dict *d) {
-    hybsnapDictLayout *sn = hybsnapMeta(d)->ext;
+    hybsnapDictLayout *sn = hybsnapMeta(d)->snapshot_priv;
     return sn && sn->paused;
 }
 
 /* Main thread: does the layout the thread reads have a table 1? For a held
  * dict, the one at the pause: a table 1 made since then is not the save's. */
 static int hybsnapLayoutRehashing(dict *d) {
-    hybsnapDictLayout *sn = hybsnapMeta(d)->ext;
+    hybsnapDictLayout *sn = hybsnapMeta(d)->snapshot_priv;
     return sn && sn->paused ? sn->rehashing : dictIsRehashing(d);
 }
 
@@ -1488,7 +1505,7 @@ static int hybsnapLayoutRehashing(dict *d) {
  * dict's scan covers, and ones that left table 0 emitted first
  * (hybsnapBucketPosition() puts it behind the thread). */
 int hybsnapDictPausedExpandAllowed(dict *d) {
-    hybsnapDictLayout *sn = hybsnapMeta(d)->ext;
+    hybsnapDictLayout *sn = hybsnapMeta(d)->snapshot_priv;
     return sn && sn->paused && !sn->rehashing && hybsnapPosLoLoad() > sn->layout_pos;
 }
 
@@ -1533,7 +1550,7 @@ static int hybsnapHookGuard(void *privdata, kvstore *kvs, int didx, int write) {
 }
 
 /* Freeze one store: every dict non-empty now becomes the save's (a reference,
- * its word stamped PENDING, its pointer in the save's table). The thread walks
+ * its state set to PENDING, its pointer in the save's table). The thread walks
  * that table, never the live slot table. A dict empty now, or allocated later, holds nothing of
  * the fork instant: the guard leaves it alone (an empty store is never scanned
  * nor guarded). */
@@ -1559,7 +1576,7 @@ static void hybsnapScanFreezeStore(hybsnapSave *sv, int s) {
                 continue;
             }
             kvstoreDictRetain(kvs, didx);
-            hybsnapWordStore(d, HYBSNAP_DICT_PENDING);
+            hybsnapStateStore(d, HYBSNAP_DICT_PENDING);
             st->dicts[didx] = d;
             st->nrefs++;
         }
@@ -1639,7 +1656,7 @@ static int hybsnapScanWalkDict(hybsnapSave *sv, int s, int didx, dict *d, unsign
         unsigned long lo = (t == 0 && rehashing) ? (unsigned long)d->rehashidx : 0;
         int primed = 0;   /* the first buckets of the table are prefetched once, later ones by the lookahead */
         while (lo < size) {
-            unsigned long hi = lo + HYBSNAP_SCAN_BATCH;
+            unsigned long hi = lo + sv->scan_batch;
             if (hi > size || hi < lo) hi = size;
             /* The batch is announced with its prefetch lookahead: the thread
              * reads no bucket beyond cur, nor at or beyond hi (the main thread
@@ -1694,7 +1711,7 @@ static int hybsnapScanWalkDict(hybsnapSave *sv, int s, int didx, dict *d, unsign
 }
 
 static void hybsnapScanPublishScanned(hybsnapSave *sv, int s, int didx, dict *d) {
-    hybsnapWordStore(d, HYBSNAP_DICT_SCANNED);
+    hybsnapStateStore(d, HYBSNAP_DICT_SCANNED);
     long wr;
     atomicGet(sv->ring_wr, wr);
     sv->ring[wr] = HYBSNAP_SCAN_ENC(s, didx);
@@ -1791,13 +1808,13 @@ static inline void hybsnapScanRequestAbort(hybsnapSave *sv) {
  * the save was aborted): the layout is unpaused and the dict detached. It may have left its
  * store meanwhile: the state follows the dict, so this works wherever it is. */
 static void hybsnapScanStateRelease(dict *d) {
-    hybsnapDictLayout *sn = hybsnapMeta(d)->ext;
+    hybsnapDictLayout *sn = hybsnapMeta(d)->snapshot_priv;
     if (sn) {
         if (sn->paused) {
             dictResumeRehashing(d);
             dictResumeAutoResize(d);
         }
-        __atomic_store_n(&hybsnapMeta(d)->ext, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&hybsnapMeta(d)->snapshot_priv, NULL, __ATOMIC_RELEASE);
         zfree(sn);
     }
     kvstoreDictSnapshotDetach(d);
@@ -1816,7 +1833,7 @@ static void hybsnapScanCompleteDict(hybsnapSave *sv, int s, int didx, int aborte
      * table dict in that state, which this completion would then leave
      * behind for the dict's eventual free to trip over (seen with the slot
      * snapshot's fail-point aborts). With DONE published the guard declines. */
-    hybsnapWordStore(d, HYBSNAP_DICT_DONE);
+    hybsnapStateStore(d, HYBSNAP_DICT_DONE);
     hybsnapScanStateRelease(d);
     if (sv->test_dict_done) sv->test_dict_done(sv->test_priv, s, didx, aborted);
     __atomic_store_n(&sv->store[s].dicts[didx], NULL, __ATOMIC_RELAXED);
@@ -2114,6 +2131,7 @@ static sds hybsnapDebugStats(sds info) {
         "hybrid_snapshot_save_bytes_sent:%" PRId64 "\r\n", bytes_sent,
         "hybrid_snapshot_save_scan_stalls:%" PRId64 "\r\n", stalls,
         "hybrid_snapshot_save_scan_stall_ms:%" PRId64 "\r\n", stall_us / 1000,
+        "hybrid_snapshot_save_scan_stall_us:%" PRId64 "\r\n", stall_us,
         "hybrid_snapshot_save_sections:%" PRId64 "\r\n", hybsnap_sec.sections,
         "hybrid_snapshot_save_section_open_ms:%" PRId64 "\r\n", hybsnap_sec.open_us / 1000,
         "hybrid_snapshot_save_section_max_us:%" PRId64 "\r\n", hybsnap_sec.max_us,
@@ -2149,7 +2167,7 @@ static redisDb *hybsnapDebugDbArg(client *c) {
     return &server.db[dbid];
 }
 
-/* DEBUG HYBRID-SNAPSHOT PLACEMENT [dbid] | DRIFT [dbid] | WINDOW-BUCKETS [n] | ARENA-LIMIT bytes | STATS.
+/* DEBUG HYBRID-SNAPSHOT PLACEMENT [dbid] | DRIFT [dbid] | WINDOW-BUCKETS [n] | SCAN-BATCH [n] | ARENA-LIMIT bytes | STATS.
  * Returns 1 when the command was DEBUG HYBRID-SNAPSHOT (and replied), 0 otherwise. */
 int hybsnapDebugCommand(client *c) {
     if (strcasecmp(c->argv[1]->ptr, "hybrid-snapshot")) return 0;
@@ -2210,6 +2228,19 @@ int hybsnapDebugCommand(client *c) {
             hybsnapSetWindowBuckets((unsigned long)n);
         }
         addReplyLongLong(c, (int64_t)hybsnapGetWindowBuckets());
+        return 1;
+    }
+    if (!strcasecmp(sub, "scan-batch")) {
+        if (c->argc == 4) {
+            long long n;
+            if (getLongLongFromObjectOrReply(c, c->argv[3], &n, NULL) != C_OK) return 1;
+            if (n < 1 || n > HYBSNAP_WINDOW_BUCKETS_MAX) {
+                addReplyError(c, "Out of range");
+                return 1;
+            }
+            hybsnap_scan_batch = (unsigned long)n;
+        }
+        addReplyLongLong(c, (int64_t)hybsnap_scan_batch);
         return 1;
     }
     addReplyErrorObject(c, shared.syntaxerr);
@@ -4306,7 +4337,7 @@ static void hybsnapScanTests(int accurate) {
         /* The cap, with the thread found past the window (it ran free outside
          * sections and claimed store 1's dict 1). */
         dict *d11 = kvstoreGetDict(stores[1], 1);
-        hybsnapWordStore(d11, HYBSNAP_DICT_SCANNING);
+        hybsnapStateStore(d11, HYBSNAP_DICT_SCANNING);
         __atomic_store_n(&hybsnap_lo, HYBSNAP_POS(o00, 1, 0), __ATOMIC_SEQ_CST);
         __atomic_store_n(&hybsnap_cur, HYBSNAP_POS(o11, 1, 5), __ATOMIC_SEQ_CST);
         unsigned long w = sv->window_buckets;
@@ -4339,7 +4370,7 @@ static void hybsnapScanTests(int accurate) {
         uint64_t o = hybsnapOrd(sv, 0, 3), b0 = HYBSNAP_POS(o, 1, 0);
         test_cond("positions: test dict exists and has at least 8 buckets", d != NULL && size >= 8);
         hybsnapScanAttach(sv, 0, 3, d, 1);            /* the pause, as the guard would */
-        hybsnapWordStore(d, HYBSNAP_DICT_SCANNING);   /* as the thread's claim would */
+        hybsnapStateStore(d, HYBSNAP_DICT_SCANNING);   /* as the thread's claim would */
         hybsnapTestWindow(b0, b0 + mid);          /* the thread may read [0, mid) */
         hybsnapSectionOpen();                           /* a command opens its write section */
         hybsnapBucketZone p_ahead = hybsnapBucketPosition(sv, 0, 3, d, 0, mid + 1, NULL);
@@ -4385,7 +4416,7 @@ static void hybsnapScanTests(int accurate) {
         dictBucket *t0 = d->ht_table[0];
         uint64_t o = hybsnapOrd(sv, 1, 0), lp = HYBSNAP_POS(o, 0, 0);
         hybsnapScanAttach(sv, 1, 0, d, 1);                                  /* the pause, as the guard would */
-        hybsnapWordStore(d, HYBSNAP_DICT_SCANNING);  /* as the thread's claim would */
+        hybsnapStateStore(d, HYBSNAP_DICT_SCANNING);  /* as the thread's claim would */
         hybsnapTestWindow(lp, lp + 1);   /* the thread may be reading the layout */
         hybsnapSectionOpen();
         int n = st->inserted[1][0];
@@ -4896,7 +4927,7 @@ static void hybsnapRefcountTests(void) {
     test_cond("refs: writes to dicts outside the table attach nothing",
               hybsnapScanDictState(sv, 0, 1) == HYBSNAP_DICT_DONE && hybsnapScanDictState(sv, 0, 2) == HYBSNAP_DICT_DONE &&
               !kvstoreDictSnapshotIsAttached(ks, 1) && !kvstoreDictSnapshotIsAttached(ks, 2) &&
-              hybsnapMeta(kvstoreGetDict(ks, 1))->ext == NULL && hybsnapMeta(kvstoreGetDict(ks, 2))->ext == NULL);
+              hybsnapMeta(kvstoreGetDict(ks, 1))->snapshot_priv == NULL && hybsnapMeta(kvstoreGetDict(ks, 2))->snapshot_priv == NULL);
     /* A write to a table dict the thread has not reached attaches it: the key is emitted, then deleted in place. */
     serverAssert(kvstoreDictDelete(ks, 3, "k:0:3:7") == DICT_OK);
     test_cond("refs: the write attached dict 3", kvstoreDictSnapshotIsAttached(ks, 3) && kvstoreDictSize(ks, 3) == 49);
@@ -5315,7 +5346,7 @@ static void hybsnapWindowWaitTests(void) {
               hybsnap_yield.pullbacks == pb0 && wait_ns < 1000000 && hybsnapPosHiOwn() == p && hybsnapPosLoLoad() == p &&
               __atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST) == p - 1);
 
-    /* A bucket beyond the claim (the next batch ends 128 buckets on, 7 ms away). */
+    /* A bucket beyond the claim (a batch and its lookahead: 48 buckets). */
     hybsnapSectionClose();
     hybsnapSectionOpen();
     uint64_t p2 = __atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST) + 200;

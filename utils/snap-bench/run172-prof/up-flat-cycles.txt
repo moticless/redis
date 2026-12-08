@@ -1,0 +1,93 @@
+# Samples: 96K of event 'cycles'
+# Event count (approx.): 44904838953
+#
+# Overhead  Shared Object     Symbol                                                IPC   [IPC Coverage]
+# ........  ................  ....................................................  ....................
+#
+    11.58%  redis-server      [.] prefetchCommands                                  -      -            
+     8.81%  libc.so.6         [.] __memcmp_evex_movbe                               -      -            
+     6.93%  redis-server      [.] getMonotonicUs_x86                                -      -            
+     5.51%  redis-server      [.] processInputBuffer                                -      -            
+     3.41%  redis-server      [.] zmalloc_usable                                    -      -            
+     3.34%  redis-server      [.] call                                              -      -            
+     2.88%  redis-server      [.] resetClientInternal.lto_priv.0                    -      -            
+     2.56%  redis-server      [.] kvGetKey                                          -      -            
+     2.50%  redis-server      [.] findBucketForKey.lto_priv.0                       -      -            
+     2.41%  redis-server      [.] decrRefCount.part.0                               -      -            
+     2.20%  [unknown]         [k] 0xffffffffb099088a                                -      -            
+     2.16%  redis-server      [.] dbSetValue.lto_priv.0                             -      -            
+     2.09%  redis-server      [.] processCommand                                    -      -            
+     1.85%  redis-server      [.] siphash                                           -      -            
+     1.82%  redis-server      [.] dictPrefetchNext                                  -      -            
+     1.57%  libc.so.6         [.] __strcasecmp_l_evex                               -      -            
+     1.45%  redis-server      [.] tryObjectEncodingEx                               -      -            
+     1.32%  redis-server      [.] sdsnewplacement                                   -      -            
+     1.13%  redis-server      [.] createStringObject                                -      -            
+     1.07%  redis-server      [.] dbFindByLink                                      -      -            
+     1.04%  redis-server      [.] hdr_record_value                                  -      -            
+     1.02%  redis-server      [.] ACLCheckAllUserCommandPerm                        -      -            
+     1.01%  libc.so.6         [.] __memchr_evex                                     -      -            
+     0.88%  redis-server      [.] dictSdsCompareKV                                  -      -            
+     0.86%  redis-server      [.] zfree.part.0                                      -      -            
+     0.85%  redis-server      [.] getObjectLength                                   -      -            
+     0.85%  redis-server      [.] lpStringToInt64.part.0                            -      -            
+     0.83%  libc.so.6         [.] __memmove_avx512_unaligned_erms                   -      -            
+     0.81%  redis-server      [.] sdsfree                                           -      -            
+     0.76%  redis-server      [.] addReply                                          -      -            
+     0.75%  libc.so.6         [.] __strchr_evex                                     -      -            
+     0.75%  redis-server      [.] preprocessCommand                                 -      -            
+     0.67%  redis-server      [.] zmalloc                                           -      -            
+     0.66%  redis-server      [.] setGenericCommand                                 -      -            
+     0.57%  redis-server      [.] getCommandFlags                                   -      -            
+     0.57%  redis-server      [.] addCommandToBatch                                 -      -            
+     0.52%  redis-server      [.] afterCommandEx.lto_priv.0                         -      -            
+     0.49%  redis-server      [.] setKeyByLink                                      -      -            
+     0.49%  redis-server      [.] notifyKeyspaceEventImpl.lto_priv.0                -      -            
+     0.47%  redis-server      [.] kvsUpdateHistogram                                -      -            
+     0.46%  redis-server      [.] firePostExecutionUnitJobs                         -      -            
+     0.46%  redis-server      [.] dictSdsHash                                       -      -            
+     0.41%  redis-server      [.] stringObjectLen                                   -      -            
+     0.40%  redis-server      [.] setCommand                                        -      -            
+     0.38%  redis-server      [.] hotkeyStatsUpdateCurrentCmd                       -      -            
+     0.37%  redis-server      [.] getKeysFromCommandWithSpecs                       -      -            
+     0.36%  redis-server      [.] moduleNotifyKeyUnlink                             -      -            
+     0.36%  redis-server      [.] decrRefCount                                      -      -            
+     0.35%  redis-server      [.] lookupKey.constprop.1                             -      -            
+     0.34%  redis-server      [.] updateClientWatchPubsubMemoryUsage                -      -            
+     0.33%  redis-server      [.] dictPrefetcherReset                               -      -            
+     0.33%  redis-server      [.] incrRefCount                                      -      -            
+     0.32%  redis-server      [.] _addReplyToBufferOrList.part.0                    -      -            
+     0.32%  redis-server      [.] moduleCallCommandFilters                          -      -            
+     0.30%  redis-server      [.] updateClientMemUsageAndBucketInternal.lto_priv.0  -      -            
+     0.30%  redis-server      [.] _sdsnewlen.constprop.0                            -      -            
+     0.30%  redis-server      [.] expireIfNeeded.lto_priv.0                         -      -            
+     0.28%  redis-server      [.] trackingHandlePendingKeyInvalidations             -      -            
+     0.27%  redis-server      [.] setGetKeys                                        -      -            
+     0.25%  redis-server      [.] acquirePendingCommand.lto_priv.0                  -      -            
+     0.25%  redis-server      [.] readQueryFromClient                               -      -            
+     0.23%  redis-server      [.] alsoPropagateEx                                   -      -            
+     0.23%  redis-server      [.] trimStringObjectIfNeeded.part.0                   -      -            
+     0.22%  redis-server      [.] moduleFireServerEvent                             -      -            
+     0.21%  redis-server      [.] memcpy@plt                                        -      -            
+     0.21%  redis-server      [.] propagatePendingCommands.lto_priv.0               -      -            
+     0.20%  redis-server      [.] slowlogPushCurrentCommand                         -      -            
+     0.20%  redis-server      [.] shouldPropagate                                   -      -            
+     0.19%  redis-server      [.] signalKeyAsReadyLogic.lto_priv.0                  -      -            
+     0.18%  redis-server      [.] trackingInvalidateKey                             -      -            
+     0.17%  redis-server      [.] commandProcessed.part.0                           -      -            
+     0.17%  redis-server      [.] parseExtendedStringArgumentsOrReply               -      -            
+     0.17%  redis-server      [.] touchWatchedKey                                   -      -            
+     0.16%  redis-server      [.] getKeysPrepareResult                              -      -            
+     0.15%  [unknown]         [k] 0xffffffffafccc59f                                -      -            
+     0.15%  redis-server      [.] memchr@plt                                        -      -            
+     0.15%  [vdso]            [.] 0x000000000000086c                                -      -            
+     0.15%  redis-server      [.] extend_to_usable                                  -      -            
+     0.15%  redis-server      [.] evictClients                                      -      -            
+     0.14%  [unknown]         [k] 0xffffffffaf865983                                -      -            
+     0.12%  redis-server      [.] memcmp@plt                                        -      -            
+     0.11%  redis-server      [.] modulePostExecutionUnitOperations                 -      -            
+     0.11%  redis-server      [.] checkGoodReplicasStatus                           -      -            
+     0.10%  redis-server      [.] getKeySlot                                        -      -            
+     0.10%  redis-server      [.] extractSlotFromKeysResult                         -      -            
+
+

@@ -13094,7 +13094,7 @@ static int moduleFork(struct RedisModule *module, int flags, RedisModuleForkDone
     pid_t childpid;
     int no_keyspace = (flags & REDISMODULE_FORK_NO_KEYSPACE) != 0;
 
-    /* Hybrid snapshot arena: redisFork() flips it forkable for this child,
+    /* Hybrid arena: redisFork() flips it forkable for this child,
      * unless the child declared it does not need the keyspace. */
     childpid = redisFork(CHILD_TYPE_MODULE, no_keyspace ? REDIS_FORK_NO_KEYSPACE : REDIS_FORK_DEFAULT);
     if (childpid == 0) {

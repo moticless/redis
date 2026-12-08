@@ -2855,3 +2855,858 @@ every slot on the node: 4 of 4 equal (1,512 pullbacks, 65 waits, longest 3 us).
 **Not measured:** Run 167's other stress settings (S3 to S8), the queue bound and the long script
 on the committed code; `hybrid-snapshot-epoch-prealloc no`; one core; full sync and slot
 migration; upstream and Valkey (not rerun: the two binaries here do not differ).
+
+## Run 169 (2026-12-07/08): window and batch defaults on the dict of 64-byte buckets; hybrid vs stock (`ff28c55fc`) vs Valkey forkless (`2e7b1c8`) on 8 cores and on one core; the cost of plain commands; 4 GB datasets, c7i.4xlarge
+
+- **Why (TASK-1.69 AC 7):** the merge of unstable `ff28c55fc` brought the dict of 64-byte buckets
+  (#15967). A scan position, one top-level bucket with its chain, now holds about 4.5 keys instead of
+  about 1, so the window of 2048 buckets and the batch of 128, which the port left alone, cover four
+  to five times the keys they were chosen for. Every earlier run measured the old dict.
+- **Binaries:** *hybrid* = `bd4e90654` plus two uncommitted additions that change no default
+  behaviour: `DEBUG HYBRID-SNAPSHOT SCAN-BATCH n` (the batch at run time, as `WINDOW-BUCKETS` does for
+  the window) and, from A3 on, `hybrid_snapshot_save_scan_stall_us`. Its built-in defaults are still
+  window 2048 and batch 128; every hybrid config here sets both at server start (`hybrid-w<W>b<B>`
+  in `run.sh`). *stock* = `ff28c55fc`, the branch's base. *Valkey* = unstable `2e7b1c8`
+  (2026-12-07), forkless save by `--forkless-infrastructure-enabled yes --forkless-policy
+  prefer-forkless` (the option was `--bgsave-default-method forkless` up to Run 43); the policy may
+  fall back to fork, so each Valkey row is checked for `rdb_last_bgsave_type=forkless`.
+- **Host:** fresh c7i.4xlarge (Xeon 8488C, 16 vCPUs), Ubuntu 24.04, kernel 6.8.0-1021-aws, plain
+  `make`; server on vCPUs 0-3,8-11, load on 4-7,12-15; dumps and the dataset cache on a tmpfs of
+  their own (`/mnt/bench`, not `/dev/shm`).
+- **Datasets** (`used_memory` as loaded, before the save): small x13.5 = 18.9M keys, 3.95 GB;
+  mixed x16 = 19.5M keys, 3.9 GB; mixed1m x16 = 19.2M keys, 4.05 to 4.2 GB.
+- **Files:** `run169w-*.csv` (window sweep), `run169b-*.csv` (batch sweep), `run169-stress-w.txt`,
+  `run169-stress-b.txt`, `run169-{mixed1m,mixed,mixed-hot,small}.csv` (part B),
+  `run169-1core-{mixed,mixed1m,small}.csv` and `run169-outlier.csv` (part B1), `run169-verify.txt` (part C), `run169-cmd.csv`,
+  `run169-cmd-mem.csv` and `run169-prof/` (part D). Scripts: `run169.sh`, `stress169.sh`,
+  `wverify.sh`, `cmdbench.sh`, `prof169.sh`; tables by `run169-sweep-table.py`,
+  `run169-stress-table.py`, `run169-h2h-table.py` and `run169-cmd-table.py`.
+
+### Part A: the window and the batch
+
+**A1. Window sweep** (batch 128; three cells x five windows x 4 repetitions, the order of the
+configs rotating per repetition; 60 measurements, every save `ok`):
+
+| cell | window | batch | n | save s (range) | main CPU s | scan CPU s | load p99 ms (range) | load p99.9 ms | PING p99 ms | pullbacks | waits | wait mean us | wait max us | thread stalls | retained peak KB | extra memory MB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| small, idle | 256 | 128 | 4 | 26.39 (25.87-27.49) | 0.45 | 26.18 | - | - | 0.67 | 0 | 0.0 | 0.0 | 0 | 0.0 | 0 | 2 |
+| small, idle | 512 | 128 | 4 | 26.25 (25.96-26.88) | 0.44 | 26.07 | - | - | 0.67 | 0 | 0.0 | 0.0 | 0 | 0.0 | 0 | 2 |
+| small, idle | 1024 | 128 | 4 | 26.50 (25.67-27.08) | 0.46 | 26.28 | - | - | 0.68 | 0 | 0.0 | 0.0 | 0 | 0.0 | 0 | 2 |
+| small, idle | 2048 | 128 | 4 | 26.55 (25.87-27.07) | 0.44 | 26.34 | - | - | 0.68 | 0 | 0.0 | 0.0 | 0 | 0.0 | 0 | 2 |
+| small, idle | 4096 | 128 | 4 | 26.41 (25.38-27.26) | 0.44 | 26.18 | - | - | 0.69 | 0 | 0.0 | 0.0 | 0 | 0.0 | 0 | 2 |
+| small, 200k | 256 | 128 | 4 | 24.14 (23.83-24.85) | 17.47 | 23.92 | 1.09 (1.07-1.09) | 1.22 | 0.47 | 185 | 93.8 | 3.8 | 18 | 3.5 | 123 | 6 |
+| small, 200k | 512 | 128 | 4 | 23.23 (22.34-23.73) | 16.23 | 22.98 | 1.08 (1.08-1.09) | 1.30 | 0.45 | 459 | 78.2 | 3.8 | 25 | 2.8 | 260 | 6 |
+| small, 200k | 1024 | 128 | 4 | 23.78 (23.43-24.04) | 17.18 | 23.57 | 1.11 (1.07-1.22) | 1.33 | 0.46 | 1026 | 85.5 | 4.1 | 28 | 2.8 | 523 | 6 |
+| small, 200k | 2048 | 128 | 4 | 24.04 (23.73-24.54) | 16.46 | 23.80 | 1.08 (1.05-1.10) | 1.21 | 0.46 | 2139 | 83.0 | 4.0 | 29 | 2.2 | 1108 | 6 |
+| small, 200k | 4096 | 128 | 4 | 23.73 (23.32-23.94) | 16.47 | 23.49 | 1.09 (1.08-1.09) | 1.41 | 0.46 | 4312 | 83.0 | 4.1 | 57 | 4.8 | 1964 | 7 |
+| mixed, 50k, 20% hot keys | 256 | 128 | 4 | 17.46 (16.12-18.43) | 7.63 | 15.02 | 0.43 (0.37-0.53) | 0.76 | 0.44 | 29 | 14.0 | 2.8 | 10 | 6.0 | 3 | 505 |
+| mixed, 50k, 20% hot keys | 512 | 128 | 4 | 17.04 (16.03-18.44) | 7.52 | 14.68 | 0.48 (0.40-0.58) | 0.77 | 0.46 | 75 | 14.8 | 2.5 | 13 | 3.0 | 7 | 505 |
+| mixed, 50k, 20% hot keys | 1024 | 128 | 4 | 17.66 (16.04-18.56) | 7.87 | 15.56 | 0.47 (0.39-0.53) | 0.77 | 0.46 | 174 | 14.8 | 2.5 | 9 | 0.2 | 13 | 506 |
+| mixed, 50k, 20% hot keys | 2048 | 128 | 4 | 17.16 (15.92-18.23) | 6.75 | 14.75 | 0.62 (0.41-0.78) | 0.87 | 0.55 | 348 | 14.5 | 2.5 | 19 | 0.8 | 27 | 505 |
+| mixed, 50k, 20% hot keys | 4096 | 128 | 4 | 16.78 (15.96-17.93) | 7.34 | 15.62 | 0.45 (0.31-0.60) | 0.76 | 0.42 | 765 | 14.2 | 2.6 | 8 | 0.0 | 61 | 502 |
+
+- **No effect on save time, CPU or client latency.** Idle saves are 26.3 to 26.6 s at every window
+  (one config's repetitions spread over up to 1.9 s). At 200k writes/s: 23.2 to 24.1 s, load p99
+  1.08 to 1.11 ms. With hot keys: 16.8 to 17.7 s, load p99 0.43 to 0.62 ms with overlapping ranges
+  (2048 reads 0.62 with a range of 0.41 to 0.78, and its PING p99, which the window cannot move, is
+  high in the same repetitions).
+- **What follows the window:** pullbacks (185 to 4,312 per save on small, 29 to 765 with hot keys)
+  and what the main thread holds ahead (retained peak 0.1 to 2.0 MB on small). The number of writes
+  that wait does not (78 to 94 on small, 14 to 15 with hot keys), nor does the length of a wait
+  (2.5 to 4.1 us on average, no wait of 1 ms).
+- **The scan thread hardly reaches the edge of the window in these cells:** 2 to 5 stalls per save
+  on small at any window; with hot keys 6.0 and 3.0 per save at 256 and 512, under 1 above.
+
+**A2. Max-rate stress at each window** (`stress169.sh`: `waitstress.sh` S1 and S2 of Run 167,
+pipeline 16 from 32 clients while BGSAVE runs in a loop; each window twice, in the order given and
+reversed; the two runs of a config are pooled, a range is the two runs):
+
+| dataset | window | batch | runs | saves ok | SETs/s k | pullbacks/save | waits/save | waits per M SETs | wait mean us | wait total ms/save | wait max us | waits 0.1-1 ms | waits >=1 ms | thread stalls/save | stall ms/save | SET p99 / p99.9 / p99.99 us |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1M keys x 64 B | 256 | 128 | 2 | 80/80 | 745 | 167 | 119 | 214 | 1.8 | 0.2 | 79 | 0 | 0 | 180 | 31 | 2 / 6 / 13 |
+| 1M keys x 64 B | 512 | 128 | 2 | 80/80 | 738 | 522 | 130 | 235 | 1.9 | 0.2 | 90 | 0 | 0 | 176 | 32 | 2 / 6 / 14 |
+| 1M keys x 64 B | 1024 | 128 | 2 | 80/80 | 746 | 1123 | 133 | 240 | 1.9 | 0.2 | 65 | 0 | 0 | 178 | 32 | 2 / 6 / 13-16 |
+| 1M keys x 64 B | 2048 | 128 | 2 | 80/80 | 745 | 1946 | 130 | 237 | 1.9 | 0.2 | 143 | 2 | 0 | 180 | 32 | 2 / 6 / 13-14 |
+| 1M keys x 64 B | 4096 | 128 | 2 | 80/80 | 745 | 2921 | 132 | 242 | 1.9 | 0.2 | 107 | 2 | 0 | 177 | 32 | 2 / 6 / 14-18 |
+| 500k keys x 4000 B | 256 | 128 | 2 | 60/60 | 226 | 537 | 262 | 506 | 16.8 | 4.4 | 405 | 243 | 0 | 65 | 19 | 12 / 23-26 / 68-69 |
+| 500k keys x 4000 B | 512 | 128 | 2 | 60/60 | 227 | 1290 | 269 | 519 | 20.1 | 5.4 | 571 | 525 | 0 | 65 | 20 | 11-12 / 24-27 / 69-70 |
+| 500k keys x 4000 B | 1024 | 128 | 2 | 60/60 | 228 | 2604 | 270 | 515 | 21.8 | 5.9 | 638 | 614 | 0 | 66 | 24 | 12-13 / 25-29 / 71-72 |
+| 500k keys x 4000 B | 2048 | 128 | 2 | 60/60 | 227 | 4576 | 271 | 518 | 23.0 | 6.2 | 509 | 687 | 0 | 68 | 31 | 13-14 / 29-30 / 72-74 |
+| 500k keys x 4000 B | 4096 | 128 | 2 | 60/60 | 229 | 7086 | 269 | 509 | 25.6 | 6.9 | 703 | 815 | 0 | 69 | 41 | 14 / 32 / 75-76 |
+
+- **64 B values: nothing moves** except 9% fewer waits at 256. Throughput 738k to 746k SETs/s, the
+  thread stalls 176 to 180 times (31 to 32 ms) per save whatever the window, SET percentiles equal.
+- **4000 B values: a small cost that grows with the window**, the same in both runs of every size:
+  mean wait 16.8 to 25.6 us, waits of 0.1 to 1 ms 243 to 815 (60 saves), thread stall 19 to 41 ms
+  per save, SET p99.9 23-26 to 32 us. The number of waits (262 to 271 per save) and the throughput
+  (226k to 229k) are flat. No wait of 1 ms at any size.
+- **A larger window does not spare the thread stalls** under this load (the expectation before the
+  run): the count is flat and the time grows.
+- Save time is not compared here: the server reports it in whole seconds.
+
+**A3. Batch sweep** (window 512; the binary's 2048/128 rides along as a reference; three cells x
+five configs x 4 repetitions; 60 measurements, every save `ok`):
+
+| cell | window | batch | n | save s (range) | main CPU s | scan CPU s | load p99 ms (range) | load p99.9 ms | PING p99 ms | pullbacks | waits | wait mean us | wait max us | thread stalls | retained peak KB | extra memory MB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| small, idle | 512 | 32 | 4 | 26.37 (24.75-27.19) | 0.44 | 26.16 | - | - | 0.66 | 0 | 0.0 | 0.0 | 0 | 0.0 | 0 | 2 |
+| small, idle | 512 | 64 | 4 | 26.52 (26.27-26.77) | 0.43 | 26.30 | - | - | 0.66 | 0 | 0.0 | 0.0 | 0 | 0.0 | 0 | 2 |
+| small, idle | 512 | 128 | 4 | 27.18 (26.05-27.80) | 0.45 | 26.94 | - | - | 0.65 | 0 | 0.0 | 0.0 | 0 | 0.0 | 0 | 2 |
+| small, idle | 2048 | 128 | 4 | 26.35 (24.67-26.98) | 0.44 | 26.13 | - | - | 0.65 | 0 | 0.0 | 0.0 | 0 | 0.0 | 0 | 2 |
+| small, idle | 512 | 256 | 4 | 26.52 (26.26-26.87) | 0.39 | 26.32 | - | - | 0.62 | 0 | 0.0 | 0.0 | 0 | 0.0 | 0 | 2 |
+| small, 200k | 512 | 32 | 4 | 23.91 (23.04-24.52) | 16.56 | 23.66 | 1.07 (1.06-1.08) | 1.44 | 0.47 | 528 | 35.8 | 3.6 | 13 | 2.2 | 296 | 6 |
+| small, 200k | 512 | 64 | 4 | 23.76 (23.24-24.23) | 16.87 | 23.52 | 1.07 (1.06-1.07) | 1.17 | 0.47 | 501 | 57.2 | 3.3 | 18 | 5.2 | 256 | 6 |
+| small, 200k | 512 | 128 | 4 | 23.93 (23.33-24.34) | 17.07 | 23.70 | 1.06 (1.05-1.08) | 1.14 | 0.46 | 478 | 87.2 | 3.7 | 15 | 3.0 | 278 | 6 |
+| small, 200k | 2048 | 128 | 4 | 23.86 (23.63-24.13) | 16.61 | 23.65 | 1.07 (1.06-1.08) | 1.20 | 0.46 | 2103 | 82.8 | 3.6 | 31 | 4.0 | 1003 | 6 |
+| small, 200k | 512 | 256 | 4 | 24.13 (23.73-24.54) | 16.71 | 23.89 | 1.07 (1.07-1.08) | 1.27 | 0.46 | 380 | 159.5 | 4.2 | 25 | 3.2 | 282 | 6 |
+| mixed, 50k, 20% hot keys | 512 | 32 | 4 | 18.01 (17.84-18.14) | 7.48 | 15.46 | 0.55 (0.38-0.75) | 0.82 | 0.52 | 88 | 4.8 | 2.3 | 6 | 1.5 | 7 | 508 |
+| mixed, 50k, 20% hot keys | 512 | 64 | 4 | 17.32 (15.76-18.13) | 6.72 | 15.04 | 0.65 (0.49-0.78) | 0.88 | 0.53 | 76 | 5.8 | 2.3 | 16 | 2.5 | 7 | 504 |
+| mixed, 50k, 20% hot keys | 512 | 128 | 4 | 17.52 (17.23-17.84) | 7.36 | 14.91 | 0.54 (0.42-0.76) | 0.81 | 0.48 | 76 | 17.2 | 2.5 | 7 | 1.5 | 6 | 506 |
+| mixed, 50k, 20% hot keys | 2048 | 128 | 4 | 18.27 (18.02-18.62) | 8.03 | 15.40 | 0.48 (0.39-0.56) | 0.76 | 0.43 | 367 | 18.8 | 2.8 | 20 | 1.0 | 27 | 509 |
+| mixed, 50k, 20% hot keys | 512 | 256 | 4 | 17.69 (16.95-18.84) | 7.36 | 14.88 | 0.58 (0.52-0.65) | 0.85 | 0.52 | 63 | 23.2 | 2.9 | 22 | 1.2 | 7 | 506 |
+
+- **The number of waiting writes follows the batch:** 36, 57, 87, 160 per save on small at 200k and
+  5, 6, 17, 23 with hot keys for batches of 32, 64, 128, 256. A wait stays 2 to 4 us.
+- **Nothing else moves:** idle saves 26.4 to 27.2 s (the 27.2 of 512/128 has the widest range, 26.1
+  to 27.8), 23.8 to 24.1 s at 200k with load p99 1.06 to 1.07 ms, 17.3 to 18.3 s with hot keys.
+  Announcing every 32 buckets instead of every 256 costs the scan nothing that shows.
+- **512/128 against 2048/128 in one pass:** the same waits (87 against 83, 17 against 19), a
+  quarter of the pullbacks (478 against 2,103, 76 against 367) and of the retained peak.
+
+**A4. Max-rate stress at each batch** (window 512; as A2):
+
+| dataset | window | batch | runs | saves ok | SETs/s k | pullbacks/save | waits/save | waits per M SETs | wait mean us | wait total ms/save | wait max us | waits 0.1-1 ms | waits >=1 ms | thread stalls/save | stall ms/save | SET p99 / p99.9 / p99.99 us |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1M keys x 64 B | 512 | 32 | 2 | 80/80 | 748 | 602 | 54 | 98 | 1.9 | 0.1 | 79 | 0 | 0 | 175 | 31 | 2 / 6 / 13-16 |
+| 1M keys x 64 B | 512 | 64 | 2 | 80/80 | 748 | 571 | 79 | 145 | 1.9 | 0.1 | 123 | 3 | 0 | 176 | 31 | 2 / 6 / 13-14 |
+| 1M keys x 64 B | 512 | 128 | 2 | 80/80 | 747 | 525 | 128 | 236 | 1.9 | 0.2 | 59 | 0 | 0 | 174 | 31 | 2 / 6 / 13-14 |
+| 1M keys x 64 B | 512 | 256 | 2 | 80/80 | 745 | 418 | 232 | 430 | 1.8 | 0.4 | 66 | 0 | 0 | 178 | 32 | 2 / 6 / 13 |
+| 500k keys x 4000 B | 512 | 32 | 2 | 60/60 | 228 | 1444 | 110 | 211 | 17.8 | 1.9 | 395 | 132 | 0 | 68 | 22 | 11 / 24 / 68 |
+| 500k keys x 4000 B | 512 | 64 | 2 | 60/60 | 229 | 1387 | 165 | 317 | 18.6 | 3.1 | 413 | 259 | 0 | 68 | 22 | 12 / 23 / 69 |
+| 500k keys x 4000 B | 512 | 128 | 2 | 60/60 | 228 | 1293 | 265 | 511 | 19.9 | 5.3 | 467 | 496 | 0 | 65 | 21 | 11 / 22 / 69 |
+| 500k keys x 4000 B | 512 | 256 | 2 | 60/60 | 228 | 1087 | 469 | 904 | 20.7 | 9.7 | 455 | 965 | 0 | 62 | 20 | 11-12 / 23-24 / 71-72 |
+
+- **Waits follow the claim** (the batch plus the 16 buckets of prefetch lookahead announced with
+  it): 54, 79, 128, 232 per save on 64 B values and 110, 165, 265, 469 on 4000 B, that is 0.85 to
+  1.1 and 1.7 to 2.3 waits per claimed bucket. The time writers spend waiting per save falls from
+  9.7 ms (256) to 1.9 ms (32) on 4000 B values.
+- **No cost found:** throughput (745k to 748k and 228k to 229k SETs/s) and the SET percentiles up
+  to p99.99 are equal at every batch. The thread stalls 68 times (22 ms) per save at 32 and 64
+  against 62 to 65 times (20 to 21 ms) at 128 and 256 on 4000 B values.
+
+**Decision: window 512, batch 32** (`HYBSNAP_WINDOW_BUCKETS_DEFAULT`, `HYBSNAP_SCAN_BATCH`), a
+quarter of both, which is about what they were in keys before the merge (about 2,300 and 150 keys).
+A larger window buys nothing measured and costs a little under max-rate writes of large values; a
+smaller batch removes waits in proportion and costs nothing measured. 256 reads slightly better
+than 512 in A2 but is where the thread starts to reach the edge in the hot-keys cell. With the new
+defaults: the C unit tests (166), `unit/hybrid_snapshot` (97) and `unit/hybrid_snapshot_review` (9)
+pass on the laptop build.
+
+**Not measured in part A:** a batch under 32 and the lookahead of 16 (about a third of the claim at
+batch 32); long write sections (a script, EXEC) at the new window (`longscript.sh` not rerun);
+cluster mode, where a window spans many small dicts; one core; more than 4 repetitions per cell
+and 2 stress runs per config.
+
+### Part B: hybrid (window 512, batch 32) against stock and Valkey forkless, 8 cores
+
+`run169.sh h2h hybrid-w512b32`: three datasets, idle and under writes, 6 repetitions per cell, the
+config order rotated per repetition. All 162 rows are `ok` and every Valkey save reports
+`rdb_last_bgsave_type=forkless`. Cells are means over the 6; "worst" is the largest of the 6.
+
+- Extra memory = the parent's growth plus the child's private dirty pages, at their peak.
+- CPU seconds cover the save's duration; the main thread's include the commands it served.
+- Writes are spread over the value classes by the bytes each holds: on mixed 56% go to the 9 KB
+  hashes, on mixed1m 59% to the 24 hashes of 1M fields, on small 63% to strings and 37% to the
+  listpack hashes.
+- "stalled s" = seconds of the save in which the load ran under 90% of its target rate.
+
+| dataset | rate | config | n | save s (range) | fork ms | extra memory MB, mean (max) | main CPU s | threads CPU s | child CPU s | PING p99 ms | PING max ms, mean (worst) | load p99 ms (range) | load p99.9 ms | load max ms, mean (worst) | achieved writes/s | stalled s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| mixed | 0 | stock | 6 | 30.3 (28.2-32.5) | 33.1 | 1 (1) | 0.5 | 0.0 | 30.2 | 0.64 | 31.8 (32.6) | - | - | - | - | - |
+| mixed | 0 | hybrid | 6 | 17.2 (15.8-17.9) | 18.8 | 7 (8) | 0.3 | 14.7 | 17.0 | 0.65 | 17.6 (18.4) | - | - | - | - | - |
+| mixed | 0 | Valkey forkless | 6 | 42.1 (40.0-44.1) | 0.0 | 1 (1) | 12.9 | 39.4 | 0.0 | 1.58 | 5.0 (9.5) | - | - | - | - | - |
+| mixed | 50,000 | stock | 6 | 30.4 (28.5-33.5) | 36.7 | 3040 (3114) | 12.7 | 0.0 | 30.3 | 0.42 | 35.2 (36.7) | 0.42 (0.28-0.53) | 0.74 | 38.7 (39.0) | 49983 (100%) | 0.0 |
+| mixed | 50,000 | hybrid | 6 | 17.7 (17.3-18.3) | 20.2 | 1238 (1262) | 8.0 | 15.2 | 17.6 | 0.51 | 18.2 (19.2) | 0.54 (0.39-0.77) | 0.83 | 22.4 (23.8) | 49991 (100%) | 0.0 |
+| mixed | 50,000 | Valkey forkless | 6 | 45.3 (43.8-48.2) | 0.0 | 15 (16) | 26.4 | 41.6 | 0.0 | 1.36 | 3.2 (6.8) | 11.70 (10.75-12.97) | 15.24 | 18.3 (18.9) | 46912 (94%) | 13.5 |
+| mixed | 200,000 | stock | 6 | 31.9 (28.7-33.4) | 41.6 | 3395 (3409) | 20.8 | 0.0 | 31.8 | 0.42 | 41.3 (43.1) | 1.51 (1.25-1.63) | 1.83 | 44.5 (44.8) | 196079 (98%) | 3.0 |
+| mixed | 200,000 | hybrid | 6 | 18.0 (17.5-18.3) | 22.4 | 1794 (1796) | 13.8 | 14.6 | 17.6 | 0.64 | 22.1 (23.8) | 1.62 (1.34-2.00) | 2.04 | 26.6 (28.0) | 196299 (98%) | 2.2 |
+| mixed | 200,000 | Valkey forkless | 6 | 46.4 (45.5-47.3) | 0.0 | 54 (54) | 39.1 | 43.0 | 0.0 | 1.40 | 6.8 (9.4) | 7.60 (7.30-8.51) | 8.84 | 8147.6 (9319.6) | 161855 (81%) | 44.0 |
+| mixed, 20% hot keys | 50,000 | stock | 6 | 32.3 (30.8-34.2) | 36.3 | 2020 (2041) | 13.0 | 0.0 | 32.2 | 0.41 | 35.9 (37.5) | 0.42 (0.27-0.66) | 0.71 | 38.4 (39.3) | 49983 (100%) | 0.0 |
+| mixed, 20% hot keys | 50,000 | hybrid | 6 | 17.0 (15.6-17.8) | 19.7 | 503 (506) | 7.1 | 15.5 | 16.9 | 0.52 | 18.1 (21.3) | 0.58 (0.41-0.74) | 0.84 | 21.9 (23.2) | 49991 (100%) | 0.0 |
+| mixed, 20% hot keys | 50,000 | Valkey forkless | 6 | 44.6 (40.8-46.1) | 0.0 | 14 (15) | 28.0 | 43.0 | 0.0 | 0.82 | 3.3 (6.8) | 1.08 (0.97-1.21) | 13.92 | 17.3 (18.0) | 49247 (98%) | 2.8 |
+| mixed1m | 0 | stock | 6 | 37.6 (33.5-39.7) | 31.6 | 1 (1) | 0.7 | 0.0 | 37.5 | 0.66 | 30.5 (31.9) | - | - | - | - | - |
+| mixed1m | 0 | hybrid | 6 | 24.1 (23.6-24.5) | 16.4 | 105 (128) | 0.4 | 14.2 | 23.0 | 0.65 | 15.1 (16.4) | - | - | - | - | - |
+| mixed1m | 0 | Valkey forkless | 6 | 55.7 (52.9-58.0) | 0.0 | 0 (1) | 12.7 | 46.6 | 0.0 | 1.78 | 2.4 (2.6) | - | - | - | - | - |
+| mixed1m | 50,000 | stock | 6 | 38.2 (33.6-40.0) | 34.3 | 3211 (3238) | 15.5 | 0.0 | 38.1 | 0.40 | 32.5 (34.9) | 0.41 (0.31-0.47) | 0.71 | 36.0 (36.5) | 49986 (100%) | 0.0 |
+| mixed1m | 50,000 | hybrid | 6 | 23.7 (21.7-24.7) | 17.6 | 1466 (1507) | 10.1 | 14.6 | 23.1 | 0.52 | 17.4 (18.9) | 0.55 (0.44-0.73) | 0.81 | 20.6 (23.8) | 49996 (100%) | 0.0 |
+| mixed1m | 50,000 | Valkey forkless | 6 | 50.7 (48.0-54.4) | 0.0 | 8 (8) | 21.1 | 47.3 | 0.0 | 1.43 | 1.9 (2.1) | 1.56 (1.50-1.71) | 1.98 | 22818.5 (25726.2) | 38806 (78%) | 10.5 |
+| small | 0 | stock | 6 | 27.5 (25.4-29.3) | 28.7 | 1 (1) | 0.5 | 0.0 | 27.4 | 0.64 | 27.1 (28.6) | - | - | - | - | - |
+| small | 0 | hybrid | 6 | 26.5 (25.6-27.0) | 1.5 | 2 (2) | 0.4 | 26.3 | 2.4 | 0.64 | 1.4 (2.1) | - | - | - | - | - |
+| small | 0 | Valkey forkless | 6 | 37.0 (36.1-38.4) | 0.0 | 0 (1) | 12.7 | 35.8 | 0.0 | 1.66 | 6.2 (7.5) | - | - | - | - | - |
+| small | 50,000 | stock | 6 | 28.6 (26.6-30.1) | 31.8 | 3128 (3173) | 12.5 | 0.0 | 28.5 | 0.43 | 29.5 (30.5) | 0.39 (0.29-0.45) | 0.65 | 33.7 (34.0) | 49984 (100%) | 0.0 |
+| small | 50,000 | hybrid | 6 | 25.9 (25.1-26.7) | 1.5 | 4 (5) | 11.5 | 25.7 | 2.4 | 0.45 | 1.1 (1.7) | 0.38 (0.36-0.41) | 0.73 | 6.3 (16.9) | 49999 (100%) | 0.0 |
+| small | 50,000 | Valkey forkless | 6 | 41.8 (40.2-43.2) | 0.0 | 21 (21) | 28.4 | 41.5 | 0.0 | 1.06 | 2.1 (3.1) | 1.27 (1.08-1.64) | 1.60 | 4.9 (5.0) | 49999 (100%) | 0.0 |
+| small | 200,000 | stock | 6 | 28.8 (28.1-29.6) | 36.1 | 3623 (3624) | 15.9 | -0.0 | 28.6 | 0.45 | 34.1 (35.8) | 1.11 (1.07-1.17) | 1.55 | 38.6 (39.5) | 193704 (97%) | 0.5 |
+| small | 200,000 | hybrid | 6 | 23.8 (23.4-24.2) | 1.5 | 6 (6) | 16.6 | 23.6 | 2.2 | 0.46 | 1.1 (1.3) | 1.09 (1.05-1.22) | 1.25 | 4.5 (5.5) | 193955 (97%) | 0.0 |
+| small | 200,000 | Valkey forkless | 6 | 44.0 (42.7-45.1) | 0.0 | 90 (90) | 40.5 | 43.7 | 0.0 | 1.29 | 11.7 (12.6) | 2.00 (1.92-2.08) | 2.80 | 16.4 (16.7) | 195600 (98%) | 7.7 |
+
+- **Save time.** Hybrid takes 0.53 to 0.64 of stock's time on mixed and mixed1m (17.0 to 18.0 s
+  against 30.3 to 32.3 s, 23.7 to 24.1 s against 37.6 to 38.2 s) and 0.83 to 0.96 on small (23.8
+  to 26.5 s against 27.5 to 28.8 s). Valkey forkless takes 37 to 56 s: hybrid is 0.38 to 0.47 of
+  it on mixed and mixed1m, 0.54 to 0.72 on small.
+- **Memory under writes.** Stock: 2.0 to 3.6 GB, the copy-on-write of most of the dataset. Hybrid:
+  4 to 6 MB on small; on mixed and mixed1m 0.5 to 1.8 GB, 25% to 53% of stock, which is the
+  child's copy-on-write of the hashes above the cap. Valkey forkless: 8 to 90 MB in every cell. On
+  small hybrid is under Valkey (4 and 6 MB against 21 and 90 MB). Idle: 0 to 7 MB for all three,
+  except hybrid on mixed1m, 105 MB: the scan thread's output queued for the child (peak 85 MB,
+  bound `hybrid-snapshot-max-queued-bytes` 100 MB).
+- **The fork stall.** Stock's fork takes 29 to 42 ms and is its worst latency in every cell (PING
+  max 27 to 41 ms, write max 34 to 45 ms). Hybrid: 1.5 ms on small (PING max 1.1 to 1.4 ms, write
+  max 4.5 and 6.3 ms, one repetition 16.9 ms) and 16 to 22 ms on mixed and mixed1m (PING max 15
+  to 22 ms, write max 21 to 27 ms). Valkey has no fork: PING max 1.9 to 11.7 ms.
+- **Latency below the max.** Hybrid's write p99 equals stock's on small (0.38 against 0.39 ms at
+  50k, 1.09 against 1.11 ms at 200k) and is 0.1 to 0.16 ms above it on mixed and mixed1m (0.54 to
+  0.58 against 0.41 to 0.42 ms at 50k, 1.62 against 1.51 ms at 200k; the ranges overlap). PING p99
+  is 0.40 to 0.66 ms for both. Valkey's PING p99 is 0.8 to 1.8 ms in every cell, idle included,
+  and its write p99 is 1.1 to 2.0 ms where it holds the rate.
+- **Valkey forkless does not hold the write rate on values it cannot clone.** It reaches 94% of
+  50k on mixed (write p99 11.7 ms), 81% of 200k on mixed (under the target for the whole save,
+  worst write 6.7 to 9.3 s) and 78% of 50k on mixed1m, where the worst write is 20.6 to 25.7 s in
+  all six repetitions. PING max stays under 2.2 ms there: clients are blocked (16 at the peak; 12
+  and 19 on mixed), the server is not. Its source at this commit (`bgiteration.c`, `addEarlyIterationKey`,
+  `tryCloneDbEntry`) queues a key that is written before the save reached it ahead of the others,
+  clones the value only if it is a string of at most 512 bytes (pool 1 MB) and otherwise blocks
+  the writer until the thread has serialized the key. With 20% hot keys it reaches 98%. On small
+  all three reach the target (97% to 100%). Stock and hybrid reach 97% to 100% in every cell.
+- **CPU.** Main thread, threads and child together: idle 27.9 to 38.1 s stock, 29.1 to 37.6 s
+  hybrid, 48.4 to 59.3 s Valkey; under writes 41.0 to 53.6 s, 39.5 to 47.8 s and 67.9 to 84.2 s.
+  Valkey's main thread works 12.7 to 12.9 s per idle save (0.02 s per second of save for the
+  other two) and is 84% to 92% busy at 200k.
+- **Hybrid's main thread serializes the keys it writes ahead of the scan**
+  (`hybrid_snapshot_save_main_keys`): 2.15M of the 18.9M keys on small at 200k, 0.87M on mixed.
+  That is why it is busier than stock's at 200k (0.70 against 0.55 and 0.77 against 0.65 CPU-s
+  per second of save; equal within 0.03 at 50k) and why the save gets shorter under load on small
+  (26.5 s idle, 23.8 s at 200k).
+- **The window at the new defaults in these cells:** 5 to 36 waiting writes per save, 12 to 134 us
+  of waiting per save in total, worst single wait 346 us (mixed1m, 50k); the thread stalls at the
+  window's edge 0 to 5 times per save, under 0.5 ms in total.
+
+**Not covered in part B:** one instance; Valkey at one commit and its defaults; the byte-weighted
+write mix sends most writes on mixed and mixed1m to values Valkey cannot clone, its least
+favourable case, and no cell writes only small strings on a mixed dataset; RDB formats and loaded
+sizes differ (Valkey 3.78 to 3.97 GB, Redis 3.85 to 4.09 GB); no replication.
+
+### Part B1: the same three on one core
+
+`run169.sh h2h1 hybrid-w512b32`: the server, its threads and its child share vCPU 0
+(`SERVER_CPUS=0`); the load keeps its 8 vCPUs. mixed, mixed1m and small, idle and at 20k and 50k
+writes/s, 3 repetitions per cell (mixed1m ran afterwards: `run169.sh h2h1 hybrid-w512b32 mixed1m:16`).
+All 81 rows are `ok` and every Valkey save is forkless. Columns as part B.
+
+| dataset | rate | config | n | save s (range) | fork ms | extra memory MB, mean (max) | main CPU s | threads CPU s | child CPU s | PING p99 ms | PING max ms, mean (worst) | load p99 ms (range) | load p99.9 ms | load max ms, mean (worst) | achieved writes/s | stalled s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| mixed | 0 | stock | 3 | 31.5 (31.2-31.8) | 33.5 | 1 (1) | 0.3 | 0.0 | 31.1 | 1.61 | 32.5 (32.6) | - | - | - | - | - |
+| mixed | 0 | hybrid | 3 | 32.3 (31.5-33.0) | 18.6 | 6 (7) | 0.3 | 15.2 | 16.8 | 3.09 | 17.8 (18.0) | - | - | - | - | - |
+| mixed | 0 | Valkey forkless | 3 | 49.4 (48.0-50.2) | 0.0 | 1 (1) | 10.8 | 37.7 | 0.0 | 3.75 | 6.9 (7.8) | - | - | - | - | - |
+| mixed | 20,000 | stock | 3 | 37.6 (37.3-38.1) | 35.1 | 2362 (2379) | 5.5 | 0.0 | 32.2 | 3.26 | 31.7 (33.1) | 3.02 (3.00-3.05) | 4.08 | 36.2 (36.6) | 19994 (100%) | 0.0 |
+| mixed | 20,000 | hybrid | 3 | 37.4 (36.6-38.4) | 19.6 | 1128 (1143) | 5.0 | 15.0 | 17.4 | 5.09 | 54.4 (124.6) | 4.78 (4.77-4.80) | 6.20 | 55.7 (124.7) | 19986 (100%) | 0.3 |
+| mixed | 20,000 | Valkey forkless | 3 | 55.6 (55.4-55.8) | 0.0 | 8 (8) | 16.0 | 38.7 | 0.0 | 2.83 | 5.6 (6.5) | 12.26 (12.06-12.51) | 17.54 | 23.2 (24.0) | 17582 (88%) | 31.3 |
+| mixed | 50,000 | stock | 3 | 47.1 (46.3-47.4) | 38.2 | 3274 (3281) | 14.9 | 0.0 | 32.3 | 3.73 | 38.5 (41.3) | 3.63 (3.61-3.66) | 4.74 | 39.7 (42.0) | 49981 (100%) | 0.0 |
+| mixed | 50,000 | hybrid | 3 | 43.0 (42.6-43.3) | 19.8 | 1699 (1702) | 11.2 | 14.8 | 17.3 | 5.13 | 18.4 (19.5) | 5.34 (5.28-5.42) | 6.82 | 22.3 (23.5) | 49991 (100%) | 0.0 |
+| mixed | 50,000 | Valkey forkless | 3 | 59.6 (58.5-60.8) | 0.0 | 16 (17) | 20.9 | 38.6 | 0.0 | 4.09 | 5.1 (5.2) | 19.75 (19.66-19.84) | 22.99 | 30.1 (32.6) | 43271 (87%) | 30.7 |
+| mixed1m | 0 | stock | 3 | 39.1 (37.9-40.4) | 36.1 | 1 (1) | 0.4 | 0.0 | 38.6 | 1.70 | 36.9 (40.6) | - | - | - | - | - |
+| mixed1m | 0 | hybrid | 3 | 38.3 (37.6-38.7) | 19.1 | 104 (120) | 0.4 | 14.8 | 23.0 | 2.96 | 18.2 (18.9) | - | - | - | - | - |
+| mixed1m | 0 | Valkey forkless | 3 | 60.4 (59.2-61.5) | 0.0 | 1 (1) | 10.8 | 45.2 | 0.0 | 3.37 | 7.8 (13.5) | - | - | - | - | - |
+| mixed1m | 20,000 | stock | 3 | 44.0 (43.6-44.6) | 37.4 | 2532 (2547) | 6.1 | 0.0 | 38.0 | 3.27 | 37.5 (42.4) | 3.06 (3.03-3.08) | 4.06 | 39.7 (42.3) | 19994 (100%) | 0.0 |
+| mixed1m | 20,000 | hybrid | 3 | 44.4 (42.7-45.9) | 19.7 | 1270 (1289) | 5.6 | 14.9 | 24.0 | 4.74 | 19.1 (19.4) | 4.41 (4.24-4.51) | 5.87 | 21.0 (21.2) | 19999 (100%) | 0.0 |
+| mixed1m | 20,000 | Valkey forkless | 3 | 57.9 (56.4-59.1) | 0.0 | 4 (4) | 13.3 | 44.7 | 0.0 | 2.65 | 7.3 (13.4) | 4.83 (4.64-4.94) | 6.42 | 24037.7 (25183.3) | 15318 (77%) | 9.0 |
+| mixed1m | 50,000 | stock | 3 | 56.9 (56.2-57.5) | 38.6 | 3363 (3365) | 17.7 | 0.0 | 39.4 | 3.75 | 36.9 (38.2) | 3.67 (3.64-3.69) | 4.65 | 40.4 (40.6) | 49982 (100%) | 0.0 |
+| mixed1m | 50,000 | hybrid | 3 | 51.8 (51.1-52.7) | 20.3 | 1795 (1798) | 13.7 | 14.9 | 23.4 | 5.06 | 21.1 (22.4) | 5.21 (5.18-5.25) | 6.50 | 23.0 (24.8) | 49993 (100%) | 0.0 |
+| mixed1m | 50,000 | Valkey forkless | 3 | 61.3 (60.2-62.2) | 0.0 | 9 (9) | 16.7 | 44.9 | 0.0 | 4.03 | 4.9 (5.0) | 4.57 (4.42-4.74) | 8.05 | 24240.2 (25026.9) | 38540 (77%) | 10.3 |
+| small | 0 | stock | 3 | 28.8 (28.3-29.2) | 28.7 | 1 (1) | 0.3 | 0.0 | 28.5 | 1.80 | 27.5 (28.6) | - | - | - | - | - |
+| small | 0 | hybrid | 3 | 28.2 (27.7-28.9) | 1.5 | 0 (0) | 0.2 | 26.5 | 1.4 | 0.81 | 3.7 (3.8) | - | - | - | - | - |
+| small | 0 | Valkey forkless | 3 | 47.3 (47.0-47.7) | 0.0 | 1 (1) | 10.8 | 36.1 | 0.0 | 3.58 | 7.9 (8.9) | - | - | - | - | - |
+| small | 20,000 | stock | 3 | 33.0 (32.4-33.5) | 31.9 | 2312 (2330) | 4.2 | -0.0 | 28.8 | 3.31 | 31.0 (34.9) | 2.39 (2.37-2.43) | 4.11 | 33.0 (36.8) | 19993 (100%) | 0.0 |
+| small | 20,000 | hybrid | 3 | 31.7 (30.9-32.2) | 1.5 | 3 (3) | 3.8 | 26.4 | 1.5 | 2.98 | 4.4 (4.6) | 2.05 (2.03-2.09) | 3.91 | 6.2 (7.6) | 19999 (100%) | 0.0 |
+| small | 20,000 | Valkey forkless | 3 | 54.1 (53.8-54.5) | 0.0 | 7 (7) | 16.2 | 37.0 | 0.0 | 2.96 | 3.5 (3.6) | 9.69 (9.57-9.87) | 12.80 | 20.0 (21.6) | 18684 (93%) | 30.3 |
+| small | 50,000 | stock | 3 | 41.9 (41.6-42.2) | 36.3 | 3408 (3413) | 13.1 | 0.0 | 29.1 | 3.67 | 34.6 (35.0) | 3.53 (3.50-3.56) | 4.67 | 38.4 (38.6) | 49979 (100%) | 0.0 |
+| small | 50,000 | hybrid | 3 | 40.8 (39.3-41.6) | 1.5 | 5 (5) | 14.2 | 25.3 | 1.5 | 3.39 | 4.3 (4.6) | 3.14 (3.13-3.15) | 4.45 | 7.1 (7.5) | 49998 (100%) | 0.0 |
+| small | 50,000 | Valkey forkless | 3 | 62.9 (62.2-64.1) | 0.0 | 22 (23) | 25.3 | 37.5 | 0.0 | 3.30 | 9.3 (14.5) | 5.23 (5.18-5.26) | 9.41 | 45.2 (49.2) | 49559 (99%) | 8.0 |
+
+- **Save time is now the CPU the save needs, and hybrid equals stock:** 0.91 to 1.03 of its time
+  (mixed 32.3 / 37.4 / 43.0 s against 31.5 / 37.6 / 47.1 s, mixed1m 38.3 / 44.4 / 51.8 s against
+  39.1 / 44.0 / 56.9 s, small 28.2 / 31.7 / 40.8 s against 28.8 / 33.0 / 41.9 s). The scan thread
+  and the child no longer run in parallel. Valkey forkless takes 47 to 63 s; hybrid is 0.59 to
+  0.85 of it.
+- **Stock and hybrid hold the write rate in every cell (100%); Valkey forkless does not on mixed
+  and mixed1m:** on mixed 88% of 20k and 87% of 50k, on mixed1m 77% of both with a worst write of
+  23 to 25 s in every save, on small 93% of 20k and 99% of 50k. The load has 5 connections at 20k
+  and 8 at 50k and a blocked writer holds its connection, which is how the lower rate is the one
+  missed on small. Its write p99 is 4.6 to 19.8 ms against 2.1 to 5.3 ms for hybrid and 2.4 to
+  3.7 ms for stock. On mixed1m its p99 (4.8 and 4.6 ms) is near hybrid's (4.4 and 5.2 ms):
+  fewer than 0.1% of its writes are delayed there (p99.9 6 to 8 ms) and those wait for seconds.
+- **Memory and the fork are as on 8 cores:** under writes stock 2.3 to 3.4 GB, hybrid 3 to 5 MB
+  on small, 1.1 to 1.7 GB on mixed (48% and 52% of stock) and 1.3 to 1.8 GB on mixed1m (50% and
+  53%), Valkey 4 to 22 MB. Idle on mixed1m hybrid holds 104 MB, the queue of serialized values
+  (105 MB on 8 cores). Fork 29 to 39 ms stock; hybrid 1.5 ms on small, 19 to 20 ms on mixed and
+  mixed1m.
+- **On mixed and mixed1m, hybrid's latency below the max is worse than stock's:** the main thread
+  shares the core with two busy threads of control (scan thread, child) instead of one. PING p99
+  3.0 to 3.1 ms idle and 4.7 to 5.1 ms under writes against 1.6 to 1.7 and 3.3 to 3.8 ms; write
+  p99 4.4 to 5.3 ms against 3.0 to 3.7 ms. The worst write is the fork in both: 21 to 25 ms
+  against 36 to 42 ms (leaving out the pause below). On small, where the child has almost
+  nothing to do, hybrid is ahead: PING p99 0.8 ms idle against 1.8 ms, write p99 2.05 and
+  3.14 ms against 2.39 and 3.53 ms, write max 6 to 7 ms against 33 to 38 ms.
+- **A write that waits for the scan thread waits for the scheduler:** 1 to 7 ms on one core (the
+  thread is not running while the main thread is) against microseconds on 8 cores. 1 to 14 writes
+  per save wait, 2 to 43 ms per save in total.
+- **One pause of 125 ms, not explained:** hybrid, mixed, 20k, the second of three repetitions.
+  The PING probe and the load both saw it (124.6 and 124.7 ms); the server's latency monitor
+  recorded nothing longer than the fork (19 ms) in that save, so the main thread was not inside a
+  command. The other 26 hybrid saves of this part have a PING max of 3.5 to 22.4 ms.
+  **It did not recur in 8 more saves of that cell** (`run169-outlier.csv`: hybrid alone, mixed,
+  20k, one core): PING max 19.5 to 33.2 ms and worst write 24.2 to 36.7 ms, every one at the
+  fork (`ping_max_at_s` 0.0; fork 23 ms). So it is 1 of 35 hybrid saves on one core, and its
+  place in the save is not known (the first run did not record it).
+
+**Not covered in part B1:** 3 repetitions; no 200k cell; one instance; the window and batch were
+not swept on one core.
+
+### Part C: the dump is the dataset at the fork, at window 512 and batch 32
+
+`wverify.sh` with both knobs set (`EXTRA_SETUP`): populate 1.44M keys (strings, hashes, lists),
+`DEBUG DIGEST`, `BGSAVE`, then max-rate overwrites, deletes, appends, hash and list edits and new
+keys until the save ends; the dump is loaded into a second server and the digests compared.
+
+| mode | iterations | dumps equal to the fork instant | saves ok | pullbacks/save | waits/save (range) | wait total us/save | longest wait us | waits >= 0.1 ms |
+|---|---|---|---|---|---|---|---|---|
+| standalone | 8 | 8 | 8 | 789 | 81 (70-95) | 216 | 22 | 0 |
+| cluster, one node owning the 16384 slots | 4 | 4 | 4 | 875 | 22 (11-27) | 46 | 7 | 0 |
+
+- All 12 dumps equal the dataset at the fork while writes collided with the scan 800 to 900 times
+  per save.
+- Not covered: 12 saves of 1.4M keys, about 2 s each; no sanitizer build on this host; the
+  cluster run is one node, no migration.
+
+### Part D: the cost of plain commands, no save running
+
+`cmdbench.sh`: stock (`ff28c55fc`), the branch with `hybrid-snapshot no` (*off*) and with
+`hybrid-snapshot yes` (*on*), each loading one RDB of 12.3M keys (5.2 GB): 10M strings of 100 B,
+300k strings of 8 KB, 2M listpack hashes of 8 fields x 32 B, one hash of 1M fields. The server's
+main thread is alone on vCPU 0, `io-threads 1`; `redis-benchmark -c 50 --threads 6` on 8 other
+vCPUs, random existing keys, so SET and HSET overwrite and GET and HGET hit. 2M requests per test
+at pipeline 1, 20M at pipeline 200 (the 8 KB tests 1M and 3M). 5 repetitions, the config order
+rotated; cells are medians and each "vs stock" is a ratio of medians. Instructions and cycles are
+the server's (`perf stat -p`) for the test's duration, divided by the requests.
+
+Throughput has a resolution of about 2% here: `redis-benchmark` with threads ends a test on a
+250 ms timer, against tests of about 12 s. Instructions per request are the precise column.
+
+| test | pipeline | n | stock k req/s (spread) | off vs stock | on vs stock | spread off / on | stock p50 / p99 ms | off p50 / p99 | on p50 / p99 | stock instr/req | off vs stock | on vs stock | stock cycles/req | off vs stock | on vs stock |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| get100 | 1 | 5/5/5 | 167 (2.0%) | -2.0% | +0.0% | 2.1% / 2.0% | 0.279 / 0.575 | 0.279 / 0.583 | 0.279 / 0.575 | 19936 | -0.0% | -0.0% | 21351 | +0.4% | -0.9% |
+| set100 | 1 | 5/5/5 | 163 (2.0%) | +0.0% | -3.9% | 0.0% / 2.0% | 0.287 / 0.591 | 0.287 / 0.583 | 0.295 / 0.607 | 21139 | +0.4% | +3.8% | 21745 | -0.4% | +2.4% |
+| get8k | 1 | 5/5/5 | 118 (2.9%) | +0.0% | +0.0% | 0.0% / 0.0% | 0.399 / 0.815 | 0.399 / 0.807 | 0.399 / 0.815 | 22439 | -0.1% | -0.0% | 29860 | -0.1% | +0.3% |
+| set8k | 1 | 5/5/5 | 108 (0.0%) | +0.0% | +0.0% | 0.0% / 0.0% | 0.431 / 0.879 | 0.431 / 0.879 | 0.431 / 0.879 | 22840 | +0.3% | +1.0% | 32437 | +0.4% | +0.8% |
+| hget_small | 1 | 5/5/5 | 163 (2.0%) | -2.0% | +0.0% | 2.0% / 0.0% | 0.287 / 0.591 | 0.287 / 0.591 | 0.287 / 0.591 | 20964 | -0.1% | -0.1% | 21765 | +0.2% | -0.1% |
+| hset_small | 1 | 5/5/5 | 157 (2.0%) | +2.0% | +0.0% | 2.0% / 2.0% | 0.295 / 0.607 | 0.287 / 0.599 | 0.295 / 0.607 | 21884 | +0.3% | +0.3% | 22373 | -0.7% | -0.0% |
+| hget_big | 1 | 5/5/5 | 178 (0.0%) | +0.0% | +0.0% | 0.0% / 0.0% | 0.255 / 0.535 | 0.255 / 0.535 | 0.255 / 0.535 | 20756 | -0.1% | -0.1% | 19709 | -0.2% | -0.5% |
+| hset_big | 1 | 5/5/5 | 178 (2.2%) | -2.2% | -2.2% | 0.0% / 2.2% | 0.263 / 0.543 | 0.263 / 0.543 | 0.263 / 0.543 | 21735 | +0.3% | +0.3% | 19978 | +0.6% | +0.7% |
+| get100 | 200 | 5/5/5 | 1598 (0.1%) | +0.0% | +2.0% | 0.1% / 2.0% | 5.559 / 6.447 | 5.527 / 6.447 | 5.431 / 6.359 | 4505 | -0.1% | -0.2% | 2186 | +0.4% | -0.9% |
+| set100 | 200 | 5/5/5 | 1630 (2.0%) | -3.9% | -17.0% | 3.9% / 4.9% | 3.807 / 4.831 | 3.895 / 4.943 | 4.679 / 6.023 | 5838 | +1.3% | +13.3% | 2172 | +2.7% | +20.8% |
+| get8k | 200 | 5/5/5 | 169 (10.3%) | +6.0% | +2.9% | 2.9% / 7.3% | 19.903 / 38.175 | 14.431 / 36.415 | 13.983 / 33.951 | 19021 | -11.0% | -6.7% | 21018 | -5.6% | -3.4% |
+| set8k | 200 | 5/5/5 | 285 (2.5%) | +2.4% | -2.4% | 2.4% / 2.3% | 1.343 / 1.639 | 1.367 / 1.639 | 1.439 / 1.767 | 10195 | -0.2% | +1.0% | 12200 | -1.0% | +3.8% |
+| hget_small | 200 | 5/5/5 | 1566 (2.0%) | -1.9% | -0.0% | 2.0% / 1.9% | 5.855 / 6.503 | 5.863 / 6.487 | 5.767 / 6.479 | 5399 | -0.4% | -0.5% | 2244 | +1.6% | +1.3% |
+| hset_small | 200 | 5/5/5 | 1228 (1.5%) | -3.0% | -3.0% | 1.5% / 1.5% | 7.647 / 8.383 | 7.839 / 8.575 | 7.823 / 8.487 | 6430 | +1.0% | +1.0% | 2895 | +2.6% | +2.1% |
+| hget_big | 200 | 5/5/5 | 1507 (1.9%) | -1.9% | -0.0% | 1.9% / 1.9% | 6.055 / 6.767 | 6.183 / 6.919 | 6.071 / 6.847 | 5153 | +0.9% | -0.5% | 2316 | +3.3% | +2.0% |
+| hset_big | 200 | 5/5/5 | 1377 (3.4%) | -3.3% | -3.3% | 3.3% / 6.7% | 6.711 / 7.423 | 6.975 / 7.727 | 6.799 / 7.575 | 6253 | +2.2% | +1.1% | 2568 | +3.3% | +2.6% |
+
+| config | n | keys | used_memory MB | RSS MB | allocator frag MB | allocator rss MB |
+|---|---|---|---|---|---|---|
+| up | 5 | 12300001 | 5315 | 5365 | 0 | 48 |
+| off | 5 | 12300001 | 5315 | 5365 | 0 | 48 |
+| on | 5 | 12300001 | 5315 | 5365 | 0 | 50 |
+
+- **Reads cost the same.** GET and HGET, small and big: instructions per request -0.5% to +0.9%
+  off and on, throughput within one resolution step, p50 and p99 at pipeline 1 identical.
+- **Compiled in but off, writes cost 0.3% to 2.2% more instructions** (SET 100 B +1.3%, HSET
+  +1.0% and +2.2% at pipeline 200; +0.3% to +0.4% at pipeline 1) and up to 3.3% more cycles.
+  Throughput at pipeline 200 reads 3% to 4% lower, one to two resolution steps.
+- **On, SET of a 100 B string is the one command that stands out:** +13.3% instructions and +20.8%
+  cycles per request, -17% throughput at pipeline 200; +3.8% instructions and -3.9% throughput at
+  pipeline 1, p50 0.295 against 0.287 ms. The other writes are as with the feature off (HSET
+  +1.0% to +1.1% instructions, SET 8 KB +1.0%; an 8 KB value is over the small-value limit and
+  stays in the default heap).
+- **Why (a profile of the three under SET at pipeline 200, `prof169.sh`):** stock keeps the buffer
+  the argument was parsed into as the stored value. With the feature on the value has to be in
+  the arena, so `_hybsnapEnsureValueArena` allocates there, copies and frees the original. Of the
+  783 extra instructions per SET, `je_mallocx` is 163, `je_malloc_usable_size` 163 and
+  `je_sdallocx_default` 122. Of the 508 extra cycles, `je_malloc_usable_size` alone is 351: the
+  arena path asks the allocator for the size of the block it just allocated
+  (`hybridArenaTryAlloc`, and again in `zmalloc_hybrid_usable_slow`), a lookup of allocator
+  metadata that is cold for a block taken from the arena's cache, where stock's
+  `je_malloc_with_usize` returns the size with no lookup. TASK-1.70 prototypes both remedies.
+- **GET of 8 KB at pipeline 200 is not a CPU measurement:** 1.6 MB of replies per batch make it
+  network-bound, stock's five repetitions spread 10.3% and its instructions per request move with
+  them.
+- **Memory is the same:** `used_memory` 5315 MB and RSS 5365 MB for all three after the load.
+
+**Not covered in part D:** `io-threads` above 1; values between 45 B and the limit other than
+100 B; MSET, APPEND, lists, sets and sorted sets; a save running; the profile's call graphs did
+not unwind through jemalloc, so the callers above are from the source.
+
+## Run 170 (2026-12-08): SET with the feature on: computing the arena block's size and a value-argument hint for the parser (TASK-1.70), c7i.4xlarge
+
+- **Why:** Run 169 part D: SET of a 100 B value costs +13% instructions and +21% cycles with
+  `hybrid-snapshot yes`, and the profile puts 351 of the 508 extra cycles in
+  `je_malloc_usable_size`. Two remedies, built as three trees from the instance's *hybrid* tree:
+  - **s** (size): `hybridArenaTryAlloc()` computes the block's usable size with `je_nallocx()`
+    instead of asking the allocator, `zmalloc_hybrid_usable_slow()` returns it, and
+    `_hybsnapEnsureValueArena()` takes a raw string's size from its sds header.
+  - **h** (hint): a command names the arguments it keeps as a string value (SET, SETNX, SETEX,
+    PSETEX, GETSET, MSET, MSETNX, MSETEX); the parser builds such an argument, when it is above
+    44 bytes and within the small class, in the arena, so SET keeps it with no copy.
+  - **sh:** both.
+- **Method:** `cmdbench.sh` as in Run 169 part D (same instance, same `base.rdb`: 12.3M keys,
+  5.2 GB; one server thread on vCPU 0, `redis-benchmark` with 50 clients), no save running.
+  `up` = stock `ff28c55fc`, `on` = the *hybrid* tree unchanged. 5 repetitions, the order of the
+  configs rotating; medians. New test `set1k`: SET of a 1 KB value over 1M keys that are not in
+  the RDB (run last: it adds them, then overwrites).
+- **Files:** `run170-set.csv` (part A), `run170-all.csv` (part B),
+  `run170-queue-{8core,1core,warm}.csv` and `queue170.sh` (part Q); patches and scripts in the session scratchpad
+  (`S.patch`, `H.patch`, `SH.patch`, `proto170.sh`); table by `run170-table.py`. The prototype is
+  the worktree `.worktrees/arg-arena` (branch `proto-arg-arena`), not committed.
+
+### Part A: the string tests
+
+Per config: throughput, instructions per request and cycles per request against stock, and the
+spread of its repetitions' throughput.
+
+| test | pipeline | n | up k req/s (spread) | up instr/req | up cycles/req | on: req/s, instr, cycles (spread) | s: req/s, instr, cycles (spread) | h: req/s, instr, cycles (spread) | sh: req/s, instr, cycles (spread) |
+|---|---|---|---|---|---|---|---|---|---|
+| get100 | 1 | 5/5/5/5/5 | 163 (2.1%) | 19938 | 21367 | +2.1%, -0.0%, -0.3% (0.0%) | +2.1%, -0.0%, -0.6% (0.0%) | +2.1%, +0.0%, -1.0% (0.0%) | +2.1%, +0.1%, -1.0% (2.0%) |
+| set100 | 1 | 5/5/5/5/5 | 163 (0.0%) | 21135 | 21647 | -2.0%, +3.8%, +2.6% (2.0%) | +0.0%, +3.3%, +0.7% (2.0%) | -2.0%, +3.0%, +2.4% (2.0%) | +0.0%, +2.5%, +0.1% (2.0%) |
+| set1k | 1 | 5/5/5/5/5 | 154 (0.0%) | 22388 | 22965 | -3.7%, +4.4%, +2.4% (0.0%) | -3.7%, +3.9%, +1.7% (0.0%) | -3.7%, +3.2%, +1.9% (0.0%) | -3.7%, +2.8%, +1.0% (3.9%) |
+| set8k | 1 | 5/5/5/5/5 | 108 (0.0%) | 22841 | 32574 | +0.0%, +1.0%, +0.4% (0.0%) | +0.0%, +0.9%, -0.2% (0.0%) | -0.0%, +1.2%, +0.8% (2.6%) | -0.0%, +1.1%, -0.2% (0.0%) |
+| get100 | 200 | 5/5/5/5/5 | 1598 (2.0%) | 4505 | 2185 | +2.0%, -0.2%, -0.6% (2.0%) | +2.0%, -0.2%, -1.2% (0.0%) | -0.0%, +0.2%, +0.3% (0.0%) | -0.0%, +0.2%, +1.1% (0.0%) |
+| set100 | 200 | 5/5/5/5/5 | 1630 (2.0%) | 5839 | 2174 | -16.9%, +13.7%, +20.3% (3.4%) | -7.5%, +11.8%, +8.3% (1.9%) | -15.5%, +10.6%, +17.3% (1.8%) | -7.6%, +8.8%, +7.5% (0.1%) |
+| set1k | 200 | 5/5/5/5/5 | 856 (0.1%) | 7098 | 3943 | -6.7%, +12.6%, +10.4% (6.4%) | +0.0%, +11.3%, +3.8% (0.1%) | -6.7%, +8.6%, +11.5% (0.1%) | +0.0%, +7.7%, +3.5% (6.7%) |
+| set8k | 200 | 5/5/5/5/5 | 299 (4.7%) | 9971 | 11868 | -7.0%, +2.9%, +7.1% (2.3%) | -2.4%, +2.8%, +2.1% (2.4%) | -7.0%, +3.1%, +6.6% (2.3%) | -2.4%, +3.7%, +1.8% (2.4%) |
+
+- **The size computation recovers most of the cycles; the hint recovers little.** SET of 100 B
+  at pipeline 200, against stock: cycles per request +20.3% as built, +8.3% with the size
+  computation, +17.3% with the hint, +7.5% with both; throughput -16.9%, -7.5%, -15.5%, -7.6%.
+- **What the hint adds on top of the size computation** (sh against s, pipeline 200): 3.0 to 3.6
+  points fewer instructions (set100 +11.8% to +8.8%, set1k +11.3% to +7.7%), under one point of
+  cycles, no change in throughput. The copy it removes is cheap next to the lookup.
+- **The hint alone moves the lookups, it does not remove them:** the argument is now an arena
+  block at parse time, and the same three size lookups run on it.
+- **SET of 8 KB, a value over the cap, also paid a lookup:** +7.1% cycles and -7.0% throughput at
+  pipeline 200 as built, +2.1% and -2.4% with the size computation (the classification read the
+  allocation's size before deciding the value stays out).
+- **Pipeline 1:** SET of 100 B is +2.6% cycles as built and +0.1% to +0.7% with the size
+  computation; throughput moves in steps of 2%, the benchmark's resolution.
+- **What is left with both, SET of 100 B at pipeline 200:** +8.8% instructions, +7.5% cycles,
+  -7.6% throughput against stock. Not profiled in this run; in Run 169's profile the other
+  extra instructions were in `je_mallocx` and `je_sdallocx_default`, the allocation and free
+  with explicit arena flags.
+- **GET is unchanged** by any of the three (within 0.3% of stock's instructions).
+
+**Not covered in part A:** `io-threads` above 1 (the hint applies only to arguments parsed on the
+main thread); the instance-side move counter did not print (`cmdbench.sh` starts the server
+without `enable-debug-command`), so "no copy with the hint" rests on the laptop test; MSET and
+the other hinted commands were not measured, only SET.
+
+### Part B: the hint with the size computation on every test, feature on and off
+
+`cmdbench.sh`, all nine tests, 3 repetitions, medians. `sh` and `on` run with
+`hybrid-snapshot yes`; `shoff` and `off` are the same two builds with `hybrid-snapshot no`. No
+stock config in this part.
+
+Feature on, `sh` against `on`:
+
+| test | pipeline | n | on k req/s (spread) | on instr/req | on cycles/req | sh: req/s, instr, cycles (spread) |
+|---|---|---|---|---|---|---|
+| get100 | 1 | 3/3 | 167 (0.0%) | 19928 | 21223 | +0.0%, +0.1%, -0.2% (2.0%) |
+| set100 | 1 | 3/3 | 157 (0.0%) | 21959 | 22321 | +4.1%, -1.4%, -2.8% (2.0%) |
+| set1k | 1 | 3/3 | 148 (3.6%) | 23387 | 23638 | +0.0%, -1.7%, -1.6% (3.9%) |
+| get8k | 1 | 3/3 | 118 (2.9%) | 22431 | 29997 | +0.0%, +0.0%, -0.2% (0.0%) |
+| set8k | 1 | 3/3 | 108 (2.6%) | 23071 | 32672 | +0.0%, +0.1%, -0.1% (0.0%) |
+| hget_small | 1 | 3/3 | 163 (2.0%) | 20938 | 21703 | +0.0%, +0.1%, +0.0% (0.0%) |
+| hset_small | 1 | 3/3 | 157 (2.0%) | 21953 | 22162 | -0.0%, +0.2%, +1.0% (0.0%) |
+| hget_big | 1 | 3/3 | 178 (0.0%) | 20730 | 19731 | +0.0%, +0.1%, +0.1% (0.0%) |
+| hset_big | 1 | 3/3 | 174 (0.0%) | 21809 | 20070 | +0.0%, +0.1%, +0.2% (0.0%) |
+| get100 | 200 | 3/3 | 1630 (2.1%) | 4497 | 2162 | -2.0%, +0.4%, +1.9% (2.0%) |
+| set100 | 200 | 3/3 | 1331 (4.9%) | 6641 | 2635 | +13.2%, -4.3%, -11.8% (1.9%) |
+| set1k | 200 | 3/3 | 749 (6.7%) | 7988 | 4423 | +6.6%, -4.4%, -7.3% (7.2%) |
+| get8k | 200 | 3/3 | 174 (7.0%) | 17357 | 20065 | -0.0%, +4.3%, +1.6% (10.0%) |
+| set8k | 200 | 3/3 | 279 (2.3%) | 10325 | 12701 | +2.4%, +1.1%, -3.3% (2.4%) |
+| hget_small | 200 | 3/3 | 1536 (2.0%) | 5373 | 2260 | -0.0%, +0.5%, +0.7% (0.0%) |
+| hset_small | 200 | 3/3 | 1210 (1.5%) | 6491 | 2944 | -2.9%, +0.6%, +2.0% (4.3%) |
+| hget_big | 200 | 3/3 | 1479 (1.9%) | 5130 | 2355 | +1.9%, +1.9%, -1.4% (5.6%) |
+| hset_big | 200 | 3/3 | 1309 (5.0%) | 6319 | 2695 | -0.0%, +1.7%, -0.5% (3.3%) |
+
+Feature off, `shoff` against `off`:
+
+| test | pipeline | n | off k req/s (spread) | off instr/req | off cycles/req | shoff: req/s, instr, cycles (spread) |
+|---|---|---|---|---|---|---|
+| get100 | 1 | 3/3 | 163 (2.1%) | 19937 | 21224 | +0.0%, +0.1%, +0.3% (2.1%) |
+| set100 | 1 | 3/3 | 160 (2.0%) | 21218 | 21608 | +0.0%, +0.0%, +0.2% (2.0%) |
+| set1k | 1 | 3/3 | 148 (3.8%) | 22501 | 23050 | +0.0%, +0.1%, -0.1% (0.0%) |
+| get8k | 1 | 3/3 | 118 (0.0%) | 22431 | 29771 | +0.0%, +0.1%, +0.1% (0.0%) |
+| set8k | 1 | 3/3 | 108 (0.0%) | 22917 | 32373 | +0.0%, +0.0%, +0.3% (0.0%) |
+| hget_small | 1 | 3/3 | 160 (2.0%) | 20937 | 21622 | +0.0%, +0.1%, +0.8% (0.0%) |
+| hset_small | 1 | 3/3 | 157 (0.0%) | 21956 | 22160 | -0.0%, +0.1%, -0.0% (3.9%) |
+| hget_big | 1 | 3/3 | 178 (0.0%) | 20735 | 19502 | +0.0%, +0.1%, +1.2% (0.0%) |
+| hset_big | 1 | 3/3 | 174 (0.0%) | 21800 | 20057 | +0.0%, +0.2%, -0.0% (0.0%) |
+| get100 | 200 | 3/3 | 1597 (1.9%) | 4500 | 2202 | -1.9%, +0.3%, +1.1% (4.0%) |
+| set100 | 200 | 3/3 | 1566 (3.9%) | 5915 | 2216 | +0.0%, +0.3%, +0.0% (2.0%) |
+| set1k | 200 | 3/3 | 856 (0.1%) | 7186 | 4001 | +0.0%, +0.2%, -0.5% (0.0%) |
+| get8k | 200 | 3/3 | 171 (8.4%) | 17972 | 20551 | -0.0%, +0.5%, +0.8% (2.8%) |
+| set8k | 200 | 3/3 | 285 (2.5%) | 10230 | 12204 | +0.0%, -1.0%, -0.7% (2.4%) |
+| hget_small | 200 | 3/3 | 1536 (1.9%) | 5377 | 2293 | +0.0%, +0.3%, -1.1% (0.0%) |
+| hset_small | 200 | 3/3 | 1174 (1.5%) | 6495 | 2967 | -0.0%, +0.3%, +1.1% (1.4%) |
+| hget_big | 200 | 3/3 | 1479 (3.8%) | 5133 | 2362 | -0.0%, +0.3%, +0.7% (5.7%) |
+| hset_big | 200 | 3/3 | 1331 (3.5%) | 6321 | 2623 | +0.0%, +0.3%, +1.6% (4.9%) |
+
+- **SET gains what part A showed:** 100 B at pipeline 200 +13.2% throughput, -4.3%
+  instructions, -11.8% cycles; 1 KB +6.6%, -4.4%, -7.3%.
+- **Every other command pays for the hint, feature on:** instructions +0.4% on `get100` (4515
+  against 4497), +0.5% on `hget_small`, +0.6% on `hset_small` (6528 against 6491), identical in
+  the three repetitions: the parser resolves the command before it builds the arguments. In
+  cycles `get100` is 2196 / 2203 / 2204 against 2162 / 2154 / 2172 and `hset_small`
+  3028 / 2988 / 3002 against 2932 / 2950 / 2944: about +2%, the ranges do not overlap.
+- **Feature off:** +0.2% to +0.3% instructions on the 100 B, 1 KB and small-hash tests (13 to
+  23 per command), cycles within 1.6% and overlapping, except `hset_small` (2999 / 2992 / 3023
+  against 2967 / 2959 / 2988).
+- **So TASK-1.70's criterion "the other tests do not get slower" is not met** for the hint as
+  prototyped: a small cost on every command, for under one point of cycles on SET beyond the
+  size computation (part A).
+- **`hget_big`, `hset_big` and `get8k` at pipeline 200 are not readable here:** their
+  instructions per request come in steps from run to run in every build (Run 172 part D).
+
+**Not covered in part B:** the hint without the size computation; whether the 2% of cycles on
+GET and HSET is the hint's code or the layout of a different binary (instructions say 0.4% to
+0.6%).
+
+### Part Q: the scan thread's queue bound on mixed1m
+
+Run 169 part B1 left 104 MB of extra memory on an idle mixed1m save: the scan thread's queue of
+serialized values, at its bound `hybrid-snapshot-max-queued-bytes` (100 MB default). `queue170.sh`
+lowers the bound to 48, 16 and 4 MB (config `hybrid-w512b32q<M>`), idle and at 50k writes/s, the
+server on 8 vCPUs and on one. Build: the instance's *hybrid* tree (`on`), which does not have
+TASK-1.71's two changes; they do not touch the queue. mixed1m at scale 16 (19.2M keys, 4.1 GB),
+2 repetitions per row, values per repetition. All 24 rows `ok`, no save aborted.
+
+| server | bound | idle: save s | idle: extra memory MB | 50k: save s | 50k: extra memory MB | 50k: main CPU s | 50k: write p99 ms | 50k: worst write ms |
+|---|---|---|---|---|---|---|---|---|
+| 8 vCPUs | 100 MB | 25.5 / 23.9 | 87 / 98 | 23.3 / 21.6 | 1446 / 1399 | 10.3 / 9.8 | 0.50 / 0.40 | 20.4 / 21.1 |
+| 8 vCPUs | 48 MB | 26.0 / 23.9 | 48 / 48 | 24.9 / 24.3 | 1520 / 1510 | 11.0 / 10.6 | 0.46 / 0.48 | 21.1 / 20.5 |
+| 8 vCPUs | 16 MB | 32.9 / 31.7 | 17 / 17 | 29.3 / 29.6 | 1576 / 1585 | 12.6 / 12.8 | 0.45 / 0.44 | 20.0 / 21.3 |
+| 8 vCPUs | 4 MB | 35.0 / 35.0 | 6 / 6 | 36.6 / 36.8 | 1682 / 1682 | 15.5 / 13.7 | 0.53 / 0.72 | 20.1 / 20.7 |
+| 1 vCPU | 100 MB | 39.2 / 38.3 | 99 / 104 | 48.7 / 55.4 | 1780 / 1809 | 13.1 / 14.8 | 5.17 / 5.27 | 20.7 / 20.3 |
+| 1 vCPU | 16 MB | 38.0 / 37.7 | 24 / 24 | 49.6 / 52.2 | 1784 / 1799 | 14.1 / 16.0 | 4.18 / 4.32 | 20.0 / 20.4 |
+
+- **Idle, 8 vCPUs:** the extra memory is the bound (87 to 98, 48, 17, 6 MB). 48 MB costs no save
+  time; 16 MB and 4 MB add 7 to 10 s (the scan thread waits for the child).
+- **50k writes/s, 8 vCPUs: every step down is worse.** The save is longer (22 to 23 s at
+  100 MB, 37 s at 4 MB), and a longer save has more writes to absorb: extra memory 1.40 to 1.45 GB
+  against 1.68 GB, main thread CPU 10 against 14 to 15 s. The memory is copy-on-write of the
+  written pages (1.39 to 1.68 GB, growing with the save's length); the parent's own growth still
+  follows the bound (93 to 97, 56 to 60, 16, 9 to 10 MB) but is the small part. Write p99 and the
+  worst write (the fork) do not move.
+- **One vCPU:** the 16 MB bound costs nothing measurable: idle saves are as long (the save is
+  bound elsewhere there) with 24 MB against about 100 MB; at 50k writes/s save time and extra
+  memory overlap, write p99 is 4.2 to 4.3 ms against 5.2 to 5.3 ms.
+- **For reference,** stock on the same cell (8 vCPUs, 50k writes/s, one run,
+  `run170-queue-warm.csv`): save 40.0 s, extra memory 3226 MB, fork 53 ms, worst write 55 ms.
+
+**Not covered:** two repetitions; one dataset, where copy-on-write dominates the memory under
+writes (a dataset of small values only was not run); no bound between 48 and 100 MB; the retained-bytes
+limit (`hybrid-snapshot-max-retained-bytes`) stayed at its default and peaked at 2.1 MB.
+
+## Run 171 (2026-12-08): placement by the value's own bytes instead of the allocation's size (TASK-1.71), before against after, c7i.4xlarge
+
+- **Change:** `_hybsnapEnsureValueArena()` compares `hybrid-snapshot-small-max-bytes` with the sds
+  length, the listpack's bytes or the intset's bytes, read from the value's header, instead of
+  `zmalloc_size()` of its allocation. It removes one of the three size lookups on the SET path
+  (Run 169 part D); the other two are on the arena allocation in `zmalloc.c` (variant *s* of
+  Run 170).
+- **Binaries:** `on` = the instance's *hybrid* tree (before); `l` = the same tree plus the change
+  (`apply-L.py`, the edit of the main tree). Same instance and session as Run 170.
+- **Files:** `run171-cmd.csv` (part A), `run171-save-{before,after}.csv` (part B, small only); the
+  driver `chain171.sh` and `apply-L.py` are in the session scratchpad.
+
+### Part A: plain commands, no save running
+
+`cmdbench.sh` as in Run 170, 5 repetitions, medians; `l` against `on`.
+
+| test | pipeline | n | on k req/s (spread) | on instr/req | on cycles/req | l: req/s, instr, cycles (spread) |
+|---|---|---|---|---|---|---|
+| get100 | 1 | 5/5 | 167 (2.0%) | 19930 | 21225 | +0.0%, -0.0%, -0.3% (2.0%) |
+| set100 | 1 | 5/5 | 160 (2.0%) | 21931 | 22244 | +0.0%, -0.2%, -0.2% (2.0%) |
+| set1k | 1 | 5/5 | 148 (0.0%) | 23381 | 23525 | +0.0%, -0.2%, -0.0% (0.0%) |
+| set8k | 1 | 5/5 | 108 (2.6%) | 23086 | 32821 | +0.0%, -0.3%, -0.5% (0.0%) |
+| hset_small | 1 | 5/5 | 157 (2.0%) | 21951 | 22350 | +0.0%, -0.0%, -0.5% (2.0%) |
+| get100 | 200 | 5/5 | 1630 (2.0%) | 4497 | 2172 | +0.0%, -0.0%, -0.3% (2.0%) |
+| set100 | 200 | 5/5 | 1354 (5.0%) | 6609 | 2608 | -1.7%, -0.4%, +1.9% (6.7%) |
+| set1k | 200 | 5/5 | 749 (6.7%) | 7989 | 4423 | +0.0%, -0.6%, +0.6% (6.7%) |
+| set8k | 200 | 5/5 | 272 (4.5%) | 10312 | 12807 | +7.3%, -0.9%, -5.4% (4.6%) |
+| hset_small | 200 | 5/5 | 1192 (1.5%) | 6493 | 2962 | +1.5%, +0.0%, -2.0% (4.6%) |
+
+- **SET of a value that goes to the arena does not gain:** 100 B at pipeline 200 is -0.4%
+  instructions and +1.9% cycles (throughput -1.7% with spreads of 5.0% and 6.7%), 1 KB is -0.6%
+  and +0.6%. Against stock it stays where `on` is (Run 170: -16.9% throughput, +20.3% cycles).
+  The lookup this change removes is on the parser's block, which the same connection frees and
+  takes again, so its allocator metadata is in the CPU cache. The cold one is on the arena block
+  the copy allocates, which is the block an old value at a random address freed.
+- **SET of a value over the cap gains:** 8 KB at pipeline 200 is -5.4% cycles and +7.3%
+  throughput. Such a value never enters the arena; the only lookup it paid was this one, and its
+  10 KB block comes back from the cache at a random address.
+- **HSET on a small hash, GET and pipeline 1 are unchanged** (within 0.5% on instructions and
+  cycles at pipeline 1; hset_small at pipeline 200 +1.5% throughput, -2.0% cycles, inside its
+  4.6% spread).
+- **So the remedy for small values is the allocation side** (variant *s* of Run 170 computes the
+  arena block's size: SET of 100 B +8.3% cycles against stock instead of +20.3%). This change is
+  the part of *s* that helps values over the cap, and it makes the classification free.
+
+**Not covered in part A:** stock was not re-run here (Run 170 part A, same session, has it; `on`
+is within 0.5% of itself across the two runs on instructions and cycles); lists, sets and sorted
+sets; `io-threads` above 1.
+
+### Part B: saves under writes, small at 200k writes/s
+
+`hybrid-w512b32` on 8 cores as in Run 169 part B, before and after alternating, 2 repetitions
+each (the queue was replaced after these: Run 172 measures this change together with the
+allocation side, on small and on mixed).
+
+| build | save s | extra memory MB | main CPU s | threads CPU s | PING p99 ms | write p99 ms | write p99.9 ms | worst write ms | achieved writes/s |
+|---|---|---|---|---|---|---|---|---|---|
+| before | 23.7 / 23.0 | 6 / 6 | 19.5 / 15.9 | 23.5 / 22.9 | 0.46 / 0.45 | 1.06 / 1.08 | 1.18 / 1.49 | 4.3 / 4.7 | 194387 / 193375 |
+| after | 21.9 / 23.4 | 6 / 6 | 15.1 / 16.4 | 21.8 / 23.2 | 0.47 / 0.47 | 1.06 / 1.06 | 1.22 / 1.28 | 4.8 / 3.7 | 193521 / 193764 |
+
+- **No difference in either direction:** save time, memory, latency and the achieved rate overlap
+  between the two builds. Two repetitions each, so only a large change would show.
+
+## Run 172 (2026-12-08): the main tree's two changes together (TASK-1.71): placement by the value's own bytes and the arena allocation computing its usable size, c7i.4xlarge
+
+- **Binaries:** `up` = stock `ff28c55fc`; `on` = the instance's *hybrid* tree (before); `m` = that
+  tree plus both changes as they are in the main tree: `apply-L.py` (Run 171) and
+  `S1-zmalloc.patch` (`hybridArenaTryAlloc()` computes the usable size with `je_nallocx()`,
+  `zmalloc_hybrid_usable_slow()` returns it). No hint (Run 170's *h*). Same instance and session
+  as Runs 170 and 171.
+- **Files:** `run172-cmd.csv` (part A), `run172-save-{before,after}.csv` (part B),
+  `run172-prof/` with `prof172.sh`, `prof172-table.py` and `prof172-incl.py` (part P),
+  `run172-cmd2.csv` (part C), `run170-all.csv` and `run172-off2.csv` (part D); the driver
+  `chain172.sh` is in the session scratchpad.
+
+### Part A: the string tests, no save running
+
+`cmdbench.sh`, 5 repetitions, medians; each config against stock.
+
+| test | pipeline | n | up k req/s (spread) | up instr/req | up cycles/req | on: req/s, instr, cycles (spread) | m: req/s, instr, cycles (spread) |
+|---|---|---|---|---|---|---|---|
+| get100 | 1 | 5/5/5 | 167 (2.0%) | 19942 | 21326 | +0.0%, -0.0%, -0.3% (2.0%) | +0.0%, -0.0%, -0.2% (2.0%) |
+| set100 | 1 | 5/5/5 | 163 (2.0%) | 21133 | 21645 | -3.9%, +3.9%, +3.2% (0.0%) | +0.0%, +3.2%, +0.1% (2.0%) |
+| set1k | 1 | 5/5/5 | 154 (3.7%) | 22388 | 22951 | -3.7%, +4.5%, +2.8% (0.0%) | -3.7%, +3.8%, +1.9% (0.0%) |
+| set8k | 1 | 5/5/5 | 108 (0.0%) | 22841 | 32419 | +0.0%, +1.0%, +0.7% (0.0%) | +0.0%, +0.8%, +0.8% (0.0%) |
+| get100 | 200 | 5/5/5 | 1598 (2.0%) | 4505 | 2187 | +2.0%, -0.2%, -0.6% (2.0%) | +2.0%, -0.2%, -0.3% (2.0%) |
+| set100 | 200 | 5/5/5 | 1630 (2.0%) | 5838 | 2177 | -18.3%, +13.6%, +20.7% (3.4%) | -9.3%, +11.3%, +9.7% (0.0%) |
+| set1k | 200 | 5/5/5 | 856 (0.1%) | 7111 | 3971 | -12.5%, +12.4%, +11.7% (6.7%) | -0.0%, +10.7%, +2.2% (6.7%) |
+| set8k | 200 | 5/5/5 | 292 (2.4%) | 10095 | 12060 | -6.8%, +2.7%, +6.2% (2.3%) | -0.0%, +1.6%, +0.2% (2.4%) |
+
+- **SET of 100 B at pipeline 200 recovers about half of the gap to stock:** throughput -18.3%
+  before, -9.3% after (1630 / 1331 / 1479 thousand per second for stock, before, after); cycles
+  per request +20.7% to +9.7%; instructions +13.6% to +11.3%.
+- **SET of 1 KB and of 8 KB reach stock's throughput:** 1 KB from -12.5% to 0.0% (cycles +11.7%
+  to +2.2%), 8 KB from -6.8% to 0.0% (cycles +6.2% to +0.2%).
+- **Pipeline 1:** SET of 100 B from +3.2% cycles to +0.1%, throughput from -3.9% to 0.0% (one
+  2% step of the benchmark's resolution each way); 1 KB +2.8% to +1.9%.
+- **GET is unchanged** (within 0.3% of stock on instructions and cycles).
+- **It agrees with Run 170's *s*** (-7.5% throughput, +11.8% instructions, +8.3% cycles on SET of
+  100 B at pipeline 200), which differed only in reading the sds allocation size instead of its
+  length.
+- **What is left on SET of 100 B:** +11.3% instructions and +9.7% cycles: the copy of the parsed
+  value into the arena and the allocation and free with explicit arena flags (Run 169's profile).
+  The hint of Run 170 would take 3.0 points of instructions and under one point of cycles off.
+
+**Not covered in part A:** `io-threads` above 1; no new profile of what is left.
+
+### Part B: saves under writes, before against after
+
+`hybrid-w512b32` on 8 cores as in Run 169 part B, the two builds alternating, 3 repetitions per
+cell (values per repetition). All 12 rows `ok`.
+
+| dataset | rate | build | save s | fork ms | extra memory MB | main CPU s | threads CPU s | child CPU s | PING p99 ms | PING max ms | write p99 ms | write p99.9 ms | worst write ms | achieved writes/s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| small | 200k | before | 24.1 / 23.3 / 23.4 | 1.5 | 6 / 6 / 5 | 19.4 / 19.2 / 16.4 | 23.9 / 23.1 / 23.3 | 2.2 | 0.44 / 0.47 / 0.48 | 0.8 / 0.8 / 0.8 | 1.06 / 1.06 / 1.08 | 1.10 / 1.11 / 1.28 | 3.9 / 4.2 / 4.5 | 193565 / 193709 / 191894 |
+| small | 200k | after | 23.8 / 24.4 / 23.8 | 1.5 | 6 / 6 / 6 | 16.5 / 16.9 / 16.2 | 23.6 / 24.2 / 23.6 | 2.2 | 0.47 / 0.47 / 0.47 | 1.1 / 2.1 / 1.2 | 1.06 / 1.07 / 1.08 | 1.23 / 1.12 / 1.33 | 4.3 / 4.5 / 4.6 | 194154 / 192010 / 191687 |
+| mixed | 50k | before | 17.3 / 17.9 / 17.3 | 20.4 / 20.0 / 20.7 | 1228 / 1246 / 1221 | 7.7 / 8.5 / 8.2 | 15.2 / 13.7 / 14.9 | 17.1 / 17.8 / 17.2 | 0.60 / 0.47 / 0.53 | 17.7 / 17.4 / 17.1 | 0.68 / 0.51 / 0.59 | 0.92 / 0.77 / 0.82 | 22.6 / 22.7 / 22.7 | 49989 / 49991 / 49989 |
+| mixed | 50k | after | 15.7 / 17.1 / 17.6 | 20.5 / 20.7 / 20.6 | 1160 / 1218 / 1236 | 7.3 / 8.1 / 8.3 | 15.5 / 16.8 / 15.5 | 15.5 / 16.2 / 17.5 | 0.61 / 0.52 / 0.51 | 22.0 / 17.9 / 20.5 | 0.66 / 0.59 / 0.52 | 0.87 / 0.83 / 0.79 | 23.1 / 23.6 / 23.1 | 49992 / 49989 / 49990 |
+
+- **The saves are the same:** save time, extra memory, write p99 and the achieved rate overlap
+  between the builds in both cells.
+- **Main thread CPU on small:** 16.2 to 16.9 s after against 16.4 to 19.4 s before (two of the
+  three before-runs at 19.2 and 19.4 s; Run 171's before-runs had 19.5 and 15.9 s). Not enough
+  repetitions to call it a gain.
+- **PING max on mixed is 17.9 to 22.0 ms after against 17.1 to 17.7 ms before,** and the worst
+  write 23.1 to 23.6 ms against 22.6 to 22.7 ms. Both are the fork, whose measured stall is the
+  same (20.0 to 20.7 ms); three repetitions, no mechanism known. Flagged, not explained.
+
+### Part P: where the cycles of SET 100 B go, after the two changes
+
+`prof172.sh`: `perf record` of the server's main thread (alone on vCPU 0) under `set100` at
+pipeline 200, for `up`, `on` and `m`. Every key exists, so every SET overwrites a 100-byte value
+with a 100-byte value. Two recordings per build: a flat one (cycles and instructions at 6000 Hz,
+20M requests) and one with DWARF call graphs (cycles at 1500 Hz, 10M requests). One recording of
+each kind per build, no repetition. Cost per request = the event count divided by the requests.
+
+**By area, flat recording, cycles per SET** (`prof172-table.py run172-prof cycles 20000000`):
+
+| area | up | on | m | on - up | m - up |
+|---|---|---|---|---|---|
+| allocator (jemalloc and zmalloc) | 111 | 530 | 227 | +419 | +116 |
+| the command (SET, keyspace, dict, object) | 690 | 715 | 737 | +26 | +47 |
+| hybrid snapshot code | 0 | 34 | 30 | +34 | +30 |
+| parse (arguments, command lookup) | 187 | 192 | 199 | +5 | +12 |
+| reply and event loop | 31 | 30 | 34 | -1 | +3 |
+| libc (memcpy, memcmp, ...) | 291 | 290 | 292 | -2 | +1 |
+| below the report's 0.1% cut | 167 | 177 | 163 | +10 | -4 |
+| kernel (socket read and write) | 59 | 43 | 55 | -16 | -5 |
+| prefetch of the batch's keys | 308 | 305 | 291 | -4 | -17 |
+| dispatch (processCommand, call, ACL, clock) | 401 | 387 | 376 | -14 | -25 |
+| total | 2245 | 2702 | 2403 | +457 | +158 |
+
+Instructions per SET: 5851 / 6659 / 6512 (`m` - `up` = +661: allocator +456, the command +136,
+hybrid snapshot code +64). The largest single symbols of `m` - `up`: `je_sdallocx_default` +47
+cycles and +195 instructions, `je_mallocx` +41 and +152, `_hybsnapEnsureValueArena` +20 cycles,
+`zfree` +12, `hybsnapSdsCopy` +11.
+
+**By call path, call-graph recording, cycles per SET including callees**
+(`prof172-incl.py run172-prof`; totals 2191 / 2634 / 2342, `m` - `up` = +151):
+
+| step | up | on | m |
+|---|---|---|---|
+| `setGenericCommand`, everything | 541 | 990 | 724 |
+| value into the arena (`hybsnapEnsureValueArena`) | 0 | 410 | 120 |
+| - choosing the class (`_hybsnapEnsureValueArena` itself) | 0 | 22 | 19 |
+| - the copy (`hybsnapSdsCopy`) | 0 | 366 | 81 |
+| -- arena allocation (`zmalloc_hybrid_usable_slow`) | 0 | 348 | 47 |
+| --- size lookup (`je_malloc_usable_size`) | 0 | 313 | 0 |
+| --- `je_mallocx` | 0 | 38 | 33 |
+| -- header and `memcpy` of the 100 bytes | 0 | 18 | 34 |
+| - free of the parser's block | 0 | 8 | 19 |
+| free of the old value (`freeStringObject`) | 14 | 26 | 57 |
+| - `je_sdallocx_default` | 0 | 19 | 48 |
+| the rest of `setGenericCommand` | 527 | 554 | 547 |
+
+- **The 313 cycles of the size lookup are gone,** and nothing replaced them: `je_nallocx` costs
+  6 cycles.
+- **What is left of the gap to stock (+151 to +158 cycles, 7%) is two things.** Moving the value
+  into the arena costs 120 cycles: 19 to choose the class, 47 to allocate in the arena, 34 to
+  write the header and copy 100 bytes, 19 to free the block the parser allocated. Freeing the old
+  value costs 57 cycles against 14 in stock (+43). 120 + 43 = 163; the rest of the command is
+  within 20 cycles of stock, and the other areas are equal or lower.
+- **The allocator part is the path, not a cache miss.** An arena block is allocated with
+  `mallocx(size, arena | tcache)` and freed with `sdallocx(ptr, size, arena | tcache)`. jemalloc
+  has an inlined fast path only for calls without flags; with flags it takes the general one:
+  152 instructions and 41 cycles for the allocation, 195 instructions and 47 cycles for the free,
+  against about 14 cycles for stock's free of the same value. Both use the thread's explicit
+  cache for the arena, which stays balanced here (one block out, one block in per SET): no
+  other jemalloc symbol (cache fill or flush, the arena's bins) is above the report's 0.1% cut.
+- **The `on` column is distorted past the lookup.** The lookup's miss stalls the core for about
+  300 cycles while it goes on executing the instructions that follow; those then retire in a
+  burst and look cheap. `je_sdallocx_default` shows 19 cycles for 121 instructions in `on` (more
+  than 6 instructions per cycle) and 47 for 195 in `m`, with the same single caller
+  (`decrRefCount` from `dbSetValue`) in both: checked with `perf script` on the two call-graph
+  recordings. So the free did not get slower; `on` hid its cost under the miss. Read `m` against
+  `up`, not against `on`, for anything after the copy.
+- **Differences that are not costs:** `getMonotonicUs_x86` (156 / 128 / 126) and
+  `prefetchCommands` (260 / 255 / 240) are lower with the feature on in both builds; the code is
+  the same, so this is where samples land, not work saved.
+- **Reading across to the hint (Run 170):** the hint removes the copy and the free of the
+  parser's block (34 + 19 cycles here) but keeps the arena allocation in place of a default one,
+  which is consistent with the under 1 point of cycles it measured there.
+
+**Not covered:** one recording per build; no other value size or command; the cost of an
+unflagged allocation in stock is not isolated (only the free, 14 cycles), so how much a fast
+path for arena blocks could recover is an estimate, not a measurement; `zfree()` without a size
+on an arena block still looks the size up (`zfree_with_flags()`), which SET does not use and no
+test here measures.
+
+### Part C: the other tests, no save running
+
+`cmdbench.sh`, 3 repetitions, medians; each config against stock. `get8k` reads an 8 KB string,
+`hget_small` / `hset_small` a field of an 8-field listpack hash, `hget_big` / `hset_big` a field
+of one hashtable-encoded hash of 1M fields.
+
+| test | pipeline | n | up k req/s (spread) | up instr/req | up cycles/req | on: req/s, instr, cycles (spread) | m: req/s, instr, cycles (spread) |
+|---|---|---|---|---|---|---|---|
+| get8k | 1 | 3/3/3 | 118 (0.0%) | 22440 | 29894 | -0.0%, +0.0%, -0.0% (0.0%) | -0.0%, -0.0%, +0.4% (0.0%) |
+| hget_small | 1 | 3/3/3 | 163 (2.0%) | 20963 | 21774 | +0.0%, -0.1%, -0.6% (0.0%) | -0.0%, -0.1%, -0.2% (2.0%) |
+| hset_small | 1 | 3/3/3 | 157 (2.0%) | 21883 | 22231 | +0.0%, +0.3%, +0.3% (2.0%) | +0.0%, +0.3%, +0.6% (0.0%) |
+| hget_big | 1 | 3/3/3 | 178 (2.3%) | 20760 | 19670 | +0.0%, -0.1%, -0.0% (0.0%) | +0.0%, -0.1%, +0.6% (0.0%) |
+| hset_big | 1 | 3/3/3 | 174 (0.0%) | 21734 | 20140 | +0.0%, +0.3%, -0.2% (0.0%) | -0.0%, +0.3%, -0.4% (0.0%) |
+| get8k | 200 | 3/3/3 | 171 (1.4%) | 18706 | 20726 | +1.4%, -1.7%, -1.4% (7.0%) | +0.0%, -0.4%, -0.1% (7.5%) |
+| hget_small | 200 | 3/3/3 | 1566 (0.0%) | 5398 | 2248 | +0.0%, -0.4%, +0.6% (0.0%) | -1.9%, -0.4%, +1.2% (2.0%) |
+| hset_small | 200 | 3/3/3 | 1229 (3.1%) | 6430 | 2887 | -3.0%, +1.0%, +2.5% (1.5%) | -1.5%, +1.0%, +1.7% (1.5%) |
+| hget_big | 200 | 3/3/3 | 1535 (1.9%) | 5153 | 2306 | -1.8%, -0.4%, +1.5% (1.9%) | -3.7%, -0.4%, +2.8% (3.7%) |
+| hset_big | 200 | 3/3/3 | 1377 (0.0%) | 6254 | 2570 | -3.3%, +1.0%, +2.5% (0.0%) | -3.3%, +1.1%, +2.4% (1.7%) |
+
+- **The two changes leave these tests where they were.** After against before at pipeline 200:
+  instructions within 0.1% on the four hash tests, cycles between -0.8% and +1.3%. At pipeline 1
+  everything is within 0.7% of stock.
+- **HSET against stock is +1.0% to +1.1% instructions and +1.7% to +2.5% cycles,** before and
+  after: a field write to an existing hash moves no value into the arena, so neither change
+  applies to it.
+- **`hget_big` after is 2336 / 2411 / 2369 cycles per request against 2340 / 2348 / 2312 before**
+  (stock 2339 / 2298 / 2306), on identical instructions. A read runs none of the changed code;
+  three repetitions, the ranges overlap at the low end. Flagged, not explained.
+- **`get8k` at pipeline 200 spreads 7% between repetitions** in the feature builds (instructions
+  per request too, 16910 to 19517), so its row says nothing either way.
+
+### Part D: the feature off
+
+The two builds with `hybrid-snapshot no`: `off` = before, `moff` = after. `cmdbench.sh`, all
+nine tests, 3 repetitions, medians (`run170-all.csv`, the stage that also ran Run 170 part B).
+
+| test | pipeline | n | off k req/s (spread) | off instr/req | off cycles/req | moff: req/s, instr, cycles (spread) |
+|---|---|---|---|---|---|---|
+| get100 | 1 | 3/3 | 163 (2.1%) | 19937 | 21224 | +0.0%, -0.0%, +0.7% (0.0%) |
+| set100 | 1 | 3/3 | 160 (2.0%) | 21218 | 21608 | +0.0%, +0.0%, +0.6% (2.0%) |
+| set1k | 1 | 3/3 | 148 (3.8%) | 22501 | 23050 | +3.8%, -0.0%, -0.4% (3.7%) |
+| get8k | 1 | 3/3 | 118 (0.0%) | 22431 | 29771 | +0.0%, -0.0%, -0.1% (0.0%) |
+| set8k | 1 | 3/3 | 108 (0.0%) | 22917 | 32373 | -0.0%, +0.1%, +0.5% (0.0%) |
+| hget_small | 1 | 3/3 | 160 (2.0%) | 20937 | 21622 | +0.0%, +0.0%, +0.6% (2.0%) |
+| hset_small | 1 | 3/3 | 157 (0.0%) | 21956 | 22160 | +0.0%, -0.0%, +0.9% (0.0%) |
+| hget_big | 1 | 3/3 | 178 (0.0%) | 20735 | 19502 | +0.0%, +0.2%, +0.9% (0.0%) |
+| hset_big | 1 | 3/3 | 174 (0.0%) | 21800 | 20057 | +0.0%, +0.2%, +0.5% (0.1%) |
+| get100 | 200 | 3/3 | 1597 (1.9%) | 4500 | 2202 | -1.9%, -0.0%, +0.7% (2.0%) |
+| set100 | 200 | 3/3 | 1566 (3.9%) | 5915 | 2216 | +2.0%, +0.1%, +0.2% (2.0%) |
+| set1k | 200 | 3/3 | 856 (0.1%) | 7186 | 4001 | -0.0%, -0.0%, -1.1% (0.1%) |
+| get8k | 200 | 3/3 | 171 (8.4%) | 17972 | 20551 | +0.0%, -1.5%, -0.6% (2.9%) |
+| set8k | 200 | 3/3 | 285 (2.5%) | 10230 | 12204 | +0.0%, -0.5%, -0.8% (2.4%) |
+| hget_small | 200 | 3/3 | 1536 (1.9%) | 5377 | 2293 | +0.0%, -0.0%, -0.8% (0.0%) |
+| hset_small | 200 | 3/3 | 1174 (1.5%) | 6495 | 2967 | +1.5%, -0.0%, -1.6% (3.1%) |
+| hget_big | 200 | 3/3 | 1479 (3.8%) | 5133 | 2362 | -1.9%, +2.8%, +1.9% (5.6%) |
+| hset_big | 200 | 3/3 | 1331 (3.5%) | 6321 | 2623 | -0.0%, +2.3%, +1.2% (3.3%) |
+
+- **With the feature off the two changes cost nothing measurable:** instructions within 0.2%
+  on every test at pipeline 1 and on the 100 B, 1 KB and small-hash tests at pipeline 200; the
+  8 KB tests are lower there (-0.5% and -1.5%; `get8k` spreads 8% between repetitions). Cycles
+  on all of these are between -1.6% and +0.9%.
+- **The two big-hash tests at pipeline 200 showed +2.8% and +2.3% instructions,** in all three
+  repetitions. Repeated alone with 5 repetitions and stock added (`run172-off2.csv`),
+  instructions per request by repetition:
+
+| test, pipeline 200 | off | moff | up |
+|---|---|---|---|
+| hget_big | 5271 / 5272 / 5127 / 5271 / 5271 | 5127 / 5127 / 5271 / 5127 / 5269 | 5150 / 5150 / 5222 / 5150 / 5150 |
+| hset_big | 6465 / 6464 / 6320 / 6464 / 6465 | 6319 / 6320 / 6464 / 6319 / 6462 | 6253 / 6252 / 6323 / 6252 / 6252 |
+
+  Each server start lands on one of two levels 144 instructions apart (72 in stock), the same
+  level for both tests, and both builds take both levels: here `off` was on the upper one four
+  times of five and `moff` twice. So the first result was which level the three starts
+  happened to take, not the change. Cycles overlap (`hget_big` 2316 to 2358 after against 2339
+  to 2393 before). What picks the level was not looked into; it is there in stock too, so it
+  is not the feature's.

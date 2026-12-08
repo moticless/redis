@@ -1,0 +1,50 @@
+# Samples: 60K of event 'cycles'
+# Event count (approx.): 45119384763
+#
+# Overhead  Symbol                                                IPC   [IPC Coverage]
+# ........  ....................................................  ....................
+#
+    11.80%  [.] prefetchCommands                                  -      -            
+     5.52%  [.] getMonotonicUs_x86                                -      -            
+     5.34%  [.] processInputBuffer                                -      -            
+     4.79%  [.] 0x000000000019869e                                -      -            
+     3.91%  [k] 0xffffffffb099088a                                -      -            
+     3.68%  [.] 0x000000000019869e                                -      -            
+     3.27%  [.] zmalloc_usable                                    -      -            
+     3.25%  [.] call                                              -      -            
+     2.86%  [.] resetClientInternal.lto_priv.0                    -      -            
+     2.53%  [.] findBucketForKey.lto_priv.0                       -      -            
+     2.50%  [.] kvGetKey                                          -      -            
+     2.27%  [.] processCommand                                    -      -            
+     2.21%  [.] dbSetValue.lto_priv.0                             -      -            
+     2.12%  [.] decrRefCount.part.0                               -      -            
+     1.94%  [.] siphash                                           -      -            
+     1.76%  [.] dictPrefetchNext                                  -      -            
+     1.38%  [.] tryObjectEncodingEx                               -      -            
+     1.32%  [.] sdsnewplacement                                   -      -            
+     1.16%  [.] createStringObject                                -      -            
+     0.99%  [.] dbFindByLink                                      -      -            
+     0.93%  [.] hdr_record_value                                  -      -            
+     0.90%  [.] dictSdsCompareKV                                  -      -            
+     0.87%  [.] ACLCheckAllUserCommandPerm                        -      -            
+     0.82%  [.] lpStringToInt64.part.0                            -      -            
+     0.81%  [.] zfree.part.0                                      -      -            
+     0.81%  [.] sdsfree                                           -      -            
+     0.76%  [.] getObjectLength                                   -      -            
+     0.72%  [.] addReply                                          -      -            
+     0.70%  [.] preprocessCommand                                 -      -            
+     0.67%  [.] setGenericCommand                                 -      -            
+     0.67%  [.] zmalloc                                           -      -            
+     0.61%  [.] afterCommandEx.lto_priv.0                         -      -            
+     0.56%  [.] kvsUpdateHistogram                                -      -            
+     0.51%  [.] addCommandToBatch                                 -      -            
+     0.50%  [.] getCommandFlags                                   -      -            
+     0.48%  [.] notifyKeyspaceEventImpl.lto_priv.0                -      -            
+     0.47%  [.] setKeyByLink                                      -      -            
+     0.44%  [.] stringObjectLen                                   -      -            
+     0.42%  [.] dictSdsHash                                       -      -            
+     0.41%  [.] firePostExecutionUnitJobs                         -      -            
+     0.41%  [.] setCommand                                        -      -            
+     0.40%  [.] updateClientWatchPubsubMemoryUsage                -      -            
+
+

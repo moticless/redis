@@ -1,0 +1,517 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 9K of event 'cycles'
+# Event count (approx.): 21909484869
+#
+# Overhead  Symbol                                                IPC   [IPC Coverage]
+# ........  ....................................................  ....................
+#
+    10.91%  [.] prefetchCommands                                  -      -            
+            |          
+            |--9.74%--dictPrefetchAdvance (inlined)
+            |          dictPrefetcherRun (inlined)
+            |          prefetchCommands
+            |          processInputBuffer
+            |          readQueryFromClient
+            |          callHandler (inlined)
+            |          connSocketEventHandler
+            |          aeProcessEvents (inlined)
+            |          aeProcessEvents (inlined)
+            |          aeMain
+            |          main
+            |          __libc_start_call_main
+            |          __libc_start_main_impl (inlined)
+            |          _start
+            |          
+             --0.86%--prefetchCommands
+                       processInputBuffer
+                       readQueryFromClient
+                       callHandler (inlined)
+                       connSocketEventHandler
+                       aeProcessEvents (inlined)
+                       aeProcessEvents (inlined)
+                       aeMain
+                       main
+                       __libc_start_call_main
+                       __libc_start_main_impl (inlined)
+                       _start
+
+     8.62%  [.] __memcmp_evex_movbe                               -      -            
+            |
+            ---dictSdsCompareKV
+               |          
+               |--7.29%--bucketFindKey (inlined)
+               |          findBucketForKey (inlined)
+               |          dictFindLinkInternal (inlined)
+               |          dictFindLink (inlined)
+               |          kvstoreDictFindLink (inlined)
+               |          dbFindByLink
+               |          lookupKey.constprop.1
+               |          lookupKeyWriteWithLink (inlined)
+               |          setGenericCommand
+               |          setCommand
+               |          call
+               |          processCommand
+               |          processCommandAndResetClient (inlined)
+               |          processInputBuffer
+               |          readQueryFromClient
+               |          callHandler (inlined)
+               |          connSocketEventHandler
+               |          aeProcessEvents (inlined)
+               |          aeProcessEvents (inlined)
+               |          aeMain
+               |          main
+               |          __libc_start_call_main
+               |          __libc_start_main_impl (inlined)
+               |          _start
+               |          
+                --1.33%--dictCompareKeys (inlined)
+                          dictPrefetchNext
+                          dictPrefetcherRun (inlined)
+                          prefetchCommands
+                          processInputBuffer
+                          readQueryFromClient
+                          callHandler (inlined)
+                          connSocketEventHandler
+                          aeProcessEvents (inlined)
+                          aeProcessEvents (inlined)
+                          aeMain
+                          main
+                          __libc_start_call_main
+                          __libc_start_main_impl (inlined)
+                          _start
+
+     7.29%  [.] getMonotonicUs_x86                                -      -            
+            |          
+            |--5.38%--__rdtsc (inlined)
+            |          getMonotonicUs_x86
+            |          |          
+            |           --5.36%--call
+            |                     processCommand
+            |                     processCommandAndResetClient (inlined)
+            |                     processInputBuffer
+            |                     readQueryFromClient
+            |                     callHandler (inlined)
+            |                     connSocketEventHandler
+            |                     aeProcessEvents (inlined)
+            |                     aeProcessEvents (inlined)
+            |                     aeMain
+            |                     main
+            |                     __libc_start_call_main
+            |                     __libc_start_main_impl (inlined)
+            |                     _start
+            |          
+             --1.90%--getMonotonicUs_x86
+                       call
+                       processCommand
+                       processCommandAndResetClient (inlined)
+                       processInputBuffer
+                       readQueryFromClient
+                       callHandler (inlined)
+                       connSocketEventHandler
+                       aeProcessEvents (inlined)
+                       aeProcessEvents (inlined)
+                       aeMain
+                       main
+                       __libc_start_call_main
+                       __libc_start_main_impl (inlined)
+                       _start
+
+     5.53%  [.] processInputBuffer                                -      -            
+            |          
+            |--2.09%--processMultibulkBuffer (inlined)
+            |          processInputBuffer
+            |          readQueryFromClient
+            |          callHandler (inlined)
+            |          connSocketEventHandler
+            |          aeProcessEvents (inlined)
+            |          aeProcessEvents (inlined)
+            |          aeMain
+            |          main
+            |          __libc_start_call_main
+            |          __libc_start_main_impl (inlined)
+            |          _start
+            |          
+            |--1.76%--sdslen (inlined)
+            |          |          
+            |          |--0.94%--processMultibulkBuffer (inlined)
+            |          |          processInputBuffer
+            |          |          readQueryFromClient
+            |          |          callHandler (inlined)
+            |          |          connSocketEventHandler
+            |          |          aeProcessEvents (inlined)
+            |          |          aeProcessEvents (inlined)
+            |          |          aeMain
+            |          |          main
+            |          |          __libc_start_call_main
+            |          |          __libc_start_main_impl (inlined)
+            |          |          _start
+            |          |          
+            |           --0.82%--processInputBuffer
+            |                     readQueryFromClient
+            |                     callHandler (inlined)
+            |                     connSocketEventHandler
+            |                     aeProcessEvents (inlined)
+            |                     aeProcessEvents (inlined)
+            |                     aeMain
+            |                     main
+            |                     __libc_start_call_main
+            |                     __libc_start_main_impl (inlined)
+            |                     _start
+            |          
+             --1.13%--processInputBuffer
+                       readQueryFromClient
+                       callHandler (inlined)
+                       connSocketEventHandler
+                       aeProcessEvents (inlined)
+                       aeProcessEvents (inlined)
+                       aeMain
+                       main
+                       __libc_start_call_main
+                       __libc_start_main_impl (inlined)
+                       _start
+
+     3.46%  [.] call                                              -      -            
+            |          
+             --2.76%--call
+                       processCommand
+                       processCommandAndResetClient (inlined)
+                       processInputBuffer
+                       readQueryFromClient
+                       callHandler (inlined)
+                       connSocketEventHandler
+                       aeProcessEvents (inlined)
+                       aeProcessEvents (inlined)
+                       aeMain
+                       main
+                       __libc_start_call_main
+                       __libc_start_main_impl (inlined)
+                       _start
+
+     3.34%  [.] zmalloc_usable                                    -      -            
+            |          
+             --1.24%--cache_bin_alloc_impl (inlined)
+                       cache_bin_alloc_easy (inlined)
+                       imalloc_fastpath (inlined)
+                       je_malloc_internal (inlined)
+                       je_malloc_with_usize (inlined)
+                       ztrymalloc_usable_internal (inlined)
+                       zmalloc_usable
+
+     3.09%  [k] 0xffffffffb099088a                                -      -            
+            |          
+             --3.04%--0xffffffffb06ccaa8
+                       0xffffffffb06ccc94
+                       0xffffffffb06cce67
+                       0xffffffffb07c086a
+                       0xffffffffb07c1b14
+                       0xffffffffb0808ce2
+                       0xffffffffb06ae896
+                       0xffffffffb06ae95f
+                       0xffffffffafcd8e5e
+                       0xffffffffafcd9c89
+                       0xffffffffafcd9ce9
+                       0xffffffffaf807080
+                       0xffffffffb0a078cf
+                       0xffffffffb0c00130
+                       __GI___libc_read (inlined)
+                       __GI___libc_read (inlined)
+                       read (inlined)
+                       connSocketRead
+                       connRead (inlined)
+                       clientConnRead (inlined)
+                       readQueryFromClient
+                       callHandler (inlined)
+                       connSocketEventHandler
+                       aeProcessEvents (inlined)
+                       aeProcessEvents (inlined)
+                       aeMain
+                       main
+                       __libc_start_call_main
+                       __libc_start_main_impl (inlined)
+                       _start
+
+     2.61%  [.] resetClientInternal.lto_priv.0                    -      -            
+            |          
+             --0.90%--reclaimPendingCommand (inlined)
+                       freeClientPendingCommands (inlined)
+                       resetClientInternal (inlined)
+                       prepareForNextCommand (inlined)
+                       commandProcessed (inlined)
+                       commandProcessed (inlined)
+                       processCommandAndResetClient (inlined)
+                       processInputBuffer
+                       readQueryFromClient
+                       callHandler (inlined)
+                       connSocketEventHandler
+                       aeProcessEvents (inlined)
+                       aeProcessEvents (inlined)
+                       aeMain
+                       main
+                       __libc_start_call_main
+                       __libc_start_main_impl (inlined)
+                       _start
+
+     2.60%  [.] decrRefCount.part.0                               -      -            
+            |          
+             --1.02%--free_fastpath (inlined)
+                       je_sdallocx (inlined)
+                       zfree_with_size (inlined)
+                       zfree_with_size (inlined)
+                       decrRefCount (inlined)
+                       decrRefCount (inlined)
+                       reclaimPendingCommand (inlined)
+                       freeClientPendingCommands (inlined)
+                       resetClientInternal (inlined)
+                       prepareForNextCommand (inlined)
+                       commandProcessed (inlined)
+                       commandProcessed (inlined)
+                       processCommandAndResetClient (inlined)
+                       processInputBuffer
+                       readQueryFromClient
+                       callHandler (inlined)
+                       connSocketEventHandler
+                       aeProcessEvents (inlined)
+                       aeProcessEvents (inlined)
+                       aeMain
+                       main
+                       __libc_start_call_main
+                       __libc_start_main_impl (inlined)
+                       _start
+
+     2.40%  [.] findBucketForKey.lto_priv.0                       -      -            
+            |          
+             --1.13%--findHashMatches (inlined)
+                       bucketFindKey (inlined)
+                       findBucketForKey (inlined)
+                       dictFindLinkInternal (inlined)
+                       dictFindLink (inlined)
+                       kvstoreDictFindLink (inlined)
+                       dbFindByLink
+                       lookupKey.constprop.1
+                       lookupKeyWriteWithLink (inlined)
+                       setGenericCommand
+                       setCommand
+                       call
+                       processCommand
+                       processCommandAndResetClient (inlined)
+                       processInputBuffer
+                       readQueryFromClient
+                       callHandler (inlined)
+                       connSocketEventHandler
+                       aeProcessEvents (inlined)
+                       aeProcessEvents (inlined)
+                       aeMain
+                       main
+                       __libc_start_call_main
+                       __libc_start_main_impl (inlined)
+                       _start
+
+     2.37%  [.] kvGetKey                                          -      -            
+            |          
+             --2.19%--kvobjGetKey (inlined)
+                       kvGetKey
+                       dictStoredKey2Key (inlined)
+                       |          
+                        --1.59%--dictPrefetchNext
+                                  dictPrefetcherRun (inlined)
+                                  prefetchCommands
+                                  processInputBuffer
+                                  readQueryFromClient
+                                  callHandler (inlined)
+                                  connSocketEventHandler
+                                  aeProcessEvents (inlined)
+                                  aeProcessEvents (inlined)
+                                  aeMain
+                                  main
+                                  __libc_start_call_main
+                                  __libc_start_main_impl (inlined)
+                                  _start
+
+     2.29%  [.] processCommand                                    -      -            
+            |          
+             --1.61%--processCommand
+                       processCommandAndResetClient (inlined)
+                       processInputBuffer
+                       readQueryFromClient
+                       callHandler (inlined)
+                       connSocketEventHandler
+                       aeProcessEvents (inlined)
+                       aeProcessEvents (inlined)
+                       aeMain
+                       main
+                       __libc_start_call_main
+                       __libc_start_main_impl (inlined)
+                       _start
+
+     2.03%  [.] siphash                                           -      -            
+            |
+            ---dictGetHash (inlined)
+               |          
+                --1.30%--dictPrefetchInit (inlined)
+                          dictPrefetcherReset
+                          prefetchCommands
+                          processInputBuffer
+                          readQueryFromClient
+                          callHandler (inlined)
+                          connSocketEventHandler
+                          aeProcessEvents (inlined)
+                          aeProcessEvents (inlined)
+                          aeMain
+                          main
+                          __libc_start_call_main
+                          __libc_start_main_impl (inlined)
+                          _start
+
+     2.03%  [.] dbSetValue.lto_priv.0                             -      -            
+            |          
+             --1.84%--dbSetValue (inlined)
+                       setKeyByLink
+                       |          
+                        --1.83%--setGenericCommand
+                                  setCommand
+                                  call
+                                  processCommand
+                                  processCommandAndResetClient (inlined)
+                                  processInputBuffer
+                                  readQueryFromClient
+                                  callHandler (inlined)
+                                  connSocketEventHandler
+                                  aeProcessEvents (inlined)
+                                  aeProcessEvents (inlined)
+                                  aeMain
+                                  main
+                                  __libc_start_call_main
+                                  __libc_start_main_impl (inlined)
+                                  _start
+
+     1.80%  [.] dictPrefetchNext                                  -      -            
+            |          
+             --1.06%--dictPrefetchNext
+                       dictPrefetcherRun (inlined)
+                       prefetchCommands
+                       |          
+                        --1.04%--processInputBuffer
+                                  readQueryFromClient
+                                  callHandler (inlined)
+                                  connSocketEventHandler
+                                  aeProcessEvents (inlined)
+                                  aeProcessEvents (inlined)
+                                  aeMain
+                                  main
+                                  __libc_start_call_main
+                                  __libc_start_main_impl (inlined)
+                                  _start
+
+     1.62%  [.] __strcasecmp_l_evex                               -      -            
+            |
+            ---isCommandReusable (inlined)
+               isCommandReusable (inlined)
+               preprocessCommand
+               processInputBuffer
+               readQueryFromClient
+               callHandler (inlined)
+               connSocketEventHandler
+               aeProcessEvents (inlined)
+               aeProcessEvents (inlined)
+               aeMain
+               main
+               __libc_start_call_main
+               __libc_start_main_impl (inlined)
+               _start
+
+     1.38%  [.] tryObjectEncodingEx                               -      -            
+            |          
+             --0.80%--tryObjectEncodingEx
+                       tryObjectEncoding (inlined)
+                       setCommand
+                       call
+                       processCommand
+                       processCommandAndResetClient (inlined)
+                       processInputBuffer
+                       readQueryFromClient
+                       callHandler (inlined)
+                       connSocketEventHandler
+                       aeProcessEvents (inlined)
+                       aeProcessEvents (inlined)
+                       aeMain
+                       main
+                       __libc_start_call_main
+                       __libc_start_main_impl (inlined)
+                       _start
+
+     1.29%  [.] sdsnewplacement                                   -      -            
+            |          
+             --1.27%--sdsnewplacement
+
+     1.19%  [.] createStringObject                                -      -            
+     1.12%  [.] dbFindByLink                                      -      -            
+     0.98%  [.] ACLCheckAllUserCommandPerm                        -      -            
+            |
+            ---ACLCheckAllPerm (inlined)
+               processCommand
+               processCommandAndResetClient (inlined)
+               processInputBuffer
+               readQueryFromClient
+               callHandler (inlined)
+               connSocketEventHandler
+               aeProcessEvents (inlined)
+               aeProcessEvents (inlined)
+               aeMain
+               main
+               __libc_start_call_main
+               __libc_start_main_impl (inlined)
+               _start
+
+     0.96%  [.] __memchr_evex                                     -      -            
+            |
+            ---processMultibulkBuffer (inlined)
+               processInputBuffer
+               readQueryFromClient
+               callHandler (inlined)
+               connSocketEventHandler
+               aeProcessEvents (inlined)
+               aeProcessEvents (inlined)
+               aeMain
+               main
+               __libc_start_call_main
+               __libc_start_main_impl (inlined)
+               _start
+
+     0.96%  [.] hdr_record_value                                  -      -            
+     0.93%  [.] dictSdsCompareKV                                  -      -            
+     0.88%  [.] addReply                                          -      -            
+     0.82%  [.] __memmove_avx512_unaligned_erms                   -      -            
+            |
+            ---memcpy (inlined)
+
+     0.81%  [.] getObjectLength                                   -      -            
+            |
+            ---dbSetValue (inlined)
+               setKeyByLink
+               setGenericCommand
+               setCommand
+               call
+               processCommand
+               processCommandAndResetClient (inlined)
+               processInputBuffer
+               readQueryFromClient
+               callHandler (inlined)
+               connSocketEventHandler
+               aeProcessEvents (inlined)
+               aeProcessEvents (inlined)
+               aeMain
+               main
+               __libc_start_call_main
+               __libc_start_main_impl (inlined)
+               _start
+
+     0.81%  [.] preprocessCommand                                 -      -            
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

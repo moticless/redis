@@ -153,12 +153,12 @@ end of each dict.
      Serve commands: every keyspace write goes through the funnel (section 4).
    - *Scan thread.* Walk the save's table of dicts in scan order (section 4, the window). For each
      dict: claim it, announce its layout position and read its table sizes, then announce batches
-     of 128 buckets (plus the prefetch lookahead) and read each with its child buckets, staying
+     of 32 buckets (plus the prefetch lookahead) and read each with its child buckets, staying
      below `hi` (giving up announced buckets a write pulled `hi` back over) and skipping keys whose
      save epoch is the save's (emitted ahead, or created after
      the fork instant); publish `lo` behind each bucket. HYBSNAP_NOFORK keys are serialized into a
      64 KB staging buffer; HYBSNAP_FORK keys become KVOBJ messages. Every `W` buckets (default
-     2048) and at the end of each dict forward what the main thread queued.
+     512) and at the end of each dict forward what the main thread queued.
    - *Child.* Write the RDB header (or the AOF prologue). Then loop: take the small channel while
      the parent reports at least 1 MB of small backlog, waiting up to 20 ms for it to reach the
      pipe; otherwise take one big value. Track `SELECTDB` / `RESIZEDB` / `SLOT_INFO` (or `SELECT`)
@@ -294,7 +294,8 @@ is not reading. The main thread:
   kvobj in the argv of a queued command until the EXEC ends; a module may hold a key open), so
   those buckets stay out of the thread's reach until the event loop
   is about to sleep, where nothing of a command is left. The thread reads at most `W` buckets
-  (default 2048) per section and then waits; every write beyond them is emitted ahead.
+  (default 512, about 2,300 keys) per section and then waits; every write beyond them is emitted ahead.
+  A larger window or batch only adds writes that wait (`utils/snap-bench/RESULTS.md`, run 169).
 - **Section close.** Set `hi` unlimited. A command that lets the event loop run while it executes (a busy script, `RM_Yield`)
   does not close the section, and dict completions wait for it to return.
 
@@ -554,7 +555,7 @@ the single-child rule applies as for any fork.
 | config | default | meaning |
 |---|---|---|
 | `hybrid-snapshot` | no | the switch; on at startup only; off also at runtime (refused while a child or save runs), then off until restart |
-| `hybrid-snapshot-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values, at most 64 KB; affects values placed from then on |
+| `hybrid-snapshot-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values, at most 64 KB, compared with the value's own bytes (string length, listpack or intset bytes; not the allocation's size); affects values placed from then on |
 | `hybrid-snapshot-max-retained-bytes` | 256mb | the retained limit over the bytes the main thread has queued for the child; 0 unlimited |
 | `hybrid-snapshot-max-queued-bytes` | 100mb | the bound over the scan thread's two queues (passed by at most one bucket's output); 0 unbounded |
 
@@ -592,7 +593,7 @@ and benchmarks; not a stable interface.
 | `hybrid_snapshot_save_bytes_sent` | bytes the scan thread queued for the child |
 | `hybrid_snapshot_save_main_keys` | keys the main thread emitted ahead of the window |
 | `hybrid_snapshot_save_scan_stamped_keys` | keys the scan thread skipped for their epoch (emitted ahead, or created after the fork instant) |
-| `hybrid_snapshot_save_scan_stalls`, `hybrid_snapshot_save_scan_stall_ms` | times the scan thread waited at `hi`, and the time it spent waiting, in the current or last save |
+| `hybrid_snapshot_save_scan_stalls`, `hybrid_snapshot_save_scan_stall_ms`, `hybrid_snapshot_save_scan_stall_us` | times the scan thread waited at `hi`, and the time it spent waiting (whole milliseconds, and microseconds), in the current or last save |
 | `hybrid_snapshot_save_sections`, `hybrid_snapshot_save_section_open_ms`, `hybrid_snapshot_save_section_max_us` | write sections opened while the scan thread ran, the time they stayed open in total and the longest one, in the current or last save |
 | `hybrid_snapshot_save_section_buckets`, `hybrid_snapshot_save_section_crossed` | buckets the thread read while sections were open (of the `W` each one allows), and sections during which it moved to another table (not counted in the buckets) |
 | `hybrid_snapshot_save_window_pullbacks` | writes inside the window that lowered `hi` to their bucket without a wait, since the current or last save started |
@@ -611,6 +612,7 @@ status fields are the classic ones.
 **DEBUG**: `HYBRID-SNAPSHOT STATS` (above), `HYBRID-SNAPSHOT PLACEMENT [dbid]` (placement statistics of the keyspace, arena versus class),
 `HYBRID-SNAPSHOT DRIFT [dbid]` (up to 50 keys whose placement disagrees with their class),
 `HYBRID-SNAPSHOT WINDOW-BUCKETS [n]` (get or set the window size `W`, buckets per write section; tests),
+`HYBRID-SNAPSHOT SCAN-BATCH [n]` (get or set the number of buckets the scan thread announces at a time; benchmarks),
 `HYBRID-SNAPSHOT ARENA-LIMIT bytes` (the arena takes no new address space past `bytes` of its range; tests of a full arena).
 
 **Log lines** worth knowing: `Hybrid background saving started by pid ... (scan thread streams to
