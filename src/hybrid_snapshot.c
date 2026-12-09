@@ -69,6 +69,7 @@ typedef enum hybsnapDictState {
 #define HYBSNAP_RECORD_BACKLOG (1024 * 1024)   /* child: take a header (one FORK value) only below this much record backlog in the parent */
 #define HYBSNAP_RECORD_WAIT_MS 20              /* child: how long to wait for that backlog to reach the pipe before taking a header */
 #define HYBSNAP_STAGE_BYTES (64 * 1024)   /* staging buffer flush threshold */
+#define HYBSNAP_MAILBOX_TAKE_BYTES (1024 * 1024)   /* scan thread: forward the mailbox before the next bucket once it holds this much */
 
 /* Where the scan thread is relative to a bucket. */
 typedef enum hybsnapBucketZone {
@@ -1087,7 +1088,8 @@ static struct {
     int64_t waits_ahead;                   /* ... of which ended with the claim lowered (the bucket is ahead) */
     int64_t hist[5];                       /* waits by length: below 1 us, 10 us, 100 us, 1 ms, and longer */
 } hybsnap_yield;
-#define HYBSNAP_YIELD_SPINS 64             /* pause-spins before the wait starts yielding the CPU */
+#define HYBSNAP_YIELD_SPINS 4096           /* pause-spins (about 0.1 ms) before a wait starts sleeping */
+#define HYBSNAP_YIELD_SLEEP_US 50          /* main thread: one sleep of a wait that outlasts the spins */
 #if defined(__x86_64__) || defined(__i386__)
 #define hybsnapCpuRelax() __builtin_ia32_pause()
 #elif defined(__aarch64__)
@@ -1189,13 +1191,22 @@ static uint64_t hybsnapScanReach(hybsnapSave *sv, uint64_t p, uint64_t end) {
             hybsnapScanUnclaim(sv, p);   /* waiting at hi: claim nothing */
             while (p >= hi) {
                 if (hybsnapScanAborted(sv)) return 0;
-                if (++spins < 200) sched_yield();
-                else usleep(20);
-                /* A long section (EXEC, a script, a busy event loop iteration)
-                 * keeps emitting ahead: forward what the main thread queued, about
-                 * once a millisecond, so its queue does not grow to the retained limit
-                 * while we wait here. */
-                if (spins % 64 == 0) hybsnapSaveWindowDone(sv);
+                /* Spin, then sleep; no sched_yield() loop. On a core shared with
+                 * the main thread (Linux 6.8) such loops left this thread runnable
+                 * but not running for up to 160 ms, and the mailbox reached the
+                 * retained limit meanwhile. */
+                if (++spins < HYBSNAP_YIELD_SPINS) {
+                    hybsnapCpuRelax();
+                } else {
+                    usleep(20);
+                    /* A long section (EXEC, a script, a busy event loop iteration)
+                     * keeps emitting ahead: forward what the main thread queued once
+                     * it is HYBSNAP_MAILBOX_TAKE_BYTES, or about once a millisecond,
+                     * so it does not grow to the retained limit while we wait here. */
+                    size_t mbx;
+                    atomicGet(sv->mailbox_bytes, mbx);
+                    if (mbx >= HYBSNAP_MAILBOX_TAKE_BYTES || spins % 16 == 0) hybsnapSaveWindowDone(sv);
+                }
                 hi = __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST);
             }
             /* Announce again, and look again: hi may have been pulled back since. */
@@ -1235,8 +1246,9 @@ static hybsnapBucketZone hybsnapWindowYield(hybsnapSave *sv, uint64_t p) {
     for (int spins = 0;; spins++) {
         if (hybsnapPosLoLoad() > p) { zone = HYBSNAP_ZONE_BEHIND; break; }
         if (__atomic_load_n(&hybsnap_claim, __ATOMIC_SEQ_CST) <= p) { zone = HYBSNAP_ZONE_AHEAD; break; }
+        /* Spin, then sleep; no sched_yield() loop, see hybsnapScanReach(). */
         if (spins < HYBSNAP_YIELD_SPINS) hybsnapCpuRelax();
-        else sched_yield();
+        else usleep(HYBSNAP_YIELD_SLEEP_US);
     }
     /* Behind: the thread may be reading up to the hi it loaded, at most h0.
      * Ahead: hi stays at p, it never rises inside a section. */
@@ -1269,7 +1281,7 @@ static void hybsnapScanQuiesce(hybsnapSave *sv) {
         /* The command aborting the save may itself hold the section open and
          * be waiting to join us: an aborted scan thread reads nothing more. */
         if (hybsnapScanAborted(sv)) return;
-        if (++spins < 200) sched_yield();
+        if (++spins < HYBSNAP_YIELD_SPINS) hybsnapCpuRelax();
         else usleep(20);
     }
 }
@@ -1696,7 +1708,13 @@ static int hybsnapScanWalkDict(hybsnapSave *sv, int s, int didx, dict *d, unsign
             hybsnapScanSetLo(base + i + 1);
             if (unlikely(sv->pause_due)) hybsnapScanPause(sv, base + i + 1);   /* blocks here, with nothing announced */
             if (hybsnapScanAborted(sv)) return 1;
-            if (++*since_done >= sv->window_buckets) {
+            /* Forward what the main thread emitted: every W buckets, and
+             * sooner once its mailbox holds HYBSNAP_MAILBOX_TAKE_BYTES. A thread
+             * short of CPU needs long for W buckets of large values, and writes
+             * would fill the mailbox to the retained limit meanwhile. */
+            size_t mbx;
+            atomicGet(sv->mailbox_bytes, mbx);
+            if (++*since_done >= sv->window_buckets || mbx >= HYBSNAP_MAILBOX_TAKE_BYTES) {
                 *since_done = 0;
                 hybsnapScanUnclaim(sv, base + i + 1);   /* the forward may wait for the child */
                 hybsnapSaveWindowDone(sv);
@@ -1986,8 +2004,8 @@ static void hybsnapScanProgress(hybsnapSave *sv, long *dicts_total, long *dicts_
  *
  * Two pipes to the child. The record channel carries BUFFER messages: 64 KB
  * staging buffers of pre-encoded records, produced by the scan thread and by
- * the main thread's emit-ahead (forwarded by the thread every W buckets
- * and at the end of each dict, in order). The header channel carries one KVOBJ message per
+ * the main thread's emit-ahead (forwarded by the thread every W buckets, or
+ * sooner once the mailbox holds 1 MB, and at the end of each dict, in order). The header channel carries one KVOBJ message per
  * HYBSNAP_FORK key (a copy of the kvobj header; the child follows the value
  * pointer into its own snapshot), then END with both channels' message
  * counts.
@@ -2369,8 +2387,9 @@ static void hybsnapSaveKeyDelayOne(hybsnapSave *sv) {
     sv->pause_due = 1;
 }
 
-/* Scan thread, every W buckets, at the end of each dict and before END:
- * forward what the main thread emitted. */
+/* Scan thread, every W buckets or once the mailbox holds
+ * HYBSNAP_MAILBOX_TAKE_BYTES, at the end of each dict and before END: forward
+ * what the main thread emitted. */
 static void hybsnapSaveWindowDone(hybsnapSave *sv) {
     if (sv->test_dispatch) return;
     list *ready = sv->mailbox_ready;   /* empty: drained by the previous call */

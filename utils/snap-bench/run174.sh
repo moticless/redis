@@ -10,6 +10,15 @@
 #   run174.sh more     6 more repetitions of the one-core mixed cell under 50k writes (the cache of ab must still be there)
 #   run174.sh stress1  the max-rate stress with the server, its threads and the child on vCPU 0 (no batch build)
 #   run174.sh stress1r stress1's 4000 B dataset with a retained limit of 256 MB (the default before TASK-1.74)
+#   run174.sh take     the build that forwards the mailbox once it holds 1 MB (~/redis-take): stress1 twice, stress once
+#   run174.sh take2    the same for ~/redis-take2: take plus waits that spin and sleep instead of calling sched_yield()
+#   run174.sh take3    the same for ~/redis-take3: the waits of take2 without forwarding the mailbox by size
+#   run174.sh take4    the same for ~/redis-take4: take2 with 4096 pause-spins before a wait sleeps (take2: 1024)
+#   run174.sh ab2      the loaded cells of ab, three repetitions: ~/$AB2_TREE (hybrid in the CSVs) against the
+#                      committed no-batch build (hybrid-before)
+#   run174.sh ab2more  five more repetitions of ab2's small cell on eight vCPUs
+#   run174.sh ab2more1 six more repetitions of ab2's one-core mixed cell
+#   run174.sh ab2more8 five more repetitions of ab2's mixed cell on eight vCPUs (right after ab2more1: its cache)
 A=$HOME/redis-head; B=$HOME/redis-b32
 cd $A/utils/snap-bench
 export HYB=$A/src/redis-server HYB_BEFORE=$B/src/redis-server CLI=$A/src/redis-cli
@@ -68,6 +77,29 @@ case $PART in
       ./waitstress.sh $A s2-w512r256 500000 30 16 4000 --hybrid-snapshot-max-retained-bytes 256mb
       cat $HOME/ws-s2-w512r256.txt >> $HOME/run174-stress-1core.txt
       rm -f $HOME/ws-s2-w512r256.txt $STRESS_DIR/waitstress/s2-w512r256.rdb ) ;;
-  *) echo "usage: run174.sh smoke | verify | stress | ab | more | stress1 | stress1r"; exit 1 ;;
+  take|take2|take3|take4)
+    T=$HOME/redis-$PART
+    ( export SERVER_CPUS="0" STRESS_OUT=$HOME/run174-stress-1core-$PART.txt; ws $T w512; ws $T w512 )
+    ( export STRESS_OUT=$HOME/run174-stress-$PART.txt; ws $T w512 ) ;;
+  ab2)
+    export HYB=$HOME/${AB2_TREE:-redis-take2}/src/redis-server HYB_BEFORE=$A/src/redis-server
+    for spec in "small 13.5 200000" "mixed 16 50000"; do
+      set -- $spec; ds=$1; sc=$2; rate=$3
+      warm $ds $sc
+      cell $HOME/run174-ab2-$ds.csv $rate $ds $sc 3
+      ( export SERVER_CPUS="0"; cell $HOME/run174-ab2-1core-$ds.csv 50000 $ds $sc 3 )
+    done ;;
+  ab2more)
+    export HYB=$HOME/${AB2_TREE:-redis-take2}/src/redis-server HYB_BEFORE=$A/src/redis-server
+    warm small 13.5
+    cell $HOME/run174-ab2-small.csv 200000 small 13.5 5 ;;
+  ab2more1)
+    export HYB=$HOME/${AB2_TREE:-redis-take2}/src/redis-server HYB_BEFORE=$A/src/redis-server
+    warm mixed 16
+    ( export SERVER_CPUS="0"; cell $HOME/run174-ab2-1core-mixed.csv 50000 mixed 16 6 ) ;;
+  ab2more8)
+    export HYB=$HOME/${AB2_TREE:-redis-take2}/src/redis-server HYB_BEFORE=$A/src/redis-server
+    cell $HOME/run174-ab2-mixed.csv 50000 mixed 16 5 ;;
+  *) echo "usage: run174.sh smoke | verify | stress | ab | more | stress1 | stress1r | take | take2 | take3 | take4 | ab2 | ab2more | ab2more1 | ab2more8"; exit 1 ;;
 esac
 echo "RUN174_${PART}_DONE" >> $L

@@ -1,0 +1,16 @@
+## ~/redis-take
+# sched_yield calls by thread name, 20 s
+    73.40%          8555  hybsnap_scan
+    26.60%          3101  redis-server
+hybrid_snapshot_retained_limit_aborts:2
+hybrid_snapshot_saves:2
+## ~/redis-take2
+# sched_yield calls by thread name, 20 s
+   100.00%           125  hybsnap_scan
+hybrid_snapshot_retained_limit_aborts:0
+hybrid_snapshot_saves:4
+## ~/redis-take3
+# sched_yield calls by thread name, 20 s
+   100.00%           170  hybsnap_scan
+hybrid_snapshot_retained_limit_aborts:0
+hybrid_snapshot_saves:4

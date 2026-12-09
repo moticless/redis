@@ -121,8 +121,9 @@
  *                                                         has read that many
  *
  * The mailbox is the only lock between the two threads: the main thread
- * appends under it, and the scan thread takes it every W buckets, at the end
- * of each dict and about once a millisecond while it waits at hi. The thread
+ * appends under it, and the scan thread takes it every W buckets (sooner once
+ * it holds 1 MB), at the end of each dict and about once a millisecond while
+ * it waits at hi. The thread
  * writes both pipes without blocking, so a child busy with one large value
  * does not stall the scan. The child drains the record pipe while the parent
  * reports (in the shared page) 1 MB or more queued for it, and otherwise
@@ -180,7 +181,7 @@
  * write a shared word: it stores hi = p, then loads claim.
  *     p < lo            behind  saved already, main thread can modify safely.
  *     lo <= p < claim   wait    announced: the main thread spins (CPU pause,
- *                               then sched_yield) until the thread, at its
+ *                               then 50 us sleeps) until the thread, at its
  *                               next bucket boundary, either
  *                                 read p (lo > p): behind, hi is restored, or
  *                                 gave p up (claim <= p): ahead, hi stays.

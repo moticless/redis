@@ -3838,14 +3838,14 @@ on vCPU 0; the build without the batch, one run each; the third row sets
   is close to the largest value the main thread serializes (`hybrid-snapshot-nofork-max-bytes`
   4096). In the 4 GB cells the peak is at most 0.3 MB. No retained-limit abort in the 280
   stress saves or the 64 cells.
-- **On one core the 4000 B stress outruns the save whatever the limit.** The writes replace
-  the 2 GB dataset every few seconds and each one emits the old value first; the child, on a
-  third of one core, drains slower than that, the thread parks at the queue bound and what is
-  emitted meanwhile stays retained. At 64 MB 2 of 16 hybrid saves complete, at 256 MB 5 of 18;
-  the others are aborted after 0 to 5 s and a classic save (9 to 10 s) replaces each. Every
-  BGSAVE ends `ok` and the SET percentiles are the same at both limits. The limit decides
-  what the parent holds before it gives up: at most 117 MB against 311 MB. The peak passes
-  the limit by up to 55 MB, since `serverCron` checks it 10 times a second.
+- **On one core the 4000 B stress aborts most hybrid saves whatever the limit.** At 64 MB 2 of
+  16 hybrid saves complete, at 256 MB 5 of 18; the others are aborted after 0 to 5 s and a
+  classic save (9 to 10 s) replaces each. Every BGSAVE ends `ok` and the SET percentiles are
+  the same at both limits. The limit decides what the parent holds before it gives up: at
+  most 117 MB against 311 MB. The peak passes the limit by up to 55 MB, since `serverCron`
+  checks it 10 times a second. The child is not the cause: in 8 of the 14 aborts at 64 MB the
+  queue to the child was below its bound. Run 175 finds the cause (the waits' `sched_yield()`
+  loops) and removes it.
 - **One core, 64 B values:** every save completes as hybrid; the retained peak is 12 MB on
   average and 29 MB at most (48 KB on eight vCPUs).
 - **The dump is the fork-instant dataset** (`wverify.sh`, no batch, 1.44M keys under colliding
@@ -3856,3 +3856,132 @@ on vCPU 0; the build without the batch, one run each; the third row sets
 (differences under 2% on `mixed` are open); the one-core idle cells beyond 2 repetitions; the
 one-core stress on the batch-32 build and more than one run of it; stock and Valkey (not
 rerun).
+
+## Run 175 (2026-12-09): one core under max-rate writes: the waits' sched_yield() loops keep the scan thread off the CPU; waits that spin and then sleep, mailbox forwarded by size, c7i.4xlarge
+
+- **Why:** Run 174's one-core 4000 B stress aborted 14 of 16 hybrid saves at the retained
+  limit, and the queue to the child was below its bound in 8 of them: something else let the
+  mailbox grow.
+- **Builds,** plain `make`, on Run 174's instance with its placement (one core: vCPU 0 for the
+  server, its threads and the child). The files keep the `run174-` prefix: `run174.sh` drives
+  them.
+  - *committed* = `de3beb201` (Run 174's no batch).
+  - *take* = committed, and the scan thread forwards the mailbox before its next bucket once
+    it holds 1 MB (committed: every W buckets, at the end of a dict, while waiting at hi).
+  - *take3* = committed, and the three waits that called `sched_yield()` in a loop (the main
+    thread waiting for a claimed bucket, the scan thread waiting at hi and for the last
+    section) spin 1024 CPU pauses and then sleep (`usleep` 50 us on the main thread, 20 us
+    on the scan thread).
+  - *take2* = take and take3 together.
+  - *take4* = take2 with 4096 pauses. This is the working tree.
+- **Method:** `run174.sh take | take2 | take3 | take4`: Run 174's max-rate stress, on one core
+  twice and on eight vCPUs once per build. `probe174.sh`: the one-core 4000 B stress with
+  `probe174.py` sampling, every 50 ms of each save, the `schedstat` of the main thread, the
+  scan thread and the child. `yield174.sh`: `perf record -e syscalls:sys_enter_sched_yield`
+  on vCPU 0 over 20 s of that stress. `run174.sh ab2 | ab2more | ab2more1 | ab2more8`: Run
+  174's loaded 4 GB cells, take4 (`hybrid` in the CSVs) against committed (`hybrid-before`),
+  the order alternating per repetition; 56 measurements, every save `ok`, no load errors.
+- Files: `run174-stress-1core-take*.txt`, `run174-stress-take*.txt`, `run174-probe-take.txt`,
+  `run174-probe-take2.txt`, `run174-probe-take3.txt`, `run174-yield.txt`, `run174-ab2-small.csv`,
+  `run174-ab2-mixed.csv`, `run174-ab2-1core-small.csv`, `run174-ab2-1core-mixed.csv`.
+
+**The probe, one core, 4000 B** (a sample is about 55 ms; the committed build was not probed,
+take has its wait loops):
+
+| build | saves probed | completed | samples with the scan thread at most 2 ms on the CPU | scan thread's longest runqueue wait reported in one sample | main thread's share of the CPU time | `sched_yield()` calls in 20 s |
+|---|---|---|---|---|---|---|
+| take | 6 | 1 | 24 of 199 | 81 to 161 ms | 51 to 65% (100% in a save aborted after 0.3 s) | 8,555 scan thread, 3,101 main thread (2 saves, both aborted) |
+| take3 | 8 | 8 | 0 of 798 | 37 to 40 ms | 44 to 45% | 170, scan thread (4 saves) |
+| take2 | 8 | 8 | 0 of 795 | 37 to 41 ms | 45% | 125, scan thread (4 saves) |
+
+In take a save starts balanced (per sample about 24 ms main thread, 25 ms scan thread, 8 ms
+child; mailbox and queue 1 to 8 MB). Then come samples in which the main thread has the
+vCPU alone and the scan thread, runnable, gets nothing; the mailbox grows by about 34 MB in
+each, and the save is aborted. The calls left in take2 and take3 are the single yield after a
+pullback.
+
+**Max-rate stress on one core** (two runs per build, committed one; `SETs in the run` is
+counted from before the first BGSAVE to after the last, `save s` is the sum of the whole
+seconds the server reports):
+
+| dataset | build | hybrid saves completed / started | retained peak MB, mean (max) | save s, sum | dumps | SETs in the run M | SETs/s k at each save's end | SET p99 / p99.9 / p99.99 us | SET max ms | waits/save | wait mean us | wait max ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1M keys x 64 B | committed | 40 / 40 | 12.3 (29.0) | 70 | 40 | 41.7 | 608 | 2 / 10 / 971 | 13.6 | 16 | 299 | 9.8 |
+| 1M keys x 64 B | take | 80 / 80 | 10.4 (40.0) | 69, 71 | 40, 40 | 40.1, 41.3 | 593 | 2 / 10 / 1028-1081 | 13.1, 141.6 | 17 | 350 | 141.4 |
+| 1M keys x 64 B | take3 | 80 / 80 | 0.16 (0.37) | 58, 58 | 40, 40 | 28.9, 29.1 | 516 | 2 / 10 / 1237-1253 | 5.9, 5.8 | 14 | 132 | 0.4 |
+| 1M keys x 64 B | take2 | 80 / 80 | 0.17 (0.37) | 59, 57 | 40, 40 | 28.9, 28.9 | 510 | 2 / 10 / 1237-1253 | 6.0, 5.9 | 13 | 130 | 0.2 |
+| 1M keys x 64 B | take4 | 80 / 80 | 0.19 (0.37) | 59, 60 | 40, 40 | 28.9, 29.7 | 508 | 2 / 10 / 1278-1294 | 6.1, 5.9 | 13 | 164 | 0.7 |
+| 500k keys x 4000 B | committed | 2 / 16 | 49, 59 (aborts: 71 to 117) | 175 | 16 | 24.0 | 155 | 8 / 30 / 4030 | 43.0 | - | - | - |
+| 500k keys x 4000 B | take | 1 / 31 | 11 (aborts: 65 to 122) | 163, 168 | 15, 15 | 22.1, 22.9 | 138 | 8 / 30 / 4030 | 36.4, 22.0 | - | - | - |
+| 500k keys x 4000 B | take3 | 60 / 60 | 9.8 (15.0) | 175, 178 | 30, 30 | 16.0, 15.6 | 137 | 12 / 43-46 / 5439 | 10.4, 9.4 | 55 | 361 | 5.0 |
+| 500k keys x 4000 B | take2 | 60 / 60 | 2.6 (5.9) | 177, 178 | 30, 30 | 15.7, 15.7 | 136 | 11 / 40-42 / 5374-5407 | 9.4, 8.5 | 56 | 330 | 5.8 |
+| 500k keys x 4000 B | take4 | 60 / 60 | 2.3 (5.4) | 180, 175 | 30, 30 | 15.8, 15.6 | 136 | 11 / 42-46 / 5407 | 8.5, 8.5 | 58 | 386 | 4.2 |
+
+**Max-rate stress on eight vCPUs** (committed two runs, the others one):
+
+| dataset | build | saves ok | SETs/s k | waits/save | wait mean us | wait max us | waits 0.1-1 ms, all saves | SET p99 / p99.9 / p99.99 us | retained peak, mean (max) |
+|---|---|---|---|---|---|---|---|---|---|
+| 1M keys x 64 B | committed | 80/80 | 753 | 29 | 1.9 | 91 | 0 | 2 / 6 / 13-14 | 42 KB (48 KB) |
+| 1M keys x 64 B | take | 40/40 | 753 | 29 | 1.8 | 19 | 0 | 2 / 6 / 14 | 43 KB (48 KB) |
+| 1M keys x 64 B | take3 | 40/40 | 760 | 29 | 2.2 | 123 | 7 | 2 / 6 / 13 | 46 KB (48 KB) |
+| 1M keys x 64 B | take2 | 40/40 | 744 | 28 | 2.5 | 123 | 8 | 2 / 6 / 13 | 46 KB (112 KB) |
+| 1M keys x 64 B | take4 | 40/40 | 745 | 29 | 1.8 | 159 | 1 | 2 / 6 / 13 | 41 KB (48 KB) |
+| 500k keys x 4000 B | committed | 60/60 | 234 | 60 | 18.0 | 456 | 77 | 11 / 22-23 / 70-71 | 9.4 MB (11.6 MB) |
+| 500k keys x 4000 B | take | 30/30 | 233 | 55 | 13.7 | 65 | 0 | 12 / 21 / 31 | 0.94 MB (1.0 MB) |
+| 500k keys x 4000 B | take3 | 30/30 | 234 | 56 | 54.2 | 542 | 634 | 11 / 22 / 71 | 9.0 MB (10.8 MB) |
+| 500k keys x 4000 B | take2 | 30/30 | 235 | 58 | 49.8 | 230 | 620 | 12 / 21 / 38 | 0.94 MB (1.0 MB) |
+| 500k keys x 4000 B | take4 | 30/30 | 234 | 57 | 14.7 | 177 | 15 | 12 / 21 / 31 | 0.95 MB (1.0 MB) |
+
+**The loaded 4 GB cells, take4 against committed** (each cell started at 3 repetitions; three
+were extended because 3 did not settle them):
+
+| placement | dataset | rate | build | n | save s (range) | scan CPU s | child CPU s | main CPU s | load p99 ms (range) | load p99.9 ms | load max ms (worst) | waits | wait mean us | wait max us | waits >= 1 ms, all saves |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| eight vCPUs | small | 200,000 | take4 | 8 | 23.73 (23.21-24.23) | 23.50 | 2.20 | 16.29 | 1.07 (1.06-1.09) | 1.19 | 4.7 (5.9) | 15.8 | 3.7 | 16 | 0 |
+| eight vCPUs | small | 200,000 | committed | 8 | 23.64 (22.93-24.04) | 23.41 | 2.20 | 16.16 | 1.08 (1.07-1.09) | 1.32 | 4.5 (5.8) | 17.0 | 4.0 | 29 | 0 |
+| eight vCPUs | mixed | 50,000 | take4 | 8 | 17.39 (15.83-18.44) | 15.33 | 17.23 | 8.33 | 0.46 (0.28-0.74) | 0.79 | 19.7 (20.4) | 2.5 | 1.1 | 3 | 0 |
+| eight vCPUs | mixed | 50,000 | committed | 8 | 17.79 (16.64-18.62) | 15.29 | 17.66 | 8.14 | 0.55 (0.33-0.77) | 0.85 | 19.5 (20.1) | 3.5 | 3.3 | 21 | 0 |
+| one core | small | 50,000 | take4 | 3 | 39.63 (39.25-39.98) | 24.74 | 1.49 | 13.63 | 3.06 (3.02-3.09) | 4.51 | 6.5 (6.8) | 6.7 | 162 | 185 | 0 |
+| one core | small | 50,000 | committed | 3 | 40.36 (39.95-40.67) | 25.08 | 1.48 | 14.04 | 3.08 (3.04-3.12) | 4.47 | 7.2 (9.3) | 10.0 | 1053 | 2714 | 15 |
+| one core | mixed | 50,000 | take4 | 9 | 44.04 (41.65-45.04) | 14.96 | 17.87 | 11.45 | 5.51 (5.37-5.64) | 6.84 | 20.1 (25.4) | 7.3 | 500 | 2807 | 10 |
+| one core | mixed | 50,000 | committed | 9 | 43.80 (42.08-45.49) | 15.06 | 17.53 | 11.43 | 5.54 (5.37-5.75) | 6.93 | 22.0 (25.2) | 8.4 | 2716 | 7260 | 61 |
+
+Save time, take4 minus committed inside each repetition: eight vCPUs `small` +0.4% +-0.9 (take4
+higher in 4 of 8) and `mixed` -2.2% +-1.6 (2 of 8); one core `small` -1.8% +-0.9 (0 of 3) and
+`mixed` +0.6% +-1.4 (5 of 9: +4.4% in the first 3, -1.2% +-1.5 in the next 6).
+
+- **The yield loops are what aborts the saves.** With them (committed, take) 3 of 47 hybrid
+  saves on one core complete at 4000 B and the 64 MB limit; without them (take3, take2, take4) 180 of 180, in 5.9 s
+  each against 9 to 10 s for the classic save that replaced an aborted one. Why the scheduler
+  (6.8.0-1021-aws, EEVDF) leaves a thread that yields in a loop off the CPU was not traced.
+- **Forwarding by size alone does not help on one core** (take: 30 of 31 aborted): the thread
+  that should take the mailbox is not running. With the new waits it lowers the retained peak
+  from 9.8 MB (15.0 MB at most) to 2.3 to 2.6 MB (5.9 MB at most), and on eight vCPUs from
+  9.4 MB (11.6 MB) to 0.95 MB (1.0 MB); SET p99.99 there falls from 70 to 31-38 us in the
+  three builds that have it.
+- **1024 pauses are too few on eight vCPUs, 4096 are enough.** A wait that outlasts the spin
+  sleeps at least 0.1 ms. At 4000 B, 1024 pauses made a wait 50 to 54 us on average with 21
+  per save over 0.1 ms; with 4096 it is 14.7 us with 15 in 30 saves over 0.1 ms and the
+  longest 177 us (committed 18.0 us, 456 us). One core pays for the longer spin: a wait is
+  164 and 386 us on average against 130 and 330 us.
+- **On one core the saves now take their share from the clients.** In the probe the main thread
+  has 45% of the CPU time during a save instead of 51 to 65%. At 64 B the SET rate at the save's end is
+  508k against 608k and a save takes 1.5 s against 1.75 s. At 4000 B the run serves 15.7M SETs
+  against 24.0M in about the same save seconds and writes 30 dumps against 16. SET p99.99 is
+  5.4 ms against 4.0 ms (64 B: 1.3 ms against 1.0 ms); the longest SET is 8.5 ms against 43 ms
+  (64 B: 6 ms against 13.6 ms).
+- **Eight vCPUs under stress: no cost seen.** Throughput is that of the committed build in
+  every build, SET p99 and p99.9 within 1 us of it.
+- **The loaded 4 GB cells show no save-time cost.** No cell differs by more than its error
+  allows once it has 8 or 9 repetitions; at 3 repetitions two of them read +2% and +4%. Load
+  p99 differs by at most 0.1 ms.
+- **A wait on one core is five to six times shorter** in those cells: 0.16 against 1.05 ms on
+  `small`, 0.50 against 2.72 ms on `mixed`; waits of 1 ms or more are 0 against 15 in 3 saves
+  and 10 against 61 in 9 saves. Load p99 there does not move (3.06 against 3.08 ms, 5.51
+  against 5.54 ms).
+
+**Not measured:** the committed build under the probe and the yield count; the scheduler's
+side (no trace); another kernel or CPU (the length of a pause differs, and so does the spin);
+ARM; take4 under the probe; more than one eight-vCPU stress run per build; the idle cells; the
+one-core `small` cell beyond 3 repetitions; the single `sched_yield()` left after a pullback,
+on or off; a child slower than the writes (every dump is on tmpfs).
