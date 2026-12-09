@@ -3743,3 +3743,116 @@ instead of one per 32; these saves last under a second and are reported in whole
 no 4 GB save cell; one core, where a wait costs 1 to 7 ms (Run 169 part B1); the dump at batch
 1 (`wverify.sh`); the unit tests, which assume the announced range of the default batch.
 
+
+## Run 174 (2026-12-09): the scan thread claims one bucket at a time (no batch) against the batch of 32, c7i.4xlarge
+
+- **Why:** TASK-1.72 removed the scan batch: the thread claims each bucket with the 16 buckets
+  its prefetch reads, one store per bucket instead of one per 32. Run 173 left unmeasured what
+  that costs the thread on a 4 GB save, one core, and the dump. TASK-1.74 lowered
+  `hybrid-snapshot-max-retained-bytes` to 64 MB without a retained peak from the stress runs.
+- **Two builds,** plain `make`: *no batch* = the tree committed as `de3beb201` (`hybrid` in the
+  CSVs); *batch 32* = `c7e2ef009` (`hybrid-before`). Fresh c7i.4xlarge, Ubuntu 24.04; server on
+  vCPUs 0-3,8-11 (one core: vCPU 0 for the server, its threads and the child), load on
+  4-7,12-15; dumps on tmpfs. The no-batch tree's harness drives both.
+- **Method:** `run174.sh verify | stress | ab | more | stress1 | stress1r`. Cells: `small` (18.9M keys) and `mixed`
+  at 4 GB, idle and loaded, the order of the two builds alternating per repetition, one warm-up
+  cell per dataset not counted. 64 measurements, every save `ok`, no load errors.
+- Files: `run174-small.csv`, `run174-mixed.csv`, `run174-1core-small.csv`,
+  `run174-1core-mixed.csv`, `run174-1core-mixed-more.csv`, `run174-stress.txt`,
+  `run174-stress-1core.txt`, `run174-verify.txt`. Tables by `run169-table.py`, `PAIR="hybrid hybrid-before" run167-pairs.py`
+  and `run169-stress-table.py` (now with the retained peak, which `waitstress.sh` records).
+
+**Eight vCPUs** (means of 4 repetitions; the 200k cells reached 190k writes/s):
+
+| dataset | rate | build | save s (range) | scan CPU s | child CPU s | main CPU s | load p99 ms (range) | load p99.9 ms | load max ms (worst) | pullbacks | waits | wait mean us | wait max us |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| small | 0 | no batch | 26.66 (26.36-26.96) | 26.46 | 2.45 | 0.43 | - | - | - | 0 | 0 | - | - |
+| small | 0 | batch 32 | 27.21 (26.87-27.48) | 26.99 | 2.46 | 0.45 | - | - | - | 0 | 0 | - | - |
+| small | 200,000 | no batch | 23.73 (23.13-24.43) | 23.51 | 2.20 | 16.86 | 1.08 (1.08-1.09) | 1.35 | 4.1 (4.7) | 509 | 14.5 | 5.0 | 34 |
+| small | 200,000 | batch 32 | 24.20 (23.94-24.64) | 24.00 | 2.17 | 17.18 | 1.08 (1.08-1.09) | 1.55 | 4.4 (4.9) | 520 | 34.2 | 4.1 | 18 |
+| mixed | 0 | no batch | 17.43 (15.83-18.43) | 15.21 | 17.30 | 0.31 | - | - | - | 0 | 0 | - | - |
+| mixed | 0 | batch 32 | 17.79 (17.63-18.03) | 14.79 | 17.68 | 0.30 | - | - | - | 0 | 0 | - | - |
+| mixed | 50,000 | no batch | 17.79 (16.23-18.86) | 15.40 | 17.62 | 8.66 | 0.37 (0.26-0.46) | 0.76 | 20.7 (23.7) | 96 | 2.5 | 2.2 | 4 |
+| mixed | 50,000 | batch 32 | 18.04 (17.73-18.24) | 15.65 | 17.90 | 8.39 | 0.51 (0.37-0.78) | 0.84 | 20.0 (20.4) | 92 | 6.8 | 2.2 | 5 |
+
+No batch minus batch 32 inside each repetition, pooled over the 16 pairs: save time
+-1.9% +-1.0 (no batch higher in 5 of 16), scan thread CPU -0.6% +-1.3, child CPU -0.6% +-1.1.
+On `small` alone, where the thread is the whole save: -2.0% +-0.8 at both rates (1 of 8 pairs
+higher), the thread's CPU the same -2.0%.
+
+**One core** (idle 2 repetitions, `small` loaded 3, `mixed` loaded 9: 3 from `ab` and 6 from
+`more`, added because the first 3 read +4.5%):
+
+| dataset | rate | build | n | save s (range) | scan CPU s | child CPU s | main CPU s | load p99 ms (range) | load p99.9 ms | load max ms (worst) | pullbacks | waits | wait mean ms | wait max ms | waits >= 1 ms, all saves |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| small | 0 | no batch | 2 | 27.55 (26.86-28.25) | 25.84 | 1.40 | 0.25 | - | - | - | 0 | 0 | - | - | 0 |
+| small | 0 | batch 32 | 2 | 28.37 (27.98-28.75) | 26.69 | 1.38 | 0.24 | - | - | - | 0 | 0 | - | - | 0 |
+| small | 50,000 | no batch | 3 | 40.96 (40.64-41.18) | 25.49 | 1.51 | 14.19 | 3.14 (3.13-3.15) | 4.50 | 6.4 (6.7) | 243 | 9.0 | 1.0 | 2.4 | 13 |
+| small | 50,000 | batch 32 | 3 | 40.95 (39.63-41.76) | 25.38 | 1.51 | 14.30 | 3.11 (3.08-3.14) | 4.45 | 7.9 (8.8) | 229 | 16.7 | 0.9 | 3.7 | 18 |
+| mixed | 0 | no batch | 2 | 32.98 (32.62-33.34) | 15.18 | 17.43 | 0.30 | - | - | - | 0 | 0 | - | - | 0 |
+| mixed | 0 | batch 32 | 2 | 33.77 (33.21-34.32) | 15.50 | 17.88 | 0.30 | - | - | - | 0 | 0 | - | - | 0 |
+| mixed | 50,000 | no batch | 9 | 45.24 (43.67-46.38) | 15.33 | 18.29 | 11.86 | 5.56 (5.42-5.82) | 6.91 | 65.9 (265.0) | 233 | 8.4 | 2.8 | 7.0 | 61 |
+| mixed | 50,000 | batch 32 | 9 | 44.36 (42.70-45.36) | 15.29 | 17.79 | 11.53 | 5.53 (5.41-5.61) | 6.88 | 60.7 (371.3) | 220 | 14.0 | 2.8 | 8.1 | 101 |
+
+**Max-rate stress** (`waitstress.sh`, as Run 173: SETs at pipeline 16 during back-to-back saves,
+each build twice, in the order no batch, batch 32, batch 32, no batch; the retained peak is what
+`serverCron` sampled):
+
+| dataset | build | runs | saves ok | SETs/s k | pullbacks/save | waits/save | waits per M SETs | wait mean us | wait total ms/save | wait max us | waits 0.1-1 ms | waits >=1 ms | thread stalls/save | stall ms/save | SET p99 / p99.9 / p99.99 us | retained peak, mean (max) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1M keys x 64 B | no batch | 2 | 80/80 | 753 | 630 | 29 | 53 | 1.9 | 0.1 | 91 | 0 | 0 | 178 | 31 | 2 / 6 / 13-14 | 42 KB (48 KB) |
+| 1M keys x 64 B | batch 32 | 2 | 80/80 | 740 | 610 | 55 | 99 | 1.9 | 0.1 | 95 | 0 | 0 | 177 | 32 | 2 / 6 / 13-14 | 43 KB (112 KB) |
+| 500k keys x 4000 B | no batch | 2 | 60/60 | 234 | 1550 | 60 | 112 | 18.0 | 1.1 | 456 | 77 | 0 | 72 | 22 | 11 / 22-23 / 70-71 | 9.4 MB (11.6 MB) |
+| 500k keys x 4000 B | batch 32 | 2 | 60/60 | 235 | 1484 | 109 | 203 | 17.2 | 1.9 | 396 | 114 | 0 | 68 | 22 | 11-12 / 22-23 / 70 | 9.0 MB (11.4 MB) |
+
+**Max-rate stress on one core** (the same workload with the server, its threads and the child
+on vCPU 0; the build without the batch, one run each; the third row sets
+`hybrid-snapshot-max-retained-bytes 256mb`, the default before TASK-1.74):
+
+| dataset | retained limit | hybrid saves started | completed | aborted at the limit, then a classic save | retained peak MB, completed saves | retained peak MB at the aborts | SETs/s k | SET p99 / p99.9 / p99.99 us | SET max ms |
+|---|---|---|---|---|---|---|---|---|---|
+| 1M keys x 64 B | 64 MB | 40 | 40 | 0 | mean 12.3, max 29.0 | - | 608 | 2 / 10 / 971 | 13.6 |
+| 500k keys x 4000 B | 64 MB | 16 | 2 | 14 | 49, 59 | 71 to 117 | 155 | 8 / 30 / 4030 | 43.0 |
+| 500k keys x 4000 B | 256 MB | 18 | 5 | 13 | 43, 60, 98, 119, 252 | 256 to 311 | 143 | 10 / 32 / 4030 | 76.0 |
+
+- **Claiming per bucket costs the thread nothing measurable.** On `small` saves are 2% shorter
+  without the batch (26.66 against 27.21 s idle, 23.73 against 24.20 s at 200k), and so is the
+  thread's CPU. Why it is shorter was not looked into. On `mixed` the difference is inside the
+  spread of one build.
+- **Waits fall by half or more, clients see no change.** Per save: 34 to 14.5 on `small` at
+  200k, 6.8 to 2.5 on `mixed` at 50k, 55 to 29 and 109 to 60 under stress (Run 173 at batch 1:
+  28 and 57). Load p99 on `small` is 1.08 ms in both builds; on `mixed` it is 0.37 against 0.51 ms
+  with overlapping ranges (0.26-0.46 and 0.37-0.78). Stress throughput and SET
+  percentiles are the same.
+- **One core: no cost shown, one cell not settled.** Idle saves are 2 to 3% shorter (2
+  repetitions), `small` under 50k writes is equal (40.96 and 40.95 s). `mixed` under 50k is
+  45.24 against 44.36 s: +2.0% +-1.1 over 9 pairs (+4.5% in the first 3, +0.8% in the next 6;
+  no batch higher in 6 of 9). The scan thread's CPU is equal there (15.33 and 15.29 s); the
+  child's reads +2.9% +-1.1. A wait on one core lasts as long as with the batch (2.8 ms on
+  average on `mixed`, 1.0 ms on `small`; longest 7.0 against 8.1 ms) and there are fewer (8.4
+  against 14.0 per save on `mixed`, 9.0 against 16.7 on `small`). Load p99 is 5.56 against
+  5.53 ms and 3.14 against 3.11 ms. Both builds have a rare long stall on `mixed` (a load max
+  over 100 ms in 2 of 9 and 1 of 9 saves).
+- **Retained peak on eight vCPUs (TASK-1.74):** at most 48 KB on 64 B values and 11.6 MB on
+  4000 B values (mean 9.4 MB), 18% of the 64 MB default; the batch does not change it. 4000 B
+  is close to the largest value the main thread serializes (`hybrid-snapshot-nofork-max-bytes`
+  4096). In the 4 GB cells the peak is at most 0.3 MB. No retained-limit abort in the 280
+  stress saves or the 64 cells.
+- **On one core the 4000 B stress outruns the save whatever the limit.** The writes replace
+  the 2 GB dataset every few seconds and each one emits the old value first; the child, on a
+  third of one core, drains slower than that, the thread parks at the queue bound and what is
+  emitted meanwhile stays retained. At 64 MB 2 of 16 hybrid saves complete, at 256 MB 5 of 18;
+  the others are aborted after 0 to 5 s and a classic save (9 to 10 s) replaces each. Every
+  BGSAVE ends `ok` and the SET percentiles are the same at both limits. The limit decides
+  what the parent holds before it gives up: at most 117 MB against 311 MB. The peak passes
+  the limit by up to 55 MB, since `serverCron` checks it 10 times a second.
+- **One core, 64 B values:** every save completes as hybrid; the retained peak is 12 MB on
+  average and 29 MB at most (48 KB on eight vCPUs).
+- **The dump is the fork-instant dataset** (`wverify.sh`, no batch, 1.44M keys under colliding
+  writes): standalone 8 of 8 dumps equal (6,144 pullbacks, 309 waits, longest 49 us); cluster
+  mode with every slot on the node 4 of 4 (3,013 pullbacks, 77 waits, longest 13 us).
+
+**Not measured:** `mixed1m` and the hot-key cell; more than 4 repetitions on eight vCPUs
+(differences under 2% on `mixed` are open); the one-core idle cells beyond 2 repetitions; the
+one-core stress on the batch-32 build and more than one run of it; stock and Valkey (not
+rerun).

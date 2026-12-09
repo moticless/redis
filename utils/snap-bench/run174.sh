@@ -7,6 +7,9 @@
 #   run174.sh stress   max-rate SETs during back-to-back saves on both builds; records the retained peak per save
 #   run174.sh ab       per dataset: idle and loaded saves on eight vCPUs (4 repetitions), then on one
 #                      core (server, its threads and the child on vCPU 0; 3 loaded, 2 idle)
+#   run174.sh more     6 more repetitions of the one-core mixed cell under 50k writes (the cache of ab must still be there)
+#   run174.sh stress1  the max-rate stress with the server, its threads and the child on vCPU 0 (no batch build)
+#   run174.sh stress1r stress1's 4000 B dataset with a retained limit of 256 MB (the default before TASK-1.74)
 A=$HOME/redis-head; B=$HOME/redis-b32
 cd $A/utils/snap-bench
 export HYB=$A/src/redis-server HYB_BEFORE=$B/src/redis-server CLI=$A/src/redis-cli
@@ -32,7 +35,7 @@ ws() {  # ws <tree> <name suffix>: waitstress S1 (1M keys x 64 B) and S2 (500k k
   for s in "s1 1000000 40 64" "s2 500000 30 4000"; do
     read tag keys saves val <<< "$s"
     ./waitstress.sh $1 $tag-$2 $keys $saves 16 $val
-    cat $HOME/ws-$tag-$2.txt >> $HOME/run174-stress.txt
+    cat $HOME/ws-$tag-$2.txt >> ${STRESS_OUT:-$HOME/run174-stress.txt}
     rm -f $HOME/ws-$tag-$2.txt $STRESS_DIR/waitstress/$tag-$2.rdb   # the 4000 B dumps are 2 GB each
   done
 }
@@ -56,6 +59,15 @@ case $PART in
         cell $HOME/run174-1core-$ds.csv 50000 $ds $sc 3
         cell $HOME/run174-1core-$ds.csv 0 $ds $sc 2 )
     done ;;
-  *) echo "usage: run174.sh smoke | verify | stress | ab"; exit 1 ;;
+  more)
+    ( export SERVER_CPUS="0"; cell $HOME/run174-1core-mixed-more.csv 50000 mixed 16 6 ) ;;
+  stress1)
+    ( export SERVER_CPUS="0" STRESS_OUT=$HOME/run174-stress-1core.txt; ws $A w512 ) ;;
+  stress1r)
+    ( export SERVER_CPUS="0"
+      ./waitstress.sh $A s2-w512r256 500000 30 16 4000 --hybrid-snapshot-max-retained-bytes 256mb
+      cat $HOME/ws-s2-w512r256.txt >> $HOME/run174-stress-1core.txt
+      rm -f $HOME/ws-s2-w512r256.txt $STRESS_DIR/waitstress/s2-w512r256.rdb ) ;;
+  *) echo "usage: run174.sh smoke | verify | stress | ab | more | stress1 | stress1r"; exit 1 ;;
 esac
 echo "RUN174_${PART}_DONE" >> $L
