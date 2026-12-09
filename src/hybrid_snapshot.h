@@ -9,12 +9,26 @@
  *
  * HYBRID SNAPSHOT
  * ---------------
+ *    1. Overview
+ *    2. Value classes and the arena
+ *    3. One save, end to end
+ *    4. Save epochs
+ *    5. A write inside the window
+ *    6. Dict lifecycle
+ *    7. Memory bounds
+ *    8. Invariants
+ *    9. Entry points
+ *   10. Glossary
+ *   11. Where to read
+ *
+ * 1. OVERVIEW
+ * -----------
  * To reduce copy-on-write during a fork-based save (BGSAVE, full sync, AOF
  * rewrite, slot migration), the hybrid snapshot feature (`hybrid-snapshot`)
  * maintains two distinct jemalloc arenas. The hybrid arena is marked
  * MADV_DONTFORK, so the child never maps it; it holds the kvstore, the kvobj
- * headers and the small values held in one allocation (NOFORK). The default
- * arena is forked as usual and holds the rest, including the big values (FORK).
+ * headers and the values held in one small allocation (NOFORK). The default
+ * arena is forked as usual and holds the rest (FORK).
  *
  * During a hybrid snapshot the keyspace dict being scanned has its rehashing
  * and auto-resize paused, so its bucket positions are stable. A scan thread of
@@ -39,71 +53,271 @@
  * So every fork-instant key is written exactly once, and a write waits at most
  * for the thread to read one bucket.
  *
- * A WRITE INSIDE THE WINDOW
- * -------------------------
- * Here p is the position of the bucket a command writes. A position is one
- * uint64_t that packs the dict's ordinal in the scan order, the table (0, or 1
- * while rehashing) and the bucket index, so integer order is scan order (lo,
- * hi and cur are positions too).
+ * The output is that of a classic save: the dataset at the fork instant, in
+ * the same format (RDB, AOF base, slot snapshot stream), with the replication
+ * offset taken before the fork. Any replica version loads it.
  *
- * Two ranges start at lo. The window is the limit the main thread sets: when
- * a write section opens, hi is W buckets past lo, and it does not rise until
- * the section closes (in beforeSleep()). The batch is the part of the window
- * the thread has claimed: before it reads, it announces in cur the last
- * bucket of its next batch and of the buckets it prefetches past it (B
- * buckets in all).
+ * 2. VALUE CLASSES AND THE ARENA
+ * ------------------------------
+ *   NOFORK  a value in one allocation of at most
+ *           hybrid-snapshot-nofork-max-bytes (4096 by default): a string, a
+ *           listpack, an intset, a listpackEx with its listpack. Int and
+ *           embstr strings are inside the kvobj.
+ *   FORK    the rest: hash table, skiplist, quicklist, stream, module types,
+ *           a value above the cap, and any key with module key metadata
+ *           (module callbacks run only in the child).
+ * The class is applied to the value when a key is inserted, when a string
+ * grows in place and when an encoding conversion yields one allocation
+ * (hybsnapEnsureValueArena). Only the value moves between the arenas: the
+ * kvobj, and every pointer to it, stays.
+ *
+ * The arena is one address range reserved at startup (64-bit Linux with
+ * jemalloc). zfree() and zrealloc() recognise its blocks by address, so no
+ * caller needs the class to free. The feature is turned on at startup only,
+ * so every key is placed and carries an epoch (section 4) from the start;
+ * CONFIG SET hybrid-snapshot no turns it off until restart. A request that
+ * finds the arena full gets default-arena memory and latches the arena as
+ * full until restart: nothing new is placed in it and every later save runs
+ * the classic child.
+ *
+ * 3. ONE SAVE, END TO END
+ * -----------------------
+ * Three parties take part in a save:
+ *   main thread  serves commands; emits a key itself before it writes one
+ *                the scan has not reached.
+ *   scan thread  one per save, in the parent: reads the keyspace and feeds
+ *                the child.
+ *   child        writes the output. It has the forkable memory as it was at
+ *                the fork (copy-on-write) and no keyspace. The parent feeds
+ *                it through two pipes, and reports how much is queued for it
+ *                in one shared page.
+ *
+ * The steps:
+ *   freeze    (main) take the save's epoch; reference every non-empty dict,
+ *             mark it PENDING and record it in the save's table; install the
+ *             store's snapshot hooks (kvstore.h). Nothing is paused yet.
+ *   fork      (main) redisFork() with REDIS_FORK_NO_KEYSPACE. The child
+ *             reserves the arena's range, so nothing of its own maps there.
+ *   scan      (thread) dict by dict, bucket by bucket (sections 4 to 6).
+ *             (main) serves commands; a write to a frozen dict first goes
+ *             through the store's prepare hook (the funnel).
+ *   complete  (main) for each dict the thread reports as read: resume its
+ *             rehashing and resize, drop the reference.
+ *   end       (thread) after the last dict: wait for an open write section
+ *             to close, forward the last records, send END. (child) footer,
+ *             fsync, rename, exit. (main) the classic done handler calls
+ *             hybsnapOnChildEnd(): join the thread, release the save.
+ *
+ * The path to the child. Records come from the scan thread (the buckets it
+ * reads) and from the main thread (emit-ahead: left in the mailbox, which the
+ * scan thread forwards). The scan thread sends them over two pipes:
+ *
+ *   pipe    queue  message  payload                       the child
+ *   record  rq     BUFFER   ~64 KB of serialized NOFORK   writes it as is
+ *                           records of one (db, slot)
+ *   header  hq     KVOBJ    a header copy of one FORK key serializes the value
+ *                                                         from its own memory
+ *                  END      message counts of both pipes  finishes once it
+ *                                                         has read that many
+ *
+ * The mailbox is the only lock between the two threads: the main thread
+ * appends under it, and the scan thread takes it every W buckets, at the end
+ * of each dict and about once a millisecond while it waits at hi. The thread
+ * writes both pipes without blocking, so a child busy with one large value
+ * does not stall the scan. The child drains the record pipe while the parent
+ * reports (in the shared page) 1 MB or more queued for it, and otherwise
+ * takes one header.
+ *
+ * 4. SAVE EPOCHS
+ * --------------
+ * The save epoch is a global 32-bit counter (hybsnap_epoch_stamp). Each save
+ * increments it when it starts, at the freeze step just before the fork, and
+ * the new value is that save's epoch. Every kvobj carries a 4-byte epoch at
+ * the end of its allocation (kvobjGetEpoch), set at creation to the counter's
+ * current value. The thread skips a key whose epoch is at least the save's:
+ * the main thread emitted it ahead, or it was created after the fork instant.
+ * A key with an older epoch is fork-instant. Stamps are never cleared (they
+ * are older than the next save's epoch), and a stamp is written in place: it
+ * never moves a key.
+ * Only the main thread writes epochs, only at or beyond hi and inside a write
+ * section, and the thread reads a bucket only after it loaded a hi past it.
+ * So the key needs no atomics.
+ * Wraparound is not handled: after 2^32 saves an old stamp would compare as
+ * new and its key would be skipped. At one save per second that is about 136
+ * years.
+ *
+ * 5. A WRITE INSIDE THE WINDOW
+ * ----------------------------
+ * Here p is the position of the bucket a command writes. A position is one
+ * uint64_t, most significant field first, so integer order is scan order
+ * (lo, hi and claim are positions too):
+ *
+ *     [ dict ordinal : 22 ][ phase : 2 ][ bucket index : 40 ]
+ *
+ *   dict ordinal  the dict's number in the scan order: the dbs in order,
+ *                 and within a db its dicts (one, or one per cluster slot).
+ *   phase         0 the dict's layout (its table sizes, read first),
+ *                 1 table 0, 2 table 1 (only while rehashing).
+ *   bucket index  the bucket in that table.
+ *
+ * The two threads meet on three atomic words, without a lock:
+ *   lo     (thread) every bucket below it is read.
+ *   hi     (main thread) the window's end: the thread reads nothing at or
+ *          past it. W buckets past lo when a write section opens, and it does
+ *          not rise until the section closes (in beforeSleep()).
+ *   claim  (thread) the end of what the thread may be reading: [lo, claim).
+ *          Before every bucket it stores claim (past that bucket and the L
+ *          buckets its prefetch reads) and then loads hi. lo alone cannot
+ *          tell reading p from blocked before p.
  *
  *     scan order -->
- *            lo             cur                         hi
+ *            lo            claim                        hi
  *      saved |   announced   |   in window, unclaimed   |  out of the thread's
- *            |<--- <= B ---->|                          |  reach, this section
+ *            |<-- <= L+1 --->|                          |  reach, this section
  *            |<----------------------- W -------------->|
  *
- *     p < lo           behind: saved already. main thread can modify safely.
- *     lo <= p <= cur   announced: the main thread waits, at most one bucket.
- *     cur < p < hi     not announced: the main thread lowers hi to p, no wait.
- *     p >= hi          ahead already: no shared word is written.
+ * A write to bucket p. Only when p is inside [lo, hi) does the main thread
+ * write a shared word: it stores hi = p, then loads claim.
+ *     p < lo            behind  saved already, main thread can modify safely.
+ *     lo <= p < claim   wait    announced: the main thread spins (CPU pause,
+ *                               then sched_yield) until the thread, at its
+ *                               next bucket boundary, either
+ *                                 read p (lo > p): behind, hi is restored, or
+ *                                 gave p up (claim <= p): ahead, hi stays.
+ *     claim <= p < hi   ahead   not announced, no wait: hi stays at p and the
+ *                               thread's next announcement stays below it.
+ *     p >= hi           ahead   in place after the emit: hi is not touched.
  *
- * So W decides how many writes need the thread at all, and B how many of
- * those wait; a wait is for one bucket whatever the two sizes are. Defaults:
- * W = 512 (HYBSNAP_WINDOW_BUCKETS_DEFAULT), B = 32 + 16 (HYBSNAP_SCAN_BATCH +
- * HYBSNAP_SCAN_LOOKAHEAD). The claim never passes hi (cur is lowered to
- * hi - 1), and a window that opens never cuts the claim (hi is at least
- * cur + 1).
- *
- * The two threads meet on three atomic words, without a lock. lo tells what
- * the thread has finished, not what it is on: lo == p holds both while the
- * thread reads p and while it is blocked before p. So the thread also
- * publishes cur, the last bucket it announced: it reads a bucket only after
- * storing cur at or past it and then loading hi, and it loads hi again before
- * every bucket. The main thread, to write bucket p in [lo, hi), stores hi = p
- * and then loads cur:
- *   cur < p    p is not announced, and the thread's next announcement sees
- *              hi = p and stays below it: p is ahead, no wait (a pullback).
- *   cur >= p   p is announced. The main thread spins (CPU pause, then
- *              sched_yield) until one of:
- *                lo > p    the thread read p: behind, hi is restored.
- *                cur < p   the thread saw hi = p before its next bucket and
- *                          gave up the buckets from p on: ahead, hi stays.
  * Each side stores and then loads (seq_cst), so at least one sees the other:
  * the thread never reads a bucket the main thread took for ahead. The thread
- * lowers cur below its next bucket before it blocks (a full queue, the stall
- * at hi), so the wait is at most the rest of the bucket it is reading: its
- * small values, each at most hybrid-snapshot-small-max-bytes, and a header
- * copy per big key. That bounds the work, not the time: the thread can be
- * descheduled inside a bucket.
- * (main thread: hybsnapWindowYield, hybsnapScanReach. Scan thread: hybsnapScanHiPulledBack)
+ * lowers claim to its next bucket before it blocks (a full queue, the stall
+ * at hi), so a wait is at most the rest of the bucket being read (its NOFORK
+ * values, each at most hybrid-snapshot-nofork-max-bytes, and a header copy
+ * per FORK key), whatever W and L are. That bounds the work, not the time:
+ * the thread can be descheduled inside a bucket. Measured, saving 1M keys of
+ * 64 bytes at the maximum write rate: about 30 of the 550,000 writes during
+ * a save wait (spin), about 2 us each.
  *
- * rdbSaveBackground(), rdbSaveToSlavesSockets(), rewriteAppendOnlyFileBackground():
- * Ask hybsnapSaveEligible() and, on yes, call one of the hybsnapStart*() functions
- * below; otherwise they run the classic child, for which the arena is made forkable.
+ * W decides how many writes need the thread at all, and L how many of those
+ * wait. W = 512 by default (HYBSNAP_WINDOW_BUCKETS_DEFAULT), L = 16
+ * (HYBSNAP_SCAN_LOOKAHEAD). The claim never passes hi (it is lowered to
+ * hi), and a window that opens never cuts the claim (hi is at least claim).
+ * (main thread: hybsnapWindowYield. Scan thread: hybsnapScanReach)
+ *
+ * 6. DICT LIFECYCLE (hybsnapDictState)
+ * ------------------------------------
+ * A dict the save holds (frozen) goes PENDING -> SCANNING -> SCANNED -> DONE:
+ * the thread publishes SCANNING and SCANNED, the main thread PENDING and DONE.
+ * Its per-save state comes on demand: the store's guard hook attaches a dict
+ * at its first structural write, or at any access while the thread is on it.
+ * From then on its accesses open a write section and its writes take the
+ * prepare hook.
+ * A dict's rehashing and auto-resize are paused before hi may pass it (a
+ * position names a bucket by table and index). Once lo is past its last
+ * bucket the thread publishes SCANNED, and the main thread then resumes
+ * them and marks it DONE.
+ * While paused a delete leaves a hole and no key moves between buckets, so a
+ * write changes only the bucket of its key. A dict beyond hi grows and
+ * shrinks freely: what was emitted ahead is in the keys' epochs.
+ * The save holds a reference on every frozen dict, so the store neither frees
+ * nor moves one: FLUSHDB gives the db new empty structures and leaves the
+ * fork-instant ones with the save, and a background slot trim waits until
+ * the save has completed its dicts.
+ *
+ * 7. MEMORY BOUNDS
+ * ----------------
+ * What a save holds in the parent, beyond the dataset:
+ *   mailbox  what the main thread emitted and the thread has not taken yet.
+ *            Limit: hybrid-snapshot-max-retained-bytes (64 MB). Past it
+ *            hybsnapSaveCron() aborts the save; a save to a file then runs
+ *            once more as the classic child, a transfer to sockets fails.
+ *   rq + hq  what the thread queued for the child. Bound:
+ *            hybrid-snapshot-max-queued-bytes (100 MB). Past it the thread
+ *            waits for the child at its next bucket boundary (never aborts),
+ *            so the queues may pass the bound by one bucket's output.
+ *   tables   a pointer per dict slot of each frozen store, and the layout
+ *            state of each paused dict.
+ *   epochs   4 bytes per kvobj, permanent.
+ * The queues and tables are excluded from the eviction calculation, like the
+ * replication buffers: a save causes no evictions by itself. The child pays
+ * page tables and copy-on-write for the forkable memory only.
+ *
+ * 8. INVARIANTS
+ * -------------
+ *   1. The thread reads a fork-instant key only while it is unchanged: a
+ *      write to a bucket pending save first emits the key or, rarely, waits
+ *      until the thread has read the bucket.
+ *   2. The thread reads only buckets it announced in claim and found below
+ *      hi. The main thread writes only outside [lo, hi), inside a write
+ *      section. hi never passes a bucket a command found ahead: it is lifted
+ *      only when the section closes, where no command is running.
+ *   3. Every fork-instant key reaches the output exactly once: from the
+ *      thread, from the main thread's emit-ahead, or from the child.
+ *   4. A record is the key's state at the fork instant, under its
+ *      fork-instant db id, with its fork-instant TTL and field TTLs.
+ *   5. What a save holds in the parent is bounded (section 7) and released
+ *      when it ends. A failed or aborted save leaves the previous dump as is.
+ *   6. The child never reads hybrid arena memory: it is not mapped there,
+ *      so a pointer into it would fault. Module APIs that reach for the
+ *      keyspace (RM_OpenKey, RM_Call, ...) fail in the child instead.
+ *   7. No state a save attached to a dict outlives the save. The keys'
+ *      epochs do, by design.
+ *   8. The main thread never waits for the child, and rarely waits for the thread
+ *      only for a bucket the thread announced (section 5). The thread waits
+ *      for the main thread only at hi inside a write section and once at the
+ *      end, and for the child only at the queue bound.
+ *
+ * 9. ENTRY POINTS
+ * ---------------
+ * Start. Each fork-based save asks hybsnapSaveEligible() and, on yes, calls
+ * its hybrid counterpart:
+ *
+ *   rdbSaveBackground()                --> hybsnapStartSaveBackground()
+ *   rdbSaveToSlavesSockets()           --> hybsnapStartSaveToSlavesSockets()
+ *   rewriteAppendOnlyFileBackground()  --> hybsnapStartRewriteAofBackground()
+ *
+ * On no it runs the classic child, and redisFork() makes the arena forkable
+ * for that child (hybsnapArenaBeforeFork).
+ *
+ * Run and end, from the classic child machinery:
+ *
+ *   serverCron()                           --> hybsnapSaveCron()
+ *   checkChildrenDone()                    --> hybsnapOnChildEnd()
+ *   killRDBChild(), killAppendOnlyChild()  --> hybsnapSaveAbort()
+ *
+ * The comment of hybsnapSaveEligible() (hybrid_snapshot.c) lists every entry
+ * point, and what else may touch the keyspace or the child during a save.
+ *
+ * 10. GLOSSARY
+ * ------------
+ *   fork instant   the moment of redisFork(): the snapshot's point in time.
+ *   store          a kvstore the save scans, known by the db id it had at
+ *                  the fork instant (SWAPDB and FLUSHDB change its owner).
+ *   dict           one kvstore dict: one per db, or one per cluster slot.
+ *   bucket         one slot group of a dict table (seven keys) with its
+ *                  chain of child buckets: what the thread reads at a time.
+ *   pending save   a bucket, and its keys, whose fork-instant content the
+ *                  save has not taken yet.
+ *   write section  on the main thread, from its first access to a frozen
+ *                  dict (reads included) until beforeSleep(): the commands
+ *                  of one event loop iteration.
+ *   funnel         the store's prepare hook: every write to a frozen dict
+ *                  passes it before it touches the dict.
+ *   emit-ahead     the main thread serializes a key the thread has not
+ *                  reached and stamps it with the save's epoch.
+ *   pullback       a write inside the window that lowers hi without a wait.
+ *
+ * 11. WHERE TO READ
+ * -----------------
+ *   hybrid_snapshot.c  the implementation (its head lists its sections);
+ *                      unit tests: redis-server test hybrid_snapshot.
+ *   kvstore.h          the snapshot hooks (guard, enter, prepare).
+ *   dict.c             the paused dict and the bucket walk.
+ *   zmalloc.c          the arena.
+ *   module.c           the module contract
+ *                      (REDISMODULE_OPTIONS_HANDLE_HYBRID_SNAPSHOT).
  *
  * TODO (measure first): client reply buffers and replication backlog blocks in the arena too.
- *
- * The design, with its invariants, memory bounds, interactions and module
- * contract: docs/hybrid-snapshot.md. Implementation: hybrid_snapshot.c (its
- * head lists its sections; unit tests: redis-server test hybrid_snapshot),
- * kvstore.c (the snapshot hooks), zmalloc.c (the arena).
  */
 
 #ifndef __HYBRID_SNAPSHOT_H

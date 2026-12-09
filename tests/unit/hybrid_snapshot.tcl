@@ -1,12 +1,12 @@
 start_server {tags {"snapshot"} overrides {hybrid-snapshot yes}} {
-    test {hybrid-snapshot-small-max-bytes: default value and CONFIG SET with units} {
-        assert_equal 4096 [lindex [r config get hybrid-snapshot-small-max-bytes] 1]
-        r config set hybrid-snapshot-small-max-bytes 8kb
-        assert_equal 8192 [lindex [r config get hybrid-snapshot-small-max-bytes] 1]
-        r config set hybrid-snapshot-small-max-bytes 64kb
-        assert_error {*must be between 0 and 65536*} {r config set hybrid-snapshot-small-max-bytes 65537}
-        r config set hybrid-snapshot-small-max-bytes 4096
-        assert_equal 4096 [lindex [r config get hybrid-snapshot-small-max-bytes] 1]
+    test {hybrid-snapshot-nofork-max-bytes: default value and CONFIG SET with units} {
+        assert_equal 4096 [lindex [r config get hybrid-snapshot-nofork-max-bytes] 1]
+        r config set hybrid-snapshot-nofork-max-bytes 8kb
+        assert_equal 8192 [lindex [r config get hybrid-snapshot-nofork-max-bytes] 1]
+        r config set hybrid-snapshot-nofork-max-bytes 64kb
+        assert_error {*must be between 0 and 65536*} {r config set hybrid-snapshot-nofork-max-bytes 65537}
+        r config set hybrid-snapshot-nofork-max-bytes 4096
+        assert_equal 4096 [lindex [r config get hybrid-snapshot-nofork-max-bytes] 1]
     }
 
     test {INFO memory exposes hybrid arena stats} {
@@ -86,7 +86,7 @@ start_server {tags {"snapshot"} overrides {hybrid-snapshot-allow-no-arena no hyb
 
 start_server {tags {"snapshot placement"} overrides {hybrid-snapshot yes save "" repl-diskless-sync no}} {
     if {1} {
-        r config set hybrid-snapshot-small-max-bytes 4096
+        r config set hybrid-snapshot-nofork-max-bytes 4096
 
         proc populate_all_types {} {
             r flushall
@@ -999,7 +999,7 @@ proc snap_cow_run {nkeys valsize delay writer} {
 # is running finishes as hybrid, later ones use the classic fork child.
 start_server {tags {"snapshot placement external:skip"} overrides {hybrid-snapshot yes save "" appendonly no}} {
     snap_arena_test {Hybrid arena full during a hybrid save: that save finishes as hybrid, later ones use the classic child} {
-        r config set hybrid-snapshot-small-max-bytes 4096
+        r config set hybrid-snapshot-nofork-max-bytes 4096
         # Placed while the arena has room: strings, listpack hashes with and without field TTLs, sets, lists.
         r debug populate 20000 in:s 300
         for {set i 0} {$i < 2000} {incr i} {
@@ -1430,7 +1430,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             # restore before asserting: a failed assertion must not leave the
             # tiny mark and the delay behind for the next tests
             r config set latency-monitor-threshold 0
-            r config set hybrid-snapshot-max-retained-bytes 256mb
+            r config set hybrid-snapshot-max-retained-bytes 64mb
             r config set rdb-key-save-delay 0
             assert_equal 1 $aborted
             # the same save runs again as the classic child and is the one reported
@@ -1537,8 +1537,9 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             r config set rdb-key-save-delay 0
             assert_equal 1 $reached
             # the thread waits at its next bucket boundary: under the delay each
-            # key of that bucket is one 80 KB buffer (8 keys in one bucket: never)
-            assert {$max_queued <= 262144 + 8 * 81920}
+            # key of that bucket is one 80 KB buffer. A bucket with its child
+            # buckets holds 6 keys on average here, and never 24.
+            assert {$max_queued <= 262144 + 24 * 81920}
             # what the save allocates while stalled: the queue at its bound plus
             # the pooled staging buffers, not hundreds of MB of pinned buffers
             assert {$max_used - $used0 < 8 * 1024 * 1024}
@@ -1619,11 +1620,11 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             set hy_set [snap_cow_run 50000 60 50 set]
             # HYBSNAP_FORK dataset: 20000 values just over a lowered threshold, then
             # an EXPIRE storm touches every header but no value
-            r config set hybrid-snapshot-small-max-bytes 256
+            r config set hybrid-snapshot-nofork-max-bytes 256
             set hy_base_big [snap_cow_run 20000 1000 50 none]
             set hy_exp [snap_cow_run 20000 1000 50 expire]
             assert {[dict get [snap_placement] class_fork] >= 20000}
-            r config set hybrid-snapshot-small-max-bytes 4096
+            r config set hybrid-snapshot-nofork-max-bytes 4096
             start_server {overrides {hybrid-snapshot no save ""}} {
                 set st_base_small [snap_cow_run 50000 60 50 none]
                 set st_set [snap_cow_run 50000 60 50 set]
@@ -2021,7 +2022,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             foreach db {0 1 2} {
                 r select $db
                 for {set i 0} {$i < 500} {incr i} { r set d$db:k$i v$i }
-                r rpush d$db:big {*}[lrepeat 3000 x]        ;# a fork-class value per db: its record travels on the big channel
+                r rpush d$db:big {*}[lrepeat 3000 x]        ;# a fork-class value per db: its record travels on the header channel
                 r hset d$db:h {*}[snap_seq_pairs f 600]
             }
             r select 9

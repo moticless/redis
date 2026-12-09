@@ -1,0 +1,61 @@
+#!/bin/bash
+# Run 174 (TASK-1.72 AC 5, TASK-1.74 AC 3): the scan thread claims one bucket at a time (no batch,
+# ~/redis-head) against the scan batch of 32 buckets (c7e2ef009, ~/redis-b32). 4 GB datasets; the
+# order of the two alternates per repetition. CSV names: hybrid = no batch, hybrid-before = batch 32.
+#   run174.sh smoke    one small cell of each build
+#   run174.sh verify   the dump against the fork instant under colliding writes (head), standalone and cluster
+#   run174.sh stress   max-rate SETs during back-to-back saves on both builds; records the retained peak per save
+#   run174.sh ab       per dataset: idle and loaded saves on eight vCPUs (4 repetitions), then on one
+#                      core (server, its threads and the child on vCPU 0; 3 loaded, 2 idle)
+A=$HOME/redis-head; B=$HOME/redis-b32
+cd $A/utils/snap-bench
+export HYB=$A/src/redis-server HYB_BEFORE=$B/src/redis-server CLI=$A/src/redis-cli
+export SERVER_CPUS="0-3,8-11" LOAD_CPUS="4-7,12-15" BENCH_DIR=/mnt/bench/snap-bench-runs STRESS_DIR=/mnt/bench
+L=$HOME/run174.log; PART=$1
+warm() {  # warm <dataset> <scale>: populate the RDB cache; this cell is not compared
+  rm -rf $BENCH_DIR/cache; rm -f $BENCH_DIR/*.rdb
+  CFGS=hybrid-before HOT=1.0 ./run-interleaved.sh $HOME/run174-warm.csv 50000 $1 $2 1 >> $L 2>&1
+  rm -f $BENCH_DIR/hybrid-before.rdb
+}
+cell() {  # cell <csv> <rate> <dataset> <scale> <reps>
+  local rep cfg order
+  for rep in $(seq 1 $5); do
+    if [ $((rep % 2)) = 1 ]; then order="hybrid hybrid-before"; else order="hybrid-before hybrid"; fi
+    for cfg in $order; do
+      CFGS=$cfg HOT=1.0 ./run-interleaved.sh $1 $2 $3 $4 1 >> $L 2>&1
+      rm -f $BENCH_DIR/$cfg.rdb   # one dump at a time: the tmpfs also holds the cache and the save's temp file
+    done
+  done
+}
+ws() {  # ws <tree> <name suffix>: waitstress S1 (1M keys x 64 B) and S2 (500k keys x 4000 B) on one build
+  local s tag keys saves val
+  for s in "s1 1000000 40 64" "s2 500000 30 4000"; do
+    read tag keys saves val <<< "$s"
+    ./waitstress.sh $1 $tag-$2 $keys $saves 16 $val
+    cat $HOME/ws-$tag-$2.txt >> $HOME/run174-stress.txt
+    rm -f $HOME/ws-$tag-$2.txt $STRESS_DIR/waitstress/$tag-$2.rdb   # the 4000 B dumps are 2 GB each
+  done
+}
+echo "=== $(date +%T) start $PART | $(grep REDIS_CFLAGS $A/src/.make-settings) | $(grep REDIS_CFLAGS $B/src/.make-settings)" >> $L
+case $PART in
+  smoke)
+    rm -rf $BENCH_DIR/cache; rm -f $BENCH_DIR/*.rdb
+    CFGS="hybrid-before hybrid" HOT=1.0 ./run-interleaved.sh $HOME/run174-smoke.csv 20000 small 0.3 1 >> $L 2>&1 ;;
+  verify)
+    ./wverify.sh $A run174 1200000 8 >> $L 2>&1
+    CLUSTER=1 ./wverify.sh $A run174c 1200000 4 >> $L 2>&1 ;;
+  stress)
+    ws $A w512; ws $B w512b32; ws $B w512b32; ws $A w512 ;;
+  ab)
+    for spec in "small 13.5 200000" "mixed 16 50000"; do
+      set -- $spec; ds=$1; sc=$2; rate=$3
+      warm $ds $sc
+      cell $HOME/run174-$ds.csv 0 $ds $sc 4
+      cell $HOME/run174-$ds.csv $rate $ds $sc 4
+      ( export SERVER_CPUS="0"
+        cell $HOME/run174-1core-$ds.csv 50000 $ds $sc 3
+        cell $HOME/run174-1core-$ds.csv 0 $ds $sc 2 )
+    done ;;
+  *) echo "usage: run174.sh smoke | verify | stress | ab"; exit 1 ;;
+esac
+echo "RUN174_${PART}_DONE" >> $L

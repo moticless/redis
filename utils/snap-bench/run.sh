@@ -2,8 +2,8 @@
 # Start each binary with identical flags (pinned to cores 0-7), run bench.py (snapload.py traffic), stop it.
 #   run.sh <csv> [rates] [datasets] [scale] [reps]
 # CFGS env: space-separated subset of "base up up-1ch up-nocomp hybrid hybrid-off hybrid-nocomp hybrid-q16 hybrid-q2 hybrid-1ch hybrid-before hybrid2 hybrid3 hybrid-w<W>b<B>[q<M>] valkey-fork valkey-forkless yinon-fork yinon-hybrid yinon-forkless"
-# Parity: small-value cap pinned to 4096 B on both POCs (ours hybrid-snapshot-small-max-bytes, theirs forkless-string-max);
-# retained-memory budgets left at each POC's default (ours 256 MB retained limit, theirs unlimited) and recorded in the CSV.
+# Parity: small-value cap pinned to 4096 B on both POCs (ours hybrid-snapshot-nofork-max-bytes, theirs forkless-string-max);
+# retained-memory budgets left at each POC's default (ours 64 MB retained limit, theirs unlimited) and recorded in the CSV.
 cd "$(dirname "$0")"
 CSV=${1:-res.csv}; RATES=${2:-0,20000}; DATASETS=${3:-small,mixed,big}; SCALE=${4:-1.0}; REPS=${5:-1}
 PORT=7600; D=${BENCH_DIR:-/dev/shm/snap-bench-runs}; mkdir -p "$D"   # tmpfs: save time must not measure disk writeback
@@ -44,13 +44,13 @@ for cfg in ${CFGS:-base hybrid}; do
     base)            start base "$BASE" ;;
     up)              start up "$UP" ;;
     hybrid)          start hybrid "$HYB" --hybrid-snapshot yes ;;
-    hybrid-cap64k)   start hybrid-cap64k "$HYB" --hybrid-snapshot yes --hybrid-snapshot-small-max-bytes 65536 ;;   # listpacks up to their encoding limit go to the scan thread
-    hybrid-w[0-9]*b[0-9]*)   # hybrid-w<W>b<B>[q<M>]: a window of W buckets, a scan batch of B buckets, a queue bound of M MB
+    hybrid-cap64k)   start hybrid-cap64k "$HYB" --hybrid-snapshot yes --hybrid-snapshot-nofork-max-bytes 65536 ;;   # listpacks up to their encoding limit go to the scan thread
+    hybrid-w[0-9]*)   # hybrid-w<W>[b<B>][q<M>]: a window of W buckets, a queue bound of M MB; b<B> is a scan batch of B buckets, for a build that still has one
                      wb=${cfg#hybrid-w}; qarg=""
                      case $wb in *q*) qarg="--hybrid-snapshot-max-queued-bytes ${wb#*q}mb"; wb=${wb%q*} ;; esac
                      start $cfg "$HYB" --hybrid-snapshot yes $qarg &&
                        [ "$($CLI -p $PORT debug hybrid-snapshot window-buckets ${wb%b*})" = "${wb%b*}" ] &&
-                       [ "$($CLI -p $PORT debug hybrid-snapshot scan-batch ${wb#*b})" = "${wb#*b}" ] ;;
+                       { [ "${wb%b*}" = "$wb" ] || [ "$($CLI -p $PORT debug hybrid-snapshot scan-batch ${wb#*b})" = "${wb#*b}" ]; } ;;
     hybrid-off)      start hybrid-off "$HYB" --hybrid-snapshot no ;;   # our tree on its stock paths (for features upstream lacks, e.g. slot migration)
     hybrid-nocomp)   start hybrid-nocomp "$HYB" --hybrid-snapshot yes --rdbcompression no ;;   # where does the serializer's time go: LZF or the rest
     up-nocomp)       start up-nocomp "$UP" --rdbcompression no ;;

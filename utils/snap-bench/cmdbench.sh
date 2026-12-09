@@ -12,7 +12,7 @@ D=${BENCH_DIR:-/mnt/bench/cmdbench}; mkdir -p $D
 CSV=${1:-$HOME/run169-cmd.csv}; REPS=${2:-5}; MEM=${CSV%.csv}-mem.csv
 SERVER_CPUS=${SERVER_CPUS:-0-1}; LOAD_CPUS=${LOAD_CPUS:-4-7,12-15}
 KEYS=${KEYS:-10000000}     # strings of 100 B (single allocation, in the arena when the feature is on)
-BIGS=${BIGS:-300000}       # strings of 8 KB (above hybrid-snapshot-small-max-bytes: the default heap)
+BIGS=${BIGS:-300000}       # strings of 8 KB (above hybrid-snapshot-nofork-max-bytes: the default heap)
 HASHES=${HASHES:-2000000}  # listpack hashes of 8 fields
 FIELDS=${FIELDS:-1000000}  # fields of one hashtable-encoded hash
 MIDS=${MIDS:-1000000}      # strings of 1 KB, not in the RDB: set1k adds them, then overwrites

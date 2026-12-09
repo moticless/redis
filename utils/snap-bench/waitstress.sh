@@ -29,7 +29,7 @@ for i in $(seq 1 $SAVES); do
   sleep 0.05
   while $C info persistence | grep -q 'rdb_bgsave_in_progress:1'; do sleep 0.05; done
   X=$($C debug hybrid-snapshot stats | tr -d '\r' | grep -E 'save_window_|save_scan_pauses|save_scan_queue_over_max|save_scan_stall|save_sections|save_section_max_us|save_overlay_buckets|save_overlay_clones|last_save_inplace_writes' | sed 's/hybrid_snapshot_save_//' | tr '\n' ' ')
-  P=$($C info persistence | tr -d '\r' | grep -E 'rdb_last_bgsave_status|rdb_last_bgsave_time_sec|hybrid_snapshot_last_save_queued_peak' | tr '\n' ' ')
+  P=$($C info persistence | tr -d '\r' | grep -E 'rdb_last_bgsave_status|rdb_last_bgsave_time_sec|hybrid_snapshot_last_save_queued_peak|hybrid_snapshot_last_save_retained_peak' | tr '\n' ' ')
   O=$($C info stats | tr -d '\r' | grep -E 'instantaneous_ops_per_sec' | tr '\n' ' ')
   echo "save=$i $P $O $X" >> $OUT
 done

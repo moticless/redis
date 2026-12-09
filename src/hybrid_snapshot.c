@@ -1,10 +1,10 @@
 /*
  * hybrid_snapshot.c - Hybrid snapshot: the implementation.
  *
- * The design (value classes, one save end to end, invariants, the window and
- * write sections, memory, entry points) is docs/hybrid-snapshot.md; the comment
- * at the top of hybrid_snapshot.h is its summary. This file keeps the implementation details next to
- * the code they describe; each section below opens with its own.
+ * The design (value classes, one save end to end, save epochs, the window,
+ * memory bounds, invariants, glossary) is the comment at the top of
+ * hybrid_snapshot.h. This file keeps the implementation details next to the
+ * code they describe; each section below opens with its own.
  *
  * Sections, in order:
  *   - fork visibility of the arena;
@@ -52,10 +52,10 @@ typedef enum hybsnapDictState {
 } hybsnapDictState;
 
 /* The window size W (buckets per write section): about 2,300 keys. A larger
- * window or batch only adds writes that wait (utils/snap-bench/RESULTS.md, run 169). */
+ * window only adds writes that wait. */
 #define HYBSNAP_WINDOW_BUCKETS_DEFAULT 512
 #define HYBSNAP_WINDOW_BUCKETS_MAX 65536
-#define HYBSNAP_SCAN_LOOKAHEAD 16   /* buckets past its batch the scan may read to prefetch (dict.c reads this far ahead) */
+#define HYBSNAP_SCAN_LOOKAHEAD 16   /* buckets past the one it reads the scan may read to prefetch (dict.c reads this far ahead) */
 /* A (store, dict) pair packed in one completion ring entry. */
 #define HYBSNAP_SCAN_ENC(store_idx, didx) (((uint64_t)(uint32_t)(store_idx) << 32) | (uint32_t)(didx))
 #define HYBSNAP_SCAN_DEC_STORE(v) ((int)((v) >> 32))
@@ -64,10 +64,10 @@ typedef enum hybsnapDictState {
 /* Messages to the child and the staging buffers. */
 #define HYBSNAP_MSG_BUFFER 1     /* pre-encoded records of one (db, slot) */
 #define HYBSNAP_MSG_KVOBJ  2     /* whole kvobj allocation copy of a HYBSNAP_FORK key */
-#define HYBSNAP_MSG_END    3     /* big channel: robj_off = KVOBJ messages sent, src_addr = small-channel messages sent */
+#define HYBSNAP_MSG_END    3     /* header channel: robj_off = KVOBJ messages sent, src_addr = record-channel messages sent */
 #define HYBSNAP_MSG_ABORT  4
-#define HYBSNAP_SMALL_BACKLOG (1024 * 1024)   /* child: take a big value only below this much small backlog in the parent */
-#define HYBSNAP_SMALL_WAIT_MS 20              /* child: how long to wait for that backlog to reach the pipe before taking a big value */
+#define HYBSNAP_RECORD_BACKLOG (1024 * 1024)   /* child: take a header (one FORK value) only below this much record backlog in the parent */
+#define HYBSNAP_RECORD_WAIT_MS 20              /* child: how long to wait for that backlog to reach the pipe before taking a header */
 #define HYBSNAP_STAGE_BYTES (64 * 1024)   /* staging buffer flush threshold */
 
 /* Where the scan thread is relative to a bucket. */
@@ -102,7 +102,7 @@ typedef struct hybsnapPlacementStats {
     int64_t class_nofork;            /* hybsnapKeyClass() == HYBSNAP_NOFORK */
     int64_t class_fork;
     int64_t drift_nofork_outside;    /* policy says NOFORK, value outside the arena */
-    int64_t drift_fork_inside;       /* policy says FORK (single-alloc, too big), value inside */
+    int64_t drift_fork_inside;       /* policy says FORK (single-alloc, above the cap), value inside */
     int64_t violations;              /* header outside, or multi-allocation value inside */
     int64_t dict_tables_in_arena;    /* dict structs + bucket arrays of db->keys / db->expires */
     int64_t dict_tables_outside;
@@ -174,7 +174,7 @@ typedef struct hybsnapFlushedDb {
 
 /* One page shared with the child (MAP_SHARED, mapped before the fork). */
 typedef struct hybsnapShared {
-    redisAtomic size_t small_queued;   /* small-channel bytes queued in the parent, for the child's choice of channel */
+    redisAtomic size_t rec_queued;   /* record-channel bytes queued in the parent, for the child's choice of channel */
 } hybsnapShared;
 
 struct hybsnapSave {
@@ -205,7 +205,7 @@ struct hybsnapSave {
 
     long dicts_total;               /* fork-instant dicts (non-empty at freeze) in the scanned stores */
     redisAtomic long dicts_scanned; /* dicts the thread passed */
-    long dicts_done;                /* claimed dicts completed. Main thread only. */
+    long dicts_done;                /* dicts the thread took, completed. Main thread only. */
     redisAtomic int64_t keys_dispatched;
 
     /* The store hooks (optional: the unit tests' plain scans run without). */
@@ -214,14 +214,14 @@ struct hybsnapSave {
     void **hooks_priv;              /* Per store. */
     int frozen_all;                 /* hybsnapScanFreeze() done. */
     unsigned long window_buckets;   /* copied from hybsnap_window_buckets at create: the window size W */
-    unsigned long scan_batch;       /* copied from hybsnap_scan_batch at create: buckets per announcement */
-    uint64_t pos_end;               /* the position past every dict: the thread's lo and cur at the end */
+    uint64_t pos_end;               /* the position past every dict: the thread's lo and claim at the end */
     redisAtomic int64_t stalls;   /* thread: times it waited for hi */
     redisAtomic int64_t stall_us; /* thread: time spent waiting */
     redisAtomic int64_t keys_stamped;      /* keys the thread skipped (epoch: already emitted, or newer than the fork instant) */
     /* A write inside the window pulls hi back or waits for the thread, so the
-     * thread never blocks while unread buckets are announced in cur. */
+     * thread never blocks while unread buckets are announced in claim. */
     int scan_claimed;               /* scan thread: unread buckets are announced */
+    uint64_t scan_hi_seen;          /* scan thread: the hi it loaded last (hybsnapScanReach) */
     int pause_due;                  /* scan thread: a wait was put off to the next bucket boundary */
     int64_t delay_owed;             /* scan thread: keys whose rdb-key-save-delay is due there */
     redisAtomic int64_t pauses;     /* scan thread: bucket boundaries it stopped at */
@@ -237,13 +237,14 @@ struct hybsnapSave {
     kvstore **stores;          /* per store (db id at the fork instant): the kvstore being scanned */
     hybsnapFlushedDb *flushed;    /* per store */
     int dbnum;
-    /* Two channels to the child. The small channel carries the
-     * BUFFER messages, the big channel KVOBJ, END and
-     * ABORT, so the child can drain the small backlog first and take a big
-     * value only when that backlog is low: a bounded queue then never parks
-     * the scan thread while the child is inside a big value. */
-    int pipe_rd, pipe_wr;             /* small channel */
-    int big_rd, big_wr;               /* big channel */
+    /* Two channels to the child. The record channel carries the BUFFER
+     * messages (serialized records), the header channel KVOBJ (a header copy
+     * of one FORK key), END and ABORT, so the child can drain the record
+     * backlog first and take a header only when that backlog is low: a
+     * bounded queue then never parks the scan thread while the child is
+     * inside one FORK value. */
+    int rec_rd, rec_wr;               /* record channel */
+    int hdr_rd, hdr_wr;               /* header channel */
     hybsnapShared *shared;
     hybsnapDbSizes *sizes;
     int req, rdbflags;
@@ -277,37 +278,40 @@ struct hybsnapSave {
      * keys_skipped: their keys at the fork instant, for the end-of-save line. */
     uint8_t *trim_slots;
     int64_t keys_skipped;             /* summed by the freeze */
-    /* Main-thread emission (emit-ahead): records the main thread serialized
-     * before writing a bucket the thread had not reached. mq_lock guards
-     * mq (ready messages) and mstage (the partial BUFFER of one (db, slot));
-     * the scan thread takes both at every window boundary and forwards them. */
-    pthread_mutex_t mq_lock;
-    list *mq;                           /* complete messages: sds, header followed by payload, as on the pipe */
-    list *mq_ready;                     /* scan thread: the batch swapped out of mq, being forwarded */
+    /* Main-thread emission (emit-ahead): what the main thread emitted before
+     * writing a bucket the thread had not reached waits in the mailbox, the
+     * one hand-off between the two threads. mailbox_lock guards mailbox
+     * (ready messages of both kinds) and mstage (the partial BUFFER of one
+     * (db, slot)); the scan thread takes both at every window boundary and
+     * forwards each message to rq or hq. */
+    pthread_mutex_t mailbox_lock;
+    list *mailbox;                      /* complete messages: sds, header followed by payload, as on the pipe */
+    list *mailbox_ready;                /* scan thread: the batch swapped out of mailbox, being forwarded */
     sds mstage;                         /* a message in the making: header space reserved, records appended */
     int mstage_dbid, mstage_slot;
     sds mscratch;                       /* main thread only: one record at a time */
-    redisAtomic size_t mq_bytes;        /* allocation bytes of the messages in mq, not yet forwarded */
-    redisAtomic size_t mstage_bytes;    /* room of mstage, set under mq_lock (hybsnapSaveOverheadBytes, the retained limit) */
+    redisAtomic size_t mailbox_bytes;   /* allocation bytes of the messages in mailbox, not yet forwarded */
+    redisAtomic size_t mstage_bytes;    /* room of mstage, set under mailbox_lock (hybsnapSaveOverheadBytes, the retained limit) */
     redisAtomic int64_t main_keys;    /* keys the main thread emitted ahead (read by the scan thread: their save delay is due on it) */
     int64_t delayed_main_keys;        /* scan thread only: main-emitted keys it has slept the key-save delay for */
-    /* Outbound queue: every message the scan thread produces or
-     * forwards waits here for the pipe, which is written non-blockingly, so a
-     * child busy inside one huge fork-class value does not stall the scan.
-     * Owned by the scan thread; oq_bytes and queued_peak are read by INFO. */
-    list *oq;                           /* small channel: sds, header followed by payload */
-    list *bq;                           /* big channel */
+    /* Outbound queues, one per channel: every message the scan thread
+     * produces or forwards waits here for its pipe, which is written
+     * non-blockingly, so a child busy inside one huge FORK value does not
+     * stall the scan. Owned by the scan thread; the oq_ fields cover both
+     * queues, and oq_bytes and queued_peak are read by INFO. */
+    list *rq;                           /* record channel (BUFFER): sds, header followed by payload */
+    list *hq;                           /* header channel (KVOBJ, END, ABORT) */
     list *oq_pool;                      /* drained message buffers kept for reuse (scan thread) */
     size_t pool_alloc;                  /* their bytes (scan thread) */
     redisAtomic size_t idle_bytes;      /* the staging buffer plus the pool: buffers the save holds outside its queues */
     size_t stage_alloc;                 /* the staging buffer's bytes (scan thread) */
-    size_t oq_head_off, bq_head_off;    /* bytes of each head message already written */
+    size_t rq_head_off, hq_head_off;    /* bytes of each head message already written */
     size_t oq_limit;                    /* hybrid-snapshot-max-queued-bytes at save start, 0 = none */
     redisAtomic size_t oq_bytes;        /* allocation bytes of the messages queued for both pipes */
-    size_t sq_bytes;                    /* of which the small channel's (scan thread; published to the child) */
+    size_t rq_bytes;                    /* of which the record channel's (scan thread; published to the child) */
     uint32_t kv_seq;                    /* KVOBJ messages sent so far (scan thread) */
-    uint64_t small_seq;                 /* small-channel messages sent so far (scan thread) */
-    redisAtomic size_t queued_peak;     /* max of oq_bytes + mq_bytes seen by the scan thread */
+    uint64_t rec_seq;                   /* record-channel messages sent so far (scan thread) */
+    redisAtomic size_t queued_peak;     /* max of oq_bytes + mailbox_bytes seen by the scan thread */
     /* Output target. A BGSAVE or disk-based sync writes a temp
      * file renamed at the end. A diskless sync writes the replicas' sockets:
      * the child owns them, either directly (rdb-channel connections, blocking)
@@ -472,7 +476,7 @@ void hybsnapArenaInit(void) {
 #endif
 }
 
-/* ---- Fork visibility of the arena (docs/hybrid-snapshot.md, section 6) ---------- */
+/* ---- Fork visibility of the arena ----------------------------------------- */
 
 static int hybsnap_arena_fallback = 0;        /* flipped forkable for a non-hybrid child, flip back on reap */
 static int hybsnap_child_no_keyspace = 0;     /* Is this process is a child forked without hybrid arena */
@@ -669,12 +673,12 @@ static inline int hybsnapValueIsInline(int type, int encoding) {
 }
 
 /* Placement policy: HYBSNAP_NOFORK iff the encoding qualifies and the value's
- * bytes (hybsnapValueBytes) are at most hybrid-snapshot-small-max-bytes (INT/EMBSTR
+ * bytes (hybsnapValueBytes) are at most hybrid-snapshot-nofork-max-bytes (INT/EMBSTR
  * values have no separate allocation and are always HYBSNAP_NOFORK). */
 static hybsnapValueClass hybsnapClassify(int type, int encoding, size_t bytes) {
     if (!hybsnapEncodingIsNoforkClass(type, encoding)) return HYBSNAP_FORK;
     if (hybsnapValueIsInline(type, encoding)) return HYBSNAP_NOFORK;
-    return bytes <= server.hybrid_snapshot_small_max_bytes ? HYBSNAP_NOFORK : HYBSNAP_FORK;
+    return bytes <= server.hybrid_snapshot_nofork_max_bytes ? HYBSNAP_NOFORK : HYBSNAP_FORK;
 }
 
 /* The size placement goes by, read from the value's own header: the sds length,
@@ -976,7 +980,7 @@ static void hybsnapPlacementScan(redisDb *db, hybsnapPlacementStats *st) {
  */
 
 
-/* ---- Scan positions, the window and write sections (docs/hybrid-snapshot.md, section 4) ---- */
+/* ---- Scan positions, the window and write sections (hybrid_snapshot.h, section 5) ---- */
 
 static unsigned long hybsnap_window_buckets = HYBSNAP_WINDOW_BUCKETS_DEFAULT;
 static void hybsnapSetWindowBuckets(unsigned long n) { hybsnap_window_buckets = n ? n : 1; }
@@ -999,13 +1003,12 @@ static inline hybsnapDictState hybsnapDictStateOf(dict *d);
 #define HYBSNAP_POS_PHASE(p) ((int)(((p) >> HYBSNAP_POS_IDX_BITS) & 3))
 #define HYBSNAP_POS_IDX(p) ((unsigned long)((p) & ((1ULL << HYBSNAP_POS_IDX_BITS) - 1)))
 #define HYBSNAP_POS_INF UINT64_MAX            /* hi: no limit */
-#define HYBSNAP_SCAN_BATCH 32                 /* buckets the thread reads per announcement (about 150 keys) */
-static unsigned long hybsnap_scan_batch = HYBSNAP_SCAN_BATCH;   /* DEBUG hybrid-snapshot SCAN-BATCH */
 #define HYBSNAP_ADVANCE_DICTS 64              /* dicts one window may open */
 
-/* The window (docs/hybrid-snapshot.md, section 4, "The window"). Here:
- * cur is the last position of the batch the thread reads next (its prefetch
- * lookahead included), lo is stored after every bucket. hi is capped by
+/* The window (hybrid_snapshot.h, section 5). Here:
+ * claim is the end of what the thread may read next (its next bucket and the
+ * prefetch lookahead past it; exclusive, like hi), lo is stored after every
+ * bucket, so the announced positions are [lo, claim). hi is capped by
  * hybsnapWindowCap at section open and does not move until the section
  * closes (hybsnapSectionClose lifts the cap): a key the main thread handed
  * out ahead of the thread (a link, a kvobj pointer, a kvobj a queued argv
@@ -1013,17 +1016,44 @@ static unsigned long hybsnap_scan_batch = HYBSNAP_SCAN_BATCH;   /* DEBUG hybrid-
  * bucket must stay out of the thread's reach until then. A write inside
  * the window pulls hi back to its bucket or waits for the thread to pass it
  * (hybsnapWindowYield).
- * The cap is a seq_cst store-load pair on each side (thread: store cur,
- * load hi; main: store hi, load cur): either the main thread sees where the
- * thread is, or the thread sees the cap. After the cap the thread is at most
- * on cur, and any later position it reaches sees it. */
+ * The cap is a seq_cst store-load pair on each side (thread: store claim,
+ * load hi; main: store hi, load claim): either the main thread sees where the
+ * thread is, or the thread sees the cap. After the cap the thread is below
+ * claim, and any later position it reaches sees it. */
+/* What else keeps the two threads apart:
+ * - Stamps: hi is raised only after the stamps written at or beyond it (its
+ *   release store orders them), and the thread reads a key's epoch after its
+ *   load of hi. It does not skip a bucket found ahead as a whole: once hi
+ *   passes the bucket it walks the chain and reads the unstamped keys.
+ * - Writes that take no hook (APPEND, INCR, HSET on a listpack) follow a
+ *   write lookup that did: the key is behind the thread, or stamped ahead of
+ *   hi, where it stays until the section closes. Links handed out point
+ *   behind the thread or at or beyond hi.
+ * - In-place writes outside the funnel: lookupKey() skips the LRU/LFU touch
+ *   while a child exists, and PFCOUNT's cache write goes through
+ *   hybsnapPrepareMutation(). The one accepted race is RM_SetLRU / RM_SetLFU
+ *   on a READ handle: the save may record the new idle time or frequency.
+ * - A hash's registered ExpireMeta is written by the main thread during the
+ *   save, so the thread does not read it: the minimum field TTL is recomputed
+ *   from the value.
+ * - A dict the thread took while hi was unlimited is paused by the next
+ *   section's cap, by hybsnapWindowAdvance() or by the guard; the main
+ *   thread touched no frozen dict in between.
+ * - A stale lo only sends a write through a yield it did not need.
+ * - A module thread holding the GIL opens and closes sections as the main
+ *   thread does; the GIL serializes the two.
+ * - The end: the thread stores lo and claim past every position and waits
+ *   once for an open section to close (hybsnapScanQuiesce), as that section
+ *   may still be emitting. A section opened later finds every bucket behind.
+ * - Abort: the thread's waits at hi and at the end check for it; its wait
+ *   for the child to read the pipes is ended by a notifier the save owns. */
 /* The thread's words on a cache line of their own: it stores lo after every
  * bucket, and the main thread reads hybsnap_section_seq after every command. */
 static struct {
-    uint64_t cur;                          /* thread: seq_cst stores */
+    uint64_t claim;                        /* thread: seq_cst stores */
     uint64_t lo;                           /* thread: release stores (seq_cst at the end) */
 } __attribute__((aligned(CACHE_LINE_SIZE))) hybsnap_pos_thread;
-#define hybsnap_cur (hybsnap_pos_thread.cur)
+#define hybsnap_claim (hybsnap_pos_thread.claim)
 #define hybsnap_lo (hybsnap_pos_thread.lo)
 static uint64_t hybsnap_hi __attribute__((aligned(CACHE_LINE_SIZE))) = HYBSNAP_POS_INF;   /* main thread: seq_cst at the cap, release otherwise */
 static hybsnapSave *hybsnap_live = NULL;      /* main thread: the scan whose thread runs (the cap applies) */
@@ -1117,21 +1147,21 @@ static uint64_t hybsnapWindowAdvance(hybsnapSave *sv, uint64_t from, unsigned lo
 }
 
 /* Main thread, opening a write section: cap the thread. After the store of
- * hi and the load of cur, the thread is at most on cur (it announces before
- * it reads, and reads hi after announcing), so hi = max(H, cur + 1). A
+ * hi and the load of claim, the thread is below claim (it announces before
+ * it reads, and reads hi after announcing), so hi = max(H, claim). A
  * thread found past H ran free outside sections; the dicts between are done
  * with, and the one it is in is paused here. */
 static void hybsnapWindowCap(hybsnapSave *sv) {
     uint64_t lo = __atomic_load_n(&hybsnap_lo, __ATOMIC_SEQ_CST);
     uint64_t h = hybsnapWindowAdvance(sv, lo, sv->window_buckets);
     __atomic_store_n(&hybsnap_hi, h, __ATOMIC_SEQ_CST);
-    uint64_t c = __atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST);
-    if (c >= h && c < sv->pos_end) {
+    uint64_t c = __atomic_load_n(&hybsnap_claim, __ATOMIC_SEQ_CST);
+    if (c > h && c < sv->pos_end) {
         int s, didx;
-        hybsnapOrdDecode(sv, HYBSNAP_POS_ORD(c), &s, &didx);
+        hybsnapOrdDecode(sv, HYBSNAP_POS_ORD(c - 1), &s, &didx);   /* the dict of the last position it may be on */
         dict *d = sv->store[s].frozen ? hybsnapTableDict(sv, s, didx) : NULL;
         if (d && hybsnapDictStateOf(d) == HYBSNAP_DICT_SCANNING) hybsnapScanPauseLayout(d, hybsnapOrd(sv, s, didx));
-        h = c + 1;
+        h = c;
         __atomic_store_n(&hybsnap_hi, h, __ATOMIC_RELEASE);
     }
 }
@@ -1140,15 +1170,15 @@ static void hybsnapWindowCap(hybsnapSave *sv) {
  * until the next hybsnapScanReach(): the thread may block, and the main
  * thread, which waits only for an announced bucket, never waits for it. */
 static inline void hybsnapScanUnclaim(hybsnapSave *sv, uint64_t lo) {
-    __atomic_store_n(&hybsnap_cur, lo ? lo - 1 : 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&hybsnap_claim, lo, __ATOMIC_SEQ_CST);
     sv->scan_claimed = 0;
 }
 
-/* Scan thread: may it read positions [p, last]? Announces 'last' in cur,
+/* Scan thread: may it read positions [p, end)? Announces 'end' in claim,
  * then waits while p is at or above hi. Returns the end (exclusive) it may
- * read to, at most last + 1, or 0 when the scan was aborted meanwhile. */
-static uint64_t hybsnapScanReach(hybsnapSave *sv, uint64_t p, uint64_t last) {
-    __atomic_store_n(&hybsnap_cur, last, __ATOMIC_SEQ_CST);
+ * read to, at most 'end', or 0 when the scan was aborted meanwhile. */
+static uint64_t hybsnapScanReach(hybsnapSave *sv, uint64_t p, uint64_t end) {
+    __atomic_store_n(&hybsnap_claim, end, __ATOMIC_SEQ_CST);
     uint64_t hi = __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST);
     if (p >= hi) {
         monotime t;
@@ -1169,32 +1199,23 @@ static uint64_t hybsnapScanReach(hybsnapSave *sv, uint64_t p, uint64_t last) {
                 hi = __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST);
             }
             /* Announce again, and look again: hi may have been pulled back since. */
-            __atomic_store_n(&hybsnap_cur, last, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&hybsnap_claim, end, __ATOMIC_SEQ_CST);
             hi = __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST);
             if (p < hi) break;
         }
         atomicIncr(sv->stall_us, (int64_t)elapsedUs(t));
     }
-    /* Limited by hi: claim only what will be read, a write at hi need not wait for it. */
-    if (hi <= last) __atomic_store_n(&hybsnap_cur, hi - 1, __ATOMIC_SEQ_CST);
-    sv->scan_claimed = 1;
-    return hi > last ? last + 1 : hi;
-}
-
-/* Scan thread, before each bucket: did hi come down into the
- * announced buckets [base + i, base + *lim)? Then a write waits: give up the
- * buckets from hi on (all of them when hi is at bucket i) and return 1. */
-static inline int hybsnapScanHiPulledBack(hybsnapSave *sv, uint64_t base, unsigned long i, unsigned long *lim) {
-    uint64_t h = __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST);
-    if (likely(h >= base + *lim)) return 0;
-    /* Below bucket i: that bucket is read, the main thread restores hi at once. */
-    if (h >= base + i) {
-        *lim = h > base + i ? (unsigned long)(h - base) : i;
-        __atomic_store_n(&hybsnap_cur, base + *lim - 1, __ATOMIC_SEQ_CST);
-        if (*lim == i) sv->scan_claimed = 0;
+    /* Limited by hi: claim only what will be read, a write at hi need not wait
+     * for it. hi came down since the last look: a write may be waiting for
+     * this, and on one core it runs now. */
+    if (hi < end) {
+        __atomic_store_n(&hybsnap_claim, hi, __ATOMIC_SEQ_CST);
+        if (hi < sv->scan_hi_seen) sched_yield();
+        end = hi;
     }
-    sched_yield();   /* on one core the waiting main thread runs now */
-    return 1;
+    sv->scan_hi_seen = hi;
+    sv->scan_claimed = 1;
+    return end;
 }
 
 /* Main thread: a write to bucket p inside the window. Pull hi back
@@ -1204,7 +1225,7 @@ static hybsnapBucketZone hybsnapWindowYield(hybsnapSave *sv, uint64_t p) {
     if (hybsnap_live != sv) return HYBSNAP_ZONE_AHEAD;   /* no thread runs: nothing reads p, nothing to wait for */
     uint64_t h0 = hybsnapPosHiOwn();
     __atomic_store_n(&hybsnap_hi, p, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST) < p) {
+    if (__atomic_load_n(&hybsnap_claim, __ATOMIC_SEQ_CST) <= p) {
         hybsnap_yield.pullbacks++;
         return HYBSNAP_ZONE_AHEAD;
     }
@@ -1213,7 +1234,7 @@ static hybsnapBucketZone hybsnapWindowYield(hybsnapSave *sv, uint64_t p) {
     hybsnapBucketZone zone;
     for (int spins = 0;; spins++) {
         if (hybsnapPosLoLoad() > p) { zone = HYBSNAP_ZONE_BEHIND; break; }
-        if (__atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST) < p) { zone = HYBSNAP_ZONE_AHEAD; break; }
+        if (__atomic_load_n(&hybsnap_claim, __ATOMIC_SEQ_CST) <= p) { zone = HYBSNAP_ZONE_AHEAD; break; }
         if (spins < HYBSNAP_YIELD_SPINS) hybsnapCpuRelax();
         else sched_yield();
     }
@@ -1253,7 +1274,7 @@ static void hybsnapScanQuiesce(hybsnapSave *sv) {
     }
 }
 
-/* Write sections (docs/hybrid-snapshot.md, section 4, "The window"). Opened by the first
+/* Write sections. Opened by the first
  * guard or funnel hook after the last close, reads included: caps the thread
  * (hybsnapWindowCap). hi does not rise inside the section.
  * hybsnapSectionClose lifts the cap. */
@@ -1323,7 +1344,7 @@ static struct { int64_t wakeups, join_us; } hybsnap_abort;
 /* Main thread: the scan thread is about to start (positions from the first
  * dict, no limit), or failed to (NULL). */
 static void hybsnapWindowReset(hybsnapSave *live) {
-    __atomic_store_n(&hybsnap_cur, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&hybsnap_claim, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&hybsnap_lo, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&hybsnap_hi, HYBSNAP_POS_INF, __ATOMIC_SEQ_CST);
     if (live) {   /* a new save: its sections and its window waits are counted from here */
@@ -1394,9 +1415,9 @@ static hybsnapDictState hybsnapScanDictStateMain(hybsnapSave *sv, int s, int did
     return hybsnapDictStateOf(d);
 }
 
-/* Scan thread: claim dict d for the walk (PENDING -> SCANNING; the main
+/* Scan thread: take dict d for the walk (PENDING -> SCANNING; the main
  * thread changes no word before SCANNED). */
-static void hybsnapScanClaim(dict *d) {
+static void hybsnapScanTakeDict(dict *d) {
     serverAssert(hybsnapDictStateOf(d) == HYBSNAP_DICT_PENDING);
     hybsnapStateStore(d, HYBSNAP_DICT_SCANNING);
 }
@@ -1453,7 +1474,6 @@ static void hybsnapScanInit(hybsnapSave *sv, kvstore **stores) {
     serverAssert(ords < (1LL << HYBSNAP_POS_ORD_BITS));   /* hybsnapScanFits() */
     sv->pos_end = HYBSNAP_POS(ords, 0, 0);
     sv->window_buckets = hybsnap_window_buckets;
-    sv->scan_batch = hybsnap_scan_batch;
     sv->en = createEventNotifier();
     sv->wake = createEventNotifier();   /* NULL on failure: an abort then waits out the thread's poll timeout */
 }
@@ -1539,7 +1559,7 @@ static int hybsnapHookGuard(void *privdata, kvstore *kvs, int didx, int write) {
      * rehash): opening one caps the thread, and the cap pauses any dict the
      * thread may be reading or may enter before the section ends. */
     hybsnapSectionOpen();
-    /* The state after the cap: the thread may have claimed the dict while it
+    /* The state after the cap: the thread may have taken the dict while it
      * ran free. A write to a dict the thread has not reached attaches it
      * without pausing it. */
     hybsnapDictState st = hybsnapDictStateOf(d);
@@ -1635,15 +1655,15 @@ static void *hybsnapScanPrefetchValue(const dictEntry *de) {
     return (kv->type == OBJ_STRING && kv->encoding == OBJ_ENCODING_RAW) ? kv->ptr : NULL;
 }
 
-/* Scan thread: read one frozen dict, a batch of buckets at a time, each
- * batch announced and kept below hi (hybsnapScanReach). Returns 1 if aborted. */
+/* Scan thread: read one frozen dict, bucket by bucket, each announced with
+ * its prefetch lookahead and kept below hi (hybsnapScanReach). Returns 1 if aborted. */
 static int hybsnapScanWalkDict(hybsnapSave *sv, int s, int didx, dict *d, unsigned long *since_done) {
     struct hybsnapScanEntryArgs a = { sv, s, didx };
     uint64_t ord = hybsnapOrd(sv, s, didx);
     /* The layout: hi past it means the main thread paused the dict first
      * (hybsnapWindowAdvance), and with no limit no section is open. */
     uint64_t lp = HYBSNAP_POS(ord, 0, 0);
-    if (!hybsnapScanReach(sv, lp, lp)) return 1;
+    if (!hybsnapScanReach(sv, lp, lp + 1)) return 1;
     /* Stable: rehashing is paused, and a held dict grows a table 1 only once
      * lo is past lp (hybsnapDictPausedExpandAllowed), so after this read. */
     int rehashing = dictIsRehashing(d);
@@ -1653,57 +1673,34 @@ static int hybsnapScanWalkDict(hybsnapSave *sv, int s, int didx, dict *d, unsign
         serverAssert(size < (1UL << HYBSNAP_POS_IDX_BITS));
         uint64_t base = HYBSNAP_POS(ord, 1 + t, 0);
         /* Buckets of table 0 below rehashidx were moved to table 1 already. */
-        unsigned long lo = (t == 0 && rehashing) ? (unsigned long)d->rehashidx : 0;
-        int primed = 0;   /* the first buckets of the table are prefetched once, later ones by the lookahead */
-        while (lo < size) {
-            unsigned long hi = lo + sv->scan_batch;
-            if (hi > size || hi < lo) hi = size;
-            /* The batch is announced with its prefetch lookahead: the thread
-             * reads no bucket beyond cur, nor at or beyond hi (the main thread
-             * may be writing those, emitted ahead and then in place). */
-            unsigned long ahead = hi + HYBSNAP_SCAN_LOOKAHEAD;
-            if (ahead > size || ahead < hi) ahead = size;
-            uint64_t end = hybsnapScanReach(sv, base + lo, base + ahead - 1);
+        unsigned long first = (t == 0 && rehashing) ? (unsigned long)d->rehashidx : 0;
+        for (unsigned long i = first; i < size; i++) {
+            /* Bucket i is announced with the buckets its prefetch reads: the
+             * thread reads no bucket at or beyond claim, nor at or beyond hi (the
+             * main thread may be writing those, emitted ahead and then in place). */
+            unsigned long ahead = i + 1 + HYBSNAP_SCAN_LOOKAHEAD;
+            if (ahead > size) ahead = size;
+            uint64_t end = hybsnapScanReach(sv, base + i, base + ahead);
             if (!end) return 1;
             unsigned long lim = (unsigned long)(end - base);   /* buckets below lim may be read */
-            if (hi > lim) hi = lim;
             /* The first touch of each key's header is a cache miss: have the
              * entries of the next buckets on their way, then their values and
-             * child buckets (dictWalkPrefetchAhead). */
-            if (!primed) {
-                for (unsigned long k = lo; k < lo + HYBSNAP_SCAN_LOOKAHEAD && k < lim; k++)
+             * child buckets (dictWalkPrefetchAhead, which does not reach the
+             * first buckets of the table). */
+            if (i == first) {
+                for (unsigned long k = i; k < i + HYBSNAP_SCAN_LOOKAHEAD && k < lim; k++)
                     dictWalkPrefetchBucket(d, t, k);
-                primed = 1;
             }
-            for (unsigned long i = lo; i < hi; i++) {
-                if (unlikely(hybsnapScanHiPulledBack(sv, base, i, &lim))) {
-                    if (hi > lim) hi = lim;
-                    if (i >= hi) break;
-                }
-                dictWalkPrefetchAhead(d, t, i, lim, hybsnapScanPrefetchValue);
-                dictWalkBucketRange(d, t, i, i + 1, hybsnapScanEntryCb, &a);
-                hybsnapScanSetLo(base + i + 1);
-                if (unlikely(sv->pause_due)) {
-                    /* Block here, with nothing announced, then announce the
-                     * rest of the batch again. */
-                    hybsnapScanPause(sv, base + i + 1);
-                    if (hybsnapScanAborted(sv)) return 1;
-                    if (i + 1 < hi) {
-                        end = hybsnapScanReach(sv, base + i + 1, base + ahead - 1);
-                        if (!end) return 1;
-                        lim = (unsigned long)(end - base);
-                        if (hi > lim) hi = lim;
-                    }
-                }
-            }
+            dictWalkPrefetchAhead(d, t, i, lim, hybsnapScanPrefetchValue);
+            dictWalkBucketRange(d, t, i, i + 1, hybsnapScanEntryCb, &a);
+            hybsnapScanSetLo(base + i + 1);
+            if (unlikely(sv->pause_due)) hybsnapScanPause(sv, base + i + 1);   /* blocks here, with nothing announced */
             if (hybsnapScanAborted(sv)) return 1;
-            *since_done += hi - lo;
-            if (*since_done >= sv->window_buckets) {
+            if (++*since_done >= sv->window_buckets) {
                 *since_done = 0;
-                hybsnapScanUnclaim(sv, base + hi);   /* the forward may wait for the child */
+                hybsnapScanUnclaim(sv, base + i + 1);   /* the forward may wait for the child */
                 hybsnapSaveWindowDone(sv);
             }
-            lo = hi;
         }
     }
     sv->scan_claimed = 0;   /* every announced bucket is read */
@@ -1740,10 +1737,10 @@ static void *hybsnapScanThreadMain(void *arg) {
             dict *d = hybsnapTableDict(sv, s, didx);
             if (!d) continue;
             atomicIncr(sv->dicts_scanned, 1);
-            /* Claim before announcing the layout: a cap that finds the
+            /* Take the dict before announcing its layout: a cap that finds the
              * thread on the dict sees SCANNING and pauses it, as does any
              * access of the dict from then on (guard). */
-            hybsnapScanClaim(d);
+            hybsnapScanTakeDict(d);
             if (hybsnapScanWalkDict(sv, s, didx, d, &since_done))
                 break;   /* Aborted: leave the dict SCANNING; hybsnapScanAbort() completes it. */
             hybsnapScanPublishScanned(sv, s, didx, d);
@@ -1757,7 +1754,7 @@ static void *hybsnapScanThreadMain(void *arg) {
      * bucket. Once the section that may still be emitting has closed,
      * everything the main thread produced is in the queue: drain it before
      * the end marker. */
-    __atomic_store_n(&hybsnap_cur, sv->pos_end, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&hybsnap_claim, sv->pos_end, __ATOMIC_SEQ_CST);
     __atomic_store_n(&hybsnap_lo, sv->pos_end, __ATOMIC_SEQ_CST);
     sv->scan_claimed = 0;   /* also on an abort: a main thread waiting for a bucket sees lo past it */
     hybsnapScanQuiesce(sv);
@@ -1987,10 +1984,10 @@ static void hybsnapScanProgress(hybsnapSave *sv, long *dicts_total, long *dicts_
  *   4. hybsnapScanStartThread(): the scan thread walks the save's table of
  *      fork-instant dicts below hi and streams records to the child
  *
- * Two pipes to the child. The small channel carries BUFFER messages: 64 KB
+ * Two pipes to the child. The record channel carries BUFFER messages: 64 KB
  * staging buffers of pre-encoded records, produced by the scan thread and by
  * the main thread's emit-ahead (forwarded by the thread every W buckets
- * and at the end of each dict, in order). The big channel carries one KVOBJ message per
+ * and at the end of each dict, in order). The header channel carries one KVOBJ message per
  * HYBSNAP_FORK key (a copy of the kvobj header; the child follows the value
  * pointer into its own snapshot), then END with both channels' message
  * counts.
@@ -2044,7 +2041,7 @@ size_t hybsnapSaveOverheadBytes(void) {
 static size_t hybsnapSaveQueuedBytes(void) {
     if (!hybsnap_save) return 0;
     size_t n, o;
-    atomicGet(hybsnap_save->mq_bytes, n);
+    atomicGet(hybsnap_save->mailbox_bytes, n);
     atomicGet(hybsnap_save->oq_bytes, o);
     return n + o;
 }
@@ -2167,7 +2164,7 @@ static redisDb *hybsnapDebugDbArg(client *c) {
     return &server.db[dbid];
 }
 
-/* DEBUG HYBRID-SNAPSHOT PLACEMENT [dbid] | DRIFT [dbid] | WINDOW-BUCKETS [n] | SCAN-BATCH [n] | ARENA-LIMIT bytes | STATS.
+/* DEBUG HYBRID-SNAPSHOT PLACEMENT [dbid] | DRIFT [dbid] | WINDOW-BUCKETS [n] | ARENA-LIMIT bytes | STATS.
  * Returns 1 when the command was DEBUG HYBRID-SNAPSHOT (and replied), 0 otherwise. */
 int hybsnapDebugCommand(client *c) {
     if (strcasecmp(c->argv[1]->ptr, "hybrid-snapshot")) return 0;
@@ -2230,19 +2227,6 @@ int hybsnapDebugCommand(client *c) {
         addReplyLongLong(c, (int64_t)hybsnapGetWindowBuckets());
         return 1;
     }
-    if (!strcasecmp(sub, "scan-batch")) {
-        if (c->argc == 4) {
-            long long n;
-            if (getLongLongFromObjectOrReply(c, c->argv[3], &n, NULL) != C_OK) return 1;
-            if (n < 1 || n > HYBSNAP_WINDOW_BUCKETS_MAX) {
-                addReplyError(c, "Out of range");
-                return 1;
-            }
-            hybsnap_scan_batch = (unsigned long)n;
-        }
-        addReplyLongLong(c, (int64_t)hybsnap_scan_batch);
-        return 1;
-    }
     addReplyErrorObject(c, shared.syntaxerr);
     return 1;
 }
@@ -2276,19 +2260,19 @@ static sds hybsnapMsgNew(size_t payload) {
     return m;
 }
 
-/* mq_lock held: complete message 'm' (header space + payload) and queue it as
+/* mailbox_lock held: complete message 'm' (header space + payload) and queue it as
  * it will go on the pipe, without another copy. */
-static void hybsnapSaveQueuePushLocked(hybsnapSave *sv, uint32_t type, int dbid, int slot, sds m, uint32_t robj_off, uint64_t src_addr) {
+static void hybsnapSaveMailboxPushLocked(hybsnapSave *sv, uint32_t type, int dbid, int slot, sds m, uint32_t robj_off, uint64_t src_addr) {
     hybsnapMsgHdr h = { type, dbid, slot, (uint32_t)(sdslen(m) - sizeof(hybsnapMsgHdr)), robj_off, src_addr };
     memcpy(m, &h, sizeof(h));
-    listAddNodeTail(sv->mq, m);
-    atomicIncr(sv->mq_bytes, sdsAllocSize(m));
+    listAddNodeTail(sv->mailbox, m);
+    atomicIncr(sv->mailbox_bytes, sdsAllocSize(m));
 }
 
-/* Main thread, mq_lock held: hand the partial BUFFER over as a message. */
+/* Main thread, mailbox_lock held: hand the partial BUFFER over as a message. */
 static void hybsnapSaveMainStageFlushLocked(hybsnapSave *sv) {
     if (sdslen(sv->mstage) <= sizeof(hybsnapMsgHdr)) return;
-    hybsnapSaveQueuePushLocked(sv, HYBSNAP_MSG_BUFFER, sv->mstage_dbid, sv->mstage_slot, sv->mstage, 0, 0);
+    hybsnapSaveMailboxPushLocked(sv, HYBSNAP_MSG_BUFFER, sv->mstage_dbid, sv->mstage_slot, sv->mstage, 0, 0);
     sv->mstage = hybsnapMsgNew(0);
     atomicSet(sv->mstage_bytes, sdsalloc(sv->mstage));
 }
@@ -2319,9 +2303,9 @@ static void hybsnapSaveEmitKey(hybsnapSave *sv, int s, int didx, kvobj *kv) {
         size_t len = zmalloc_size(alloc);
         sds copy = hybsnapMsgNew(len);
         copy = sdscatlen(copy, alloc, len);
-        pthread_mutex_lock(&sv->mq_lock);
-        hybsnapSaveQueuePushLocked(sv, HYBSNAP_MSG_KVOBJ, s, didx, copy, (uint32_t)((char *)kv - alloc), (uint64_t)(uintptr_t)alloc);
-        pthread_mutex_unlock(&sv->mq_lock);
+        pthread_mutex_lock(&sv->mailbox_lock);
+        hybsnapSaveMailboxPushLocked(sv, HYBSNAP_MSG_KVOBJ, s, didx, copy, (uint32_t)((char *)kv - alloc), (uint64_t)(uintptr_t)alloc);
+        pthread_mutex_unlock(&sv->mailbox_lock);
     } else {
         /* The record is written to mscratch (a rio over the sds appends to
          * it) and joins the stage under the lock. */
@@ -2332,7 +2316,7 @@ static void hybsnapSaveEmitKey(hybsnapSave *sv, int s, int didx, kvobj *kv) {
         if (hybsnapSaveWriteRecord(sv, &r, kv, s) != 0)
             serverPanic("Hybrid snapshot: failed to serialize a key on the main thread");
         sv->mscratch = r.io.buffer.ptr;
-        pthread_mutex_lock(&sv->mq_lock);
+        pthread_mutex_lock(&sv->mailbox_lock);
         if (sv->mstage_dbid != s || sv->mstage_slot != didx) {
             hybsnapSaveMainStageFlushLocked(sv);
             sv->mstage_dbid = s;
@@ -2340,10 +2324,10 @@ static void hybsnapSaveEmitKey(hybsnapSave *sv, int s, int didx, kvobj *kv) {
         }
         sv->mstage = sdscatlen(sv->mstage, sv->mscratch, sdslen(sv->mscratch));
         atomicSet(sv->mstage_bytes, sdsalloc(sv->mstage));
-        /* mq_bytes counts the stage once, when it is handed over as a
-         * message (hybsnapSaveQueuePushLocked), not per record. */
+        /* mailbox_bytes counts the stage once, when it is handed over as a
+         * message (hybsnapSaveMailboxPushLocked), not per record. */
         if (sdslen(sv->mstage) - sizeof(hybsnapMsgHdr) >= HYBSNAP_STAGE_BYTES) hybsnapSaveMainStageFlushLocked(sv);
-        pthread_mutex_unlock(&sv->mq_lock);
+        pthread_mutex_unlock(&sv->mailbox_lock);
     }
     atomicIncr(sv->main_keys, 1);
 }
@@ -2351,7 +2335,7 @@ static void hybsnapSaveEmitKey(hybsnapSave *sv, int s, int didx, kvobj *kv) {
 /* Scan thread: rdb-key-save-delay for 'keys' fork-instant keys. The classic
  * child sleeps it per key, so a save of N keys takes N delays; here the
  * thread sleeps it for every key of the fork instant whoever produced the
- * record (itself, the child it shipped a big value to, or the main thread's
+ * record (itself, the child it shipped a FORK value to, or the main thread's
  * emit-ahead, which must not slow the command that triggered it, so its
  * share is slept before END), in slices so an abort or CONFIG SET
  * rdb-key-save-delay 0 is seen within 10 ms. */
@@ -2389,13 +2373,13 @@ static void hybsnapSaveKeyDelayOne(hybsnapSave *sv) {
  * forward what the main thread emitted. */
 static void hybsnapSaveWindowDone(hybsnapSave *sv) {
     if (sv->test_dispatch) return;
-    list *ready = sv->mq_ready;   /* empty: drained by the previous call */
-    pthread_mutex_lock(&sv->mq_lock);
+    list *ready = sv->mailbox_ready;   /* empty: drained by the previous call */
+    pthread_mutex_lock(&sv->mailbox_lock);
     hybsnapSaveMainStageFlushLocked(sv);
-    sv->mq_ready = sv->mq;
-    sv->mq = ready;
-    ready = sv->mq_ready;
-    pthread_mutex_unlock(&sv->mq_lock);
+    sv->mailbox_ready = sv->mailbox;
+    sv->mailbox = ready;
+    ready = sv->mailbox_ready;
+    pthread_mutex_unlock(&sv->mailbox_lock);
     if (listLength(ready)) hybsnapStageFlush(sv);   /* this thread's partial buffer first (order is free anyway) */
     listNode *ln;
     while ((ln = listFirst(ready)) != NULL) {
@@ -2404,12 +2388,12 @@ static void hybsnapSaveWindowDone(hybsnapSave *sv) {
         listDelNode(ready, ln);
         if (hybsnapScanAborted(sv)) {
             sdsfree(m);
-            atomicDecr(sv->mq_bytes, a);
+            atomicDecr(sv->mailbox_bytes, a);
         } else {
             uint32_t type;
             memcpy(&type, m, sizeof(type));
             hybsnapOutEnqueue(sv, m, type);   /* the queue owns m now: it may be sent and freed already */
-            atomicDecr(sv->mq_bytes, a);
+            atomicDecr(sv->mailbox_bytes, a);
         }
     }
 }
@@ -2609,7 +2593,7 @@ void hybsnapSaveCron(void) {
     if (!hybsnap_save || hybsnap_save->aborted) return;
     hybsnapSave *sv = hybsnap_save;
     size_t queued, staged;
-    atomicGet(sv->mq_bytes, queued);
+    atomicGet(sv->mailbox_bytes, queued);
     atomicGet(sv->mstage_bytes, staged);
     /* What the main thread holds: its queue and the buffer it is filling.
      * The scan thread's queue waits for the child instead of growing. */
@@ -2689,12 +2673,12 @@ static void hybsnapOutRecycle(hybsnapSave *sv, sds m) {
 }
 
 static void hybsnapOutPublish(hybsnapSave *sv) {
-    atomicSet(sv->shared->small_queued, sv->sq_bytes);
+    atomicSet(sv->shared->rec_queued, sv->rq_bytes);
 }
 
 /* Scan thread: write one channel's queued messages to its (non-blocking)
  * pipe. 0 = the list is empty, 1 = the pipe is full, -1 = broken (child gone). */
-static int hybsnapOutDrainList(hybsnapSave *sv, list *l, int fd, size_t *head_off, int small) {
+static int hybsnapOutDrainList(hybsnapSave *sv, list *l, int fd, size_t *head_off, int rec) {
     listNode *ln;
     while ((ln = listFirst(l)) != NULL) {
         sds m = listNodeValue(ln);
@@ -2709,8 +2693,8 @@ static int hybsnapOutDrainList(hybsnapSave *sv, list *l, int fd, size_t *head_of
         if (*head_off == len) {
             size_t a = sdsAllocSize(m);
             atomicDecr(sv->oq_bytes, a);
-            if (small) {
-                sv->sq_bytes -= a;
+            if (rec) {
+                sv->rq_bytes -= a;
                 hybsnapOutPublish(sv);
             }
             listDelNode(l, ln);
@@ -2725,10 +2709,10 @@ static int hybsnapOutDrainList(hybsnapSave *sv, list *l, int fd, size_t *head_of
  * gone) or a BOUND wait saw an abort. */
 static int hybsnapOutDrain(hybsnapSave *sv, hybsnapDrainMode mode, size_t target) {
     for (;;) {
-        int rs = hybsnapOutDrainList(sv, sv->oq, sv->pipe_wr, &sv->oq_head_off, 1);
-        int rb = hybsnapOutDrainList(sv, sv->bq, sv->big_wr, &sv->bq_head_off, 0);
-        if (rs < 0 || rb < 0) return -1;
-        if (rs == 0 && rb == 0) return 0;
+        int rr = hybsnapOutDrainList(sv, sv->rq, sv->rec_wr, &sv->rq_head_off, 1);
+        int rh = hybsnapOutDrainList(sv, sv->hq, sv->hdr_wr, &sv->hq_head_off, 0);
+        if (rr < 0 || rh < 0) return -1;
+        if (rr == 0 && rh == 0) return 0;
         if (mode == HYBSNAP_DRAIN_TRY) return 0;
         if (mode == HYBSNAP_DRAIN_BOUND) {
             size_t q;
@@ -2738,14 +2722,14 @@ static int hybsnapOutDrain(hybsnapSave *sv, hybsnapDrainMode mode, size_t target
         /* An aborted save must not wait for the child: the parent aborts
          * before it kills the child (killRDBChild), and a child blocked on
          * an rdb pipe nobody reads any more never drains our pipes (the
-         * 'all replicas drop during rdb pipe' test hung here once the big
+         * 'all replicas drop during rdb pipe' test hung here once the header
          * channel's 64 KB pipe was full of KVOBJ headers). What did not fit
          * is moot; the child dies on SIGUSR1 or sees the pipes close. */
         if (hybsnapScanAborted(sv)) return -1;
         struct pollfd pfd[3];
         int n = 0;
-        if (rs == 1) pfd[n++] = (struct pollfd){ .fd = sv->pipe_wr, .events = POLLOUT, .revents = 0 };
-        if (rb == 1) pfd[n++] = (struct pollfd){ .fd = sv->big_wr, .events = POLLOUT, .revents = 0 };
+        if (rr == 1) pfd[n++] = (struct pollfd){ .fd = sv->rec_wr, .events = POLLOUT, .revents = 0 };
+        if (rh == 1) pfd[n++] = (struct pollfd){ .fd = sv->hdr_wr, .events = POLLOUT, .revents = 0 };
         int pipes = n;
         /* An abort that comes during the wait ends it (hybsnapScanAbort); the timeout is a safety net. */
         if (sv->wake) pfd[n++] = (struct pollfd){ .fd = getReadEventFd(sv->wake), .events = POLLIN, .revents = 0 };
@@ -2769,10 +2753,10 @@ static void hybsnapOutClearList(list *l) {
 }
 
 static void hybsnapOutClear(hybsnapSave *sv) {
-    hybsnapOutClearList(sv->oq);
-    hybsnapOutClearList(sv->bq);
-    sv->oq_head_off = sv->bq_head_off = 0;
-    sv->sq_bytes = 0;
+    hybsnapOutClearList(sv->rq);
+    hybsnapOutClearList(sv->hq);
+    sv->rq_head_off = sv->hq_head_off = 0;
+    sv->rq_bytes = 0;
     atomicSet(sv->oq_bytes, 0);
     hybsnapOutPublish(sv);
 }
@@ -2784,21 +2768,21 @@ static void hybsnapOutClear(hybsnapSave *sv) {
  * queues). A broken pipe (child gone) aborts the scan. */
 static int hybsnapOutEnqueue(hybsnapSave *sv, sds m, uint32_t type) {
     size_t n = sdslen(m);
-    int big = (type == HYBSNAP_MSG_KVOBJ || type == HYBSNAP_MSG_END || type == HYBSNAP_MSG_ABORT);
-    if (big) {
-        listAddNodeTail(sv->bq, m);
+    int hdr = (type == HYBSNAP_MSG_KVOBJ || type == HYBSNAP_MSG_END || type == HYBSNAP_MSG_ABORT);
+    if (hdr) {
+        listAddNodeTail(sv->hq, m);
         if (type == HYBSNAP_MSG_KVOBJ) sv->kv_seq++;
     } else {
-        listAddNodeTail(sv->oq, m);
-        sv->sq_bytes += sdsAllocSize(m);
-        sv->small_seq++;
+        listAddNodeTail(sv->rq, m);
+        sv->rq_bytes += sdsAllocSize(m);
+        sv->rec_seq++;
         hybsnapOutPublish(sv);
     }
-    size_t q, mqb, peak;
+    size_t q, mbx, peak;
     atomicIncrGet(sv->oq_bytes, q, sdsAllocSize(m));   /* what the queues really hold */
-    atomicGet(sv->mq_bytes, mqb);
+    atomicGet(sv->mailbox_bytes, mbx);
     atomicGet(sv->queued_peak, peak);
-    if (q + mqb > peak) atomicSet(sv->queued_peak, q + mqb);
+    if (q + mbx > peak) atomicSet(sv->queued_peak, q + mbx);
     atomicIncr(sv->bytes_sent, (int64_t)n);
     int rc = hybsnapOutDrain(sv, HYBSNAP_DRAIN_TRY, 0);
     if (rc == 0 && sv->oq_limit) {
@@ -2938,7 +2922,7 @@ static void hybsnapSaveThreadDone(hybsnapSave *sv, int aborted) {
         hybsnapStageFlush(sv);
         /* END carries both channels' message counts: the child finishes when
          * it has consumed them. */
-        if (hybsnapSendMsg(sv, HYBSNAP_MSG_END, -1, -1, NULL, 0, sv->kv_seq, sv->small_seq) == 0 &&
+        if (hybsnapSendMsg(sv, HYBSNAP_MSG_END, -1, -1, NULL, 0, sv->kv_seq, sv->rec_seq) == 0 &&
             hybsnapOutDrain(sv, HYBSNAP_DRAIN_ALL, 0) != 0)
             hybsnapScanRequestAbort(sv);
     }
@@ -3018,8 +3002,8 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
     int error = 0;
     char *payload = NULL;
     size_t payload_cap = 0;
-    char *bigbuf = NULL;               /* KVOBJ copies ('payload' takes the BUFFERs) */
-    size_t bigbuf_cap = 0;
+    char *hdrbuf = NULL;               /* KVOBJ copies ('payload' takes the BUFFERs) */
+    size_t hdrbuf_cap = 0;
     long key_counter = 0, msgs = 0;
     int64_t info_updated_time = 0;
     int cur_db = -1, cur_slot = -1;
@@ -3064,17 +3048,18 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
         goto werr;
     }
 
-    /* Two channels. Small: BUFFER messages in production order.
-     * Big: KVOBJ (one big value each), then END (or ABORT).
-     * Policy: the small channel while the parent reports a backlog of at
-     * least HYBSNAP_SMALL_BACKLOG on it (or nothing waits on the big channel), a
-     * big value otherwise. The bounded queue then never parks the scan thread
-     * while we are inside a big value, and the big values come up as soon as
-     * the small side is caught up (a single FIFO took the big values handed
-     * ahead by the main thread back to back and lost the overlap). END
+    /* Two channels. Record: BUFFER messages in production order.
+     * Header: KVOBJ (one FORK value each), then END (or ABORT).
+     * Policy: the record channel while the parent reports a backlog of at
+     * least HYBSNAP_RECORD_BACKLOG on it (or nothing waits on the header
+     * channel), a FORK value otherwise. The bounded queue then never parks
+     * the scan thread while we are inside a FORK value, and the FORK values
+     * come up as soon as the record side is caught up (a single FIFO took the
+     * FORK values handed ahead by the main thread back to back and lost the
+     * overlap). END
      * carries both channels' message counts: we are done when both are
      * consumed. */
-    uint64_t small_total = 0, small_seen = 0, kv_total = 0, kv_written = 0;
+    uint64_t rec_total = 0, rec_seen = 0, kv_total = 0, kv_written = 0;
     int ended = 0;
     /* rdb channel: replicas seen hanging up. Like the classic connset writer the
      * transfer goes on for the others and fails only when none is left; the
@@ -3083,11 +3068,11 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
     int ndead = 0;
     for (;;) {
         hybsnapMsgHdr h;
-        int src;   /* 0 = small channel, 1 = big channel */
-        if (ended && small_seen == small_total) {
+        int src;   /* 0 = record channel, 1 = header channel */
+        if (ended && rec_seen == rec_total) {
             break;
         } else {
-            int small_open = !(ended && small_seen == small_total);
+            int rec_open = !(ended && rec_seen == rec_total);
             /* The two channels, then the replica connections we write
              * directly (rdb channel): a replica that hangs up is noticed here,
              * while we wait for the producers, not at our next write, which
@@ -3095,8 +3080,8 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
              * next write too, but writes continuously. */
             int nconns = sv->rdb_channel ? sv->numconns : 0;
             struct pollfd pfd[2 + nconns];
-            pfd[0] = (struct pollfd){ .fd = sv->pipe_rd, .events = small_open ? POLLIN : 0, .revents = 0 };
-            pfd[1] = (struct pollfd){ .fd = sv->big_rd, .events = ended ? 0 : POLLIN, .revents = 0 };
+            pfd[0] = (struct pollfd){ .fd = sv->rec_rd, .events = rec_open ? POLLIN : 0, .revents = 0 };
+            pfd[1] = (struct pollfd){ .fd = sv->hdr_rd, .events = ended ? 0 : POLLIN, .revents = 0 };
 #ifdef POLLRDHUP
             const short hup = POLLRDHUP;
 #else
@@ -3127,51 +3112,51 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
                     }
                 }
             }
-            int small_ready = small_open && (pfd[0].revents & POLLIN);
-            int big_ready = !ended && (pfd[1].revents & POLLIN);
-            if (!small_ready && !big_ready) {
+            int rec_ready = rec_open && (pfd[0].revents & POLLIN);
+            int hdr_ready = !ended && (pfd[1].revents & POLLIN);
+            if (!rec_ready && !hdr_ready) {
                 if (newly_dead) continue;   /* woken by a replica hanging up only */
                 errno = 0; err_op = "channel closed"; goto werr;
             }
             size_t backlog;
-            atomicGet(sv->shared->small_queued, backlog);
-            if (!small_ready && big_ready && small_open && backlog >= HYBSNAP_SMALL_BACKLOG) {
-                /* The parent holds a small backlog that the scan thread has
+            atomicGet(sv->shared->rec_queued, backlog);
+            if (!rec_ready && hdr_ready && rec_open && backlog >= HYBSNAP_RECORD_BACKLOG) {
+                /* The parent holds a record backlog that the scan thread has
                  * not pushed into the pipe yet (it pushes at its own
                  * enqueues, about once a millisecond, a pipe's worth each
-                 * time). Wait for it briefly rather than start a big value:
-                 * measurements showed the child falling to the next big value at
+                 * time). Wait for it briefly rather than start a FORK value:
+                 * measurements showed the child falling to the next FORK value at
                  * every such gap, the backlog growing to the bound for the
                  * whole value and the scan thread parked (29-36 s under
                  * writes against 21-24 with an unbounded overflow). */
-                struct pollfd one = { .fd = sv->pipe_rd, .events = POLLIN, .revents = 0 };
-                int r = poll(&one, 1, HYBSNAP_SMALL_WAIT_MS);
-                if (r > 0 && (one.revents & POLLIN)) small_ready = 1;
+                struct pollfd one = { .fd = sv->rec_rd, .events = POLLIN, .revents = 0 };
+                int r = poll(&one, 1, HYBSNAP_RECORD_WAIT_MS);
+                if (r > 0 && (one.revents & POLLIN)) rec_ready = 1;
             }
-            src = (small_ready && (backlog >= HYBSNAP_SMALL_BACKLOG || !big_ready)) ? 0 : 1;
+            src = (rec_ready && (backlog >= HYBSNAP_RECORD_BACKLOG || !hdr_ready)) ? 0 : 1;
         }
         if (src == 1) {
-            if (hybsnapReadAll(sv->big_rd, &h, sizeof(h)) != 0) { err_op = "channel read (header)"; goto werr; }
+            if (hybsnapReadAll(sv->hdr_rd, &h, sizeof(h)) != 0) { err_op = "channel read (header)"; goto werr; }
             if (h.type == HYBSNAP_MSG_END) {
                 ended = 1;
                 kv_total = h.robj_off;
-                small_total = h.src_addr;
-                if (kv_written != kv_total) { errno = EPROTO; err_op = "big value count"; goto werr; }
+                rec_total = h.src_addr;
+                if (kv_written != kv_total) { errno = EPROTO; err_op = "FORK value count"; goto werr; }
                 continue;
             }
             if (h.type == HYBSNAP_MSG_ABORT) { aborted = 1; goto werr; }
             if (h.type != HYBSNAP_MSG_KVOBJ) { errno = EPROTO; err_op = "unknown message"; goto werr; }
-            if (h.len > bigbuf_cap) {
-                bigbuf = zrealloc(bigbuf, h.len);
-                bigbuf_cap = h.len;
+            if (h.len > hdrbuf_cap) {
+                hdrbuf = zrealloc(hdrbuf, h.len);
+                hdrbuf_cap = h.len;
             }
-            if (h.len && hybsnapReadAll(sv->big_rd, bigbuf, h.len) != 0) { err_op = "channel read (payload)"; goto werr; }
+            if (h.len && hybsnapReadAll(sv->hdr_rd, hdrbuf, h.len) != 0) { err_op = "channel read (payload)"; goto werr; }
             if (hybsnapChildSelect(rdb, sv, h.dbid, h.slot, &cur_db, &cur_slot) != 0) { err_op = "selectdb"; goto werr; }
-            kvobj *kv = (kvobj *)(bigbuf + h.robj_off);
+            kvobj *kv = (kvobj *)(hdrbuf + h.robj_off);
             /* An embedded string value lives inside the kvobj allocation: its
              * pointer is the parent's address, relocate it into our copy. */
             if (kv->encoding == OBJ_ENCODING_EMBSTR)
-                kv->ptr = bigbuf + ((char *)kv->ptr - (char *)(uintptr_t)h.src_addr);
+                kv->ptr = hdrbuf + ((char *)kv->ptr - (char *)(uintptr_t)h.src_addr);
             size_t before = rdb->processed_bytes;
             if (hybsnapSaveWriteRecord(sv, rdb, kv, h.dbid) != 0) { err_op = "record"; goto werr; }
             key_counter++;
@@ -3184,15 +3169,15 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
             if (dump_size > server.page_size / 2) dismissObject(kv, dump_size);
             goto progress;
         }
-        /* Small channel, from the pipe. */
-        if (hybsnapReadAll(sv->pipe_rd, &h, sizeof(h)) != 0) { err_op = "channel read (header)"; goto werr; }
-        small_seen++;
+        /* Record channel, from the pipe. */
+        if (hybsnapReadAll(sv->rec_rd, &h, sizeof(h)) != 0) { err_op = "channel read (header)"; goto werr; }
+        rec_seen++;
         if (h.type != HYBSNAP_MSG_BUFFER) { errno = EPROTO; err_op = "unknown message"; goto werr; }
         if (h.len > payload_cap) {
             payload = zrealloc(payload, h.len);
             payload_cap = h.len;
         }
-        if (h.len && hybsnapReadAll(sv->pipe_rd, payload, h.len) != 0) { err_op = "channel read (payload)"; goto werr; }
+        if (h.len && hybsnapReadAll(sv->rec_rd, payload, h.len) != 0) { err_op = "channel read (payload)"; goto werr; }
         if (hybsnapChildSelect(rdb, sv, h.dbid, h.slot, &cur_db, &cur_slot) != 0) { err_op = "selectdb"; goto werr; }
         if (rioWrite(rdb, payload, h.len) == 0) { err_op = "write buffer"; goto werr; }
     progress:
@@ -3204,8 +3189,8 @@ static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
             }
         }
     }
-    zfree(bigbuf);
-    bigbuf = NULL;
+    zfree(hdrbuf);
+    hdrbuf = NULL;
     zfree(payload);
     payload = NULL;
 
@@ -3257,7 +3242,7 @@ werr:
     else
         serverLog(LL_WARNING, "Hybrid snapshot: write error (%s): %s", err_op, strerror(errno));
     zfree(payload);
-    zfree(bigbuf);
+    zfree(hdrbuf);
     if (fp) fclose(fp);
     if (tmpfile[0]) unlink(tmpfile);
     hybsnapChildStopSaving(sv, 0);
@@ -3267,8 +3252,8 @@ werr:
 static void hybsnapSaveChild(hybsnapSave *sv) {
     rio sock;
     char aofname[256];
-    close(sv->pipe_wr);
-    close(sv->big_wr);
+    close(sv->rec_wr);
+    close(sv->hdr_wr);
     if (hybsnapToSockets(sv)) {
         if (sv->rdb_channel) {
             rioInitWithConnset(&sock, sv->conns, sv->numconns);
@@ -3325,13 +3310,13 @@ static void hybsnapSaveFree(hybsnapSave *sv) {
     if (sv->ae_registered)
         aeDeleteFileEvent(server.el, hybsnapScanReadEventFd(sv), AE_READABLE);
     hybsnapScanRelease(sv);
-    if (sv->oq) {
-        hybsnapOutClearList(sv->oq);
-        listRelease(sv->oq);
+    if (sv->rq) {
+        hybsnapOutClearList(sv->rq);
+        listRelease(sv->rq);
     }
-    if (sv->bq) {
-        hybsnapOutClearList(sv->bq);
-        listRelease(sv->bq);
+    if (sv->hq) {
+        hybsnapOutClearList(sv->hq);
+        listRelease(sv->hq);
     }
     if (sv->oq_pool) {
         listNode *ln;
@@ -3341,21 +3326,21 @@ static void hybsnapSaveFree(hybsnapSave *sv) {
         }
         listRelease(sv->oq_pool);
     }
-    if (sv->pipe_wr != -1) close(sv->pipe_wr);
-    if (sv->pipe_rd != -1) close(sv->pipe_rd);
-    if (sv->big_wr != -1) close(sv->big_wr);
-    if (sv->big_rd != -1) close(sv->big_rd);
+    if (sv->rec_wr != -1) close(sv->rec_wr);
+    if (sv->rec_rd != -1) close(sv->rec_rd);
+    if (sv->hdr_wr != -1) close(sv->hdr_wr);
+    if (sv->hdr_rd != -1) close(sv->hdr_rd);
     if (sv->shared) munmap(sv->shared, sizeof(hybsnapShared));
     if (sv->sizes) {
         for (int j = 0; j < sv->dbnum; j++) zfree(sv->sizes[j].slot_keys);   /* slot_expires lives in the same block */
     }
     sdsfree(sv->stage);
-    if (sv->mq) {
-        hybsnapOutClearList(sv->mq);
-        listRelease(sv->mq);
-        hybsnapOutClearList(sv->mq_ready);
-        listRelease(sv->mq_ready);
-        pthread_mutex_destroy(&sv->mq_lock);
+    if (sv->mailbox) {
+        hybsnapOutClearList(sv->mailbox);
+        listRelease(sv->mailbox);
+        hybsnapOutClearList(sv->mailbox_ready);
+        listRelease(sv->mailbox_ready);
+        pthread_mutex_destroy(&sv->mailbox_lock);
     }
     sdsfree(sv->mstage);
     sdsfree(sv->mscratch);
@@ -3378,7 +3363,7 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
     serverAssert(hybsnap_save == NULL);
 
     hybsnapSave *sv = zcalloc(sizeof(*sv));
-    sv->pipe_rd = sv->pipe_wr = sv->big_rd = sv->big_wr = -1;
+    sv->rec_rd = sv->rec_wr = sv->hdr_rd = sv->hdr_wr = -1;
     sv->dbnum = server.dbnum;
     sv->kind = kind;
     sv->req = req;
@@ -3426,8 +3411,8 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
      * does not fit in its own queues (bounded by hybrid-snapshot-max-queued-bytes);
      * the child's read ends stay blocking. Both pipes are deepened to 1 MB
      * (best effort). */
-    int *ends[2] = { &sv->pipe_rd, &sv->big_rd };
-    int *wends[2] = { &sv->pipe_wr, &sv->big_wr };
+    int *ends[2] = { &sv->rec_rd, &sv->hdr_rd };
+    int *wends[2] = { &sv->rec_wr, &sv->hdr_wr };
     for (int c = 0; c < 2; c++) {
         int fds[2];
         if (pipe(fds) != 0) {
@@ -3454,16 +3439,16 @@ static hybsnapSave *hybsnapSaveCreate(hybsnapSaveKind kind, int req, char *filen
         hybsnapSaveFree(sv);
         return NULL;
     }
-    atomicSet(sv->shared->small_queued, 0);
-    sv->oq = listCreate();
-    sv->bq = listCreate();
+    atomicSet(sv->shared->rec_queued, 0);
+    sv->rq = listCreate();
+    sv->hq = listCreate();
     sv->oq_pool = listCreate();
     sv->oq_limit = server.hybrid_snapshot_max_queued_bytes;
     hybsnapStageReset(sv);
     sv->stage_dbid = sv->stage_slot = -1;
-    pthread_mutex_init(&sv->mq_lock, NULL);
-    sv->mq = listCreate();
-    sv->mq_ready = listCreate();
+    pthread_mutex_init(&sv->mailbox_lock, NULL);
+    sv->mailbox = listCreate();
+    sv->mailbox_ready = listCreate();
     sv->mstage = hybsnapMsgNew(0);
     sv->mscratch = sdsempty();
     sv->mstage_dbid = sv->mstage_slot = -1;
@@ -3514,10 +3499,10 @@ static int hybsnapSaveLaunch(hybsnapSave *sv) {
         hybsnapSaveFree(sv);
         return C_ERR;
     }
-    close(sv->pipe_rd);
-    sv->pipe_rd = -1;
-    close(sv->big_rd);
-    sv->big_rd = -1;
+    close(sv->rec_rd);
+    sv->rec_rd = -1;
+    close(sv->hdr_rd);
+    sv->hdr_rd = -1;
     hybsnap_save = sv;
     /* The classic done handlers branch on it; an AOF rewrite leaves it NONE. */
     if (!hybsnapIsAof(sv)) server.rdb_child_type = hybsnapToSockets(sv) ? RDB_CHILD_TYPE_SOCKET : RDB_CHILD_TYPE_DISK;
@@ -3562,7 +3547,53 @@ int hybsnapStartRewriteAofBackground(void) {
  * relevant module has opted in (a blocking module is logged once); 0 when the
  * caller must run the classic child, which includes the one save that follows
  * a hybrid save of the same kind aborted at the retained limit. Not a pure query
- * for that reason: the caller starts the save right after asking. */
+ * for that reason: the caller starts the save right after asking.
+ *
+ * Entry points (hybrid unless noted; one child at a time, as always):
+ *   BGSAVE, save points       the child writes the dump file; the previous
+ *                             dump stays until the rename.
+ *   SAVE, DEBUG RELOAD,       no fork: rdbSave() in the parent, which maps
+ *     SHUTDOWN's save         everything.
+ *   full sync, disk-based     through rdbSaveBackground().
+ *   full sync, diskless       the child writes the replicas' sockets (rdb
+ *                             channel) or a pipe the parent relays.
+ *   functions-only transfer   classic child: no keyspace content.
+ *   slot snapshot (atomic     over the migrating slots only; the child writes
+ *     slot migration)         RESTORE commands to the rdb-channel connection.
+ *   BGREWRITEAOF              the child writes the base file: an RDB, or
+ *                             commands without aof-use-rdb-preamble. The INCR
+ *                             file opens before the freeze.
+ *   RedisModule_Fork,         classic child: the arena is made forkable
+ *     Lua debugger            until no child is left.
+ *   RedisModule_ForkWithFlags(REDISMODULE_FORK_NO_KEYSPACE)
+ *                             forked as the hybrid child is: no keyspace.
+ *
+ * During a hybrid save:
+ *   FLUSHALL                  the dbs are handed to the save, then the
+ *                             caller's killRDBChild() ends it.
+ *   FLUSHDB                   the db gets new empty structures; the
+ *                             fork-instant ones stay with the save.
+ *   DEBUG RELOAD / LOADAOF,   every db is handed to the save, which finishes
+ *     CLUSTER RESET HARD,     with the fork-instant data.
+ *     RM_ResetDataset
+ *   SWAPDB                    the save scans kvstores, not db ids: a key is
+ *                             saved under its fork-instant db id.
+ *   rehash, resize            paused on a dict before hi may pass it.
+ *   expiry, eviction          continue; their deletes go through the funnel.
+ *   hash-field expiry         active expiry is suspended; lazy expiry and
+ *                             HRANDFIELD do not delete on a key pending save.
+ *   active defrag             off while a child exists (the classic rule).
+ *   slot trim                 slots under a trim at the fork instant are not
+ *                             saved; a background trim that starts later
+ *                             waits for the save's dicts; SFLUSH deletes key
+ *                             by key instead.
+ *   SHUTDOWN, a killed or     killRDBChild() or the done handler aborts the
+ *     crashed child           scan and joins the thread; the previous dump is
+ *                             untouched.
+ *   retained limit passed     the save is aborted; a save to a file runs once
+ *                             more as the classic child.
+ *   CONFIG SET                refused while a child or a save runs.
+ *     hybrid-snapshot no */
 int hybsnapSaveEligible(hybsnapSaveKind kind, int req) {
     if (hybsnapTakeClassicFallback(kind)) return 0;
     if (!hybsnapIsEnabled()) return 0;
@@ -4335,23 +4366,23 @@ static void hybsnapScanTests(int accurate) {
         test_cond("window: a rehashing dict counts table 0 from rehashidx, then table 1",
                   rehashidx > 0 && dictIsRehashing(r12) && h == HYBSNAP_POS(o12, 2, 3) && r12->pauserehash == 1);
         /* The cap, with the thread found past the window (it ran free outside
-         * sections and claimed store 1's dict 1). */
+         * sections and took store 1's dict 1). */
         dict *d11 = kvstoreGetDict(stores[1], 1);
         hybsnapStateStore(d11, HYBSNAP_DICT_SCANNING);
         __atomic_store_n(&hybsnap_lo, HYBSNAP_POS(o00, 1, 0), __ATOMIC_SEQ_CST);
-        __atomic_store_n(&hybsnap_cur, HYBSNAP_POS(o11, 1, 5), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&hybsnap_claim, HYBSNAP_POS(o11, 1, 5) + 1, __ATOMIC_SEQ_CST);   /* it may be on bucket 5 */
         unsigned long w = sv->window_buckets;
         sv->window_buckets = 8;   /* H stays in store 0, behind the thread */
         hybsnapWindowCap(sv);
         sv->window_buckets = w;
         uint64_t c1 = HYBSNAP_POS(o11, 1, 5) + 1;
-        test_cond("cap: a thread found past H gets hi = cur + 1, and the dict it is in is paused",
+        test_cond("cap: a thread found past H gets hi = claim, and the dict it is in is paused",
                   __atomic_load_n(&hybsnap_hi, __ATOMIC_SEQ_CST) == c1 && d11->pauserehash == 1);
         hybsnapSectionOpen();
         hybsnapBucketZone p_in = hybsnapBucketPosition(sv, 1, 1, d11, 0, 3, NULL);
         hybsnapBucketZone p_ahead = hybsnapBucketPosition(sv, 1, 1, d11, 0, 6, NULL);
         hybsnapSectionClose();
-        test_cond("cap: below cur + 1 the bucket may be being read, at it the thread cannot be",
+        test_cond("cap: below claim the bucket may be being read, at it the thread cannot be",
                   p_in == HYBSNAP_ZONE_INSIDE && p_ahead == HYBSNAP_ZONE_AHEAD);
         (void)o10;
     }
@@ -4370,7 +4401,7 @@ static void hybsnapScanTests(int accurate) {
         uint64_t o = hybsnapOrd(sv, 0, 3), b0 = HYBSNAP_POS(o, 1, 0);
         test_cond("positions: test dict exists and has at least 8 buckets", d != NULL && size >= 8);
         hybsnapScanAttach(sv, 0, 3, d, 1);            /* the pause, as the guard would */
-        hybsnapStateStore(d, HYBSNAP_DICT_SCANNING);   /* as the thread's claim would */
+        hybsnapStateStore(d, HYBSNAP_DICT_SCANNING);   /* as the thread taking it would */
         hybsnapTestWindow(b0, b0 + mid);          /* the thread may read [0, mid) */
         hybsnapSectionOpen();                           /* a command opens its write section */
         hybsnapBucketZone p_ahead = hybsnapBucketPosition(sv, 0, 3, d, 0, mid + 1, NULL);
@@ -4382,7 +4413,7 @@ static void hybsnapScanTests(int accurate) {
         test_cond("positions: the same bucket is inside once the window covers it", p_after == HYBSNAP_ZONE_INSIDE);
         test_cond("positions: a bucket below lo is behind", p_behind == HYBSNAP_ZONE_BEHIND);
 
-        /* The layout phase: the thread has claimed the dict and reads its table
+        /* The layout phase: the thread has taken the dict and reads its table
          * sizes, no chain yet (hi just past the layout position). Every bucket
          * of every table is ahead of it. */
         hybsnapTestWindow(HYBSNAP_POS(o, 0, 0), HYBSNAP_POS(o, 0, 0) + 1);
@@ -4416,7 +4447,7 @@ static void hybsnapScanTests(int accurate) {
         dictBucket *t0 = d->ht_table[0];
         uint64_t o = hybsnapOrd(sv, 1, 0), lp = HYBSNAP_POS(o, 0, 0);
         hybsnapScanAttach(sv, 1, 0, d, 1);                                  /* the pause, as the guard would */
-        hybsnapStateStore(d, HYBSNAP_DICT_SCANNING);  /* as the thread's claim would */
+        hybsnapStateStore(d, HYBSNAP_DICT_SCANNING);  /* as the thread taking it would */
         hybsnapTestWindow(lp, lp + 1);   /* the thread may be reading the layout */
         hybsnapSectionOpen();
         int n = st->inserted[1][0];
@@ -4569,7 +4600,7 @@ static void hybsnapArenaFullTests(void) {
 
 static void hybsnapPlacementTests(void) {
     if (!hybsnapArenaExists()) return;
-    server.hybrid_snapshot_small_max_bytes = 4096;
+    server.hybrid_snapshot_nofork_max_bytes = 4096;
 
     /* Generic allocator paths keep arena memory in the arena. */
     {
@@ -5215,8 +5246,8 @@ static void hybsnapEpochEmitAheadTests(void) {
     hybsnapScanFreeze(sv);
     /* The save's state the prepare hook touches: the main-thread stage. */
     sv->stores = ks;
-    pthread_mutex_init(&sv->mq_lock, NULL);
-    sv->mq = listCreate();
+    pthread_mutex_init(&sv->mailbox_lock, NULL);
+    sv->mailbox = listCreate();
     sv->mstage = hybsnapMsgNew(0);
     sv->mstage_dbid = sv->mstage_slot = -1;
     sv->mscratch = sdsempty();
@@ -5226,9 +5257,9 @@ static void hybsnapEpochEmitAheadTests(void) {
     hybsnapHookPrepare(&gp, 0, d, k[w]);
     int64_t emitted;
     atomicGet(sv->main_keys, emitted);
-    /* One record: in the stage (a small value) or a header copy message (a fork-class value). */
+    /* One record: in the stage (a NOFORK value) or a header copy message (a fork-class value). */
     size_t staged = sdslen(sv->mstage);
-    unsigned long msgs = listLength(sv->mq);
+    unsigned long msgs = listLength(sv->mailbox);
     int one_record = (staged > sizeof(hybsnapMsgHdr)) + (int)msgs == 1;
     int stamped_only_w = 1;
     for (int i = 0; i < HYBSNAP_TEST_BUCKET_KEYS; i++) {
@@ -5247,7 +5278,7 @@ static void hybsnapEpochEmitAheadTests(void) {
     atomicGet(sv->main_keys, emitted);
     test_cond("emit-ahead: a second write to the stamped key and an insert into the bucket emit nothing",
               emitted == 1 &&
-              sdslen(sv->mstage) == staged && listLength(sv->mq) == msgs && sv->inplace_writes == inplace0 + 2);
+              sdslen(sv->mstage) == staged && listLength(sv->mailbox) == msgs && sv->inplace_writes == inplace0 + 2);
     serverAssert(hybsnapScanStartThread(sv) == C_OK);
     while (!hybsnapScanIsFinished(sv)) usleep(100);
     hybsnapScanHandleCompletions(sv);
@@ -5272,9 +5303,9 @@ static void hybsnapEpochEmitAheadTests(void) {
     for (int i = 0; i <= HYBSNAP_TEST_BUCKET_KEYS; i++) sdsfree(k[i]);
     sdsfree(sv->mstage);
     sdsfree(sv->mscratch);
-    listSetFreeMethod(sv->mq, sdsfreegeneric);
-    listRelease(sv->mq);
-    pthread_mutex_destroy(&sv->mq_lock);
+    listSetFreeMethod(sv->mailbox, sdsfreegeneric);
+    listRelease(sv->mailbox);
+    pthread_mutex_destroy(&sv->mailbox_lock);
     zfree(sv);
     zfree(et);
     server.hybrid_snapshot = saved_on;
@@ -5300,7 +5331,7 @@ static void hybsnapWindowWaitTests(void) {
     while (dictIsRehashing(d)) dictRehash(d, 1000);
     struct hybsnapScanTestState *st = zcalloc(sizeof(*st));
     st->inserted[0][0] = N;
-    st->dispatch_sleep_us = 50;   /* a slow thread: about 7 ms a batch */
+    st->dispatch_sleep_us = 50;   /* a slow thread: about 0.2 ms a bucket */
     hybsnapSave *sv = hybsnapTestScanCreate(stores, 1, hybsnapTestDispatchDelay, NULL, st);
     st->sv = sv;
     hybsnapSectionClose();   /* whatever the tests before left open */
@@ -5328,12 +5359,12 @@ static void hybsnapWindowWaitTests(void) {
     test_cond("window wait: a write to the bucket the thread is reading waits until the thread has read it",
               behind && p < h0 && hybsnap_yield.waits >= 1 && hybsnap_yield.wait_ns > 0);
 
-    /* An announced bucket 20 buckets (2 ms) on: the thread gives it up at its
-     * next bucket, reads up to it and stops. */
+    /* An announced bucket 8 buckets (about 2 ms) on: the thread gives it up
+     * at its next bucket, reads up to it and stops. */
     int64_t w0 = hybsnap_yield.waits, a0 = hybsnap_yield.waits_ahead, pb0 = hybsnap_yield.pullbacks;
     for (;;) {
-        p = hybsnapPosLoLoad() + 20;
-        if (p <= __atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST)) break;
+        p = hybsnapPosLoLoad() + 8;
+        if (p < __atomic_load_n(&hybsnap_claim, __ATOMIC_SEQ_CST)) break;
         usleep(200);
     }
     int inside = p < hybsnapPosHiOwn();
@@ -5344,12 +5375,12 @@ static void hybsnapWindowWaitTests(void) {
     test_cond("window wait: a write to an announced bucket further on gets it back within a bucket; the thread stops there, claiming nothing",
               inside && z == HYBSNAP_ZONE_AHEAD && hybsnap_yield.waits == w0 + 1 && hybsnap_yield.waits_ahead == a0 + 1 &&
               hybsnap_yield.pullbacks == pb0 && wait_ns < 1000000 && hybsnapPosHiOwn() == p && hybsnapPosLoLoad() == p &&
-              __atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST) == p - 1);
+              __atomic_load_n(&hybsnap_claim, __ATOMIC_SEQ_CST) == p);
 
-    /* A bucket beyond the claim (a batch and its lookahead: 48 buckets). */
+    /* A bucket beyond the claim (a bucket and its lookahead: 17 buckets). */
     hybsnapSectionClose();
     hybsnapSectionOpen();
-    uint64_t p2 = __atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST) + 200;
+    uint64_t p2 = __atomic_load_n(&hybsnap_claim, __ATOMIC_SEQ_CST) + 200;
     inside = p2 < hybsnapPosHiOwn();
     z = hybsnapWindowYield(sv, p2);
     for (int i = 0; i < 50000 && hybsnapPosLoLoad() < p2; i++) usleep(100);   /* it reads up to p2 */
@@ -5357,7 +5388,7 @@ static void hybsnapWindowWaitTests(void) {
     test_cond("window wait: a write to a bucket the thread has not announced pulls hi back to it, without a wait; the thread stops there",
               inside && z == HYBSNAP_ZONE_AHEAD && hybsnap_yield.pullbacks == pb0 + 1 && hybsnap_yield.waits == w0 + 1 &&
               hybsnapPosHiOwn() == p2 && hybsnapPosLoLoad() == p2 &&
-              __atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST) == p2 - 1);
+              __atomic_load_n(&hybsnap_claim, __ATOMIC_SEQ_CST) == p2);
 
     /* The thread sleeps a key's rdb-key-save-delay between two buckets: its
      * next bucket is inside the window and a write to it does not wait. */
@@ -5371,7 +5402,7 @@ static void hybsnapWindowWaitTests(void) {
     }
     hybsnapSectionOpen();
     uint64_t p3 = hybsnapPosLoLoad();
-    inside = p3 < hybsnapPosHiOwn() && __atomic_load_n(&hybsnap_cur, __ATOMIC_SEQ_CST) == p3 - 1;
+    inside = p3 < hybsnapPosHiOwn() && __atomic_load_n(&hybsnap_claim, __ATOMIC_SEQ_CST) == p3;
     z = hybsnapWindowYield(sv, p3);
     test_cond("window wait: a write to the next bucket of a thread stopped between two buckets does not wait for it",
               pauses >= 1 && inside && z == HYBSNAP_ZONE_AHEAD && hybsnap_yield.pullbacks == pb0 + 2 && hybsnap_yield.waits == w0 + 1 &&

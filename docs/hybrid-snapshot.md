@@ -23,7 +23,7 @@ The hybrid splits every key's **value** into one of two classes:
 
 | class | what | where it lives | who serializes it |
 |---|---|---|---|
-| HYBSNAP_NOFORK | every kvobj header; the keyspace and expires hash tables; single-allocation values up to `hybrid-snapshot-small-max-bytes` (default 4096): strings, listpack, intset, listpackEx | the hybrid arena, a jemalloc arena whose extents carry `MADV_DONTFORK`; the child never maps it | a scan thread in the parent, reading the live memory |
+| HYBSNAP_NOFORK | every kvobj header; the keyspace and expires hash tables; single-allocation values up to `hybrid-snapshot-nofork-max-bytes` (default 4096): strings, listpack, intset, listpackEx | the hybrid arena, a jemalloc arena whose extents carry `MADV_DONTFORK`; the child never maps it | a scan thread in the parent, reading the live memory |
 | HYBSNAP_FORK | multi-allocation encodings (hash table, skiplist, quicklist, stream), module types, template hashes, any eligible encoding above the cap, any key with module key metadata | the default arena, forkable | the fork child, from its copy-on-write snapshot, exactly as the classic save |
 
 Because headers and tables are in the arena, the child cannot walk the keyspace at all. It is a
@@ -33,7 +33,7 @@ child follows the value pointer into its own snapshot.
 
 The class boundary follows an existing one: Redis already switches a hash from a listpack to a
 hash table at a size threshold, and the listpack side is one allocation built to be copied. The
-cap is a knob (`hybrid-snapshot-small-max-bytes`); the encoding list is `hybsnapEncodingIsNoforkClass()`.
+cap is a knob (`hybrid-snapshot-nofork-max-bytes`); the encoding list is `hybsnapEncodingIsNoforkClass()`.
 
 **Placement.** The class is applied to the value allocation when a key is inserted (`kvobjSet`,
 `dbSetValue`), after an in-place growth of a string, and after an encoding conversion produced a
@@ -98,11 +98,11 @@ done.
  |---|--- hybrid arena (MADV_DONTFORK, the child never maps it) ---|------  |
  |   v   dict (rehash paused)     |                                |        |
  |  kv3 -> listpack \             v                                v        |
- |  kv4 -> str       > NOFORK -> DUMP -> BUFFER (64KB) --small pipe+-> out  |
+ |  kv4 -> str       > NOFORK -> DUMP -> BUFFER (64KB) -record pipe+-> out  |
  |  kv5 -> intset   /             |                                |        |
  |---|--- forkable (default) arena --------------------------------|------  |
  |   v                            v                                v        |
- |  kv6 -> hash, list, stream,  kvobj header copy -------big pipe--+-> DUMP |
+ |  kv6 -> hash, list, stream,  kvobj header copy ----header pipe--+-> DUMP |
  |         module types (FORK)                                     | -> out |
  +---|------------------------------- hi --------------------------|--------+
      |  AHEAD of hi: not read yet. The main thread emits the key   |
@@ -118,19 +118,19 @@ done.
  main thread                           scan thread                              child
  ───────────                           ───────────                              ─────
  emit-ahead: serialize a key           staging buffer (64 KB) ──┐
-   into mstage ──► mq ─────────────────► forwarded every W        │
+   into mstage ──► mailbox ────────────► forwarded every W        │
    (mutex, taken by the thread          buckets and per dict      ▼
-    every W buckets)                                      oq: small-channel queue ──► pipe A (BUFFER) ──► small-first loop
-                                                                                        shared page: bytes queued on oq
+    every W buckets)                                      rq: record-channel queue ──► pipe A (BUFFER) ──► record-first loop
+                                                                                        shared page: bytes queued on rq
  HYBSNAP_FORK key written ahead:                                                             (child reads it to choose)
-   header copy ──► mq ─────────────────► bq: big-channel queue ──► pipe B (KVOBJ, END, ABORT) ──► one big value at a time
-                                        one bound over oq + bq:
+   header copy ──► mailbox ────────────► hq: header queue      ──► pipe B (KVOBJ, END, ABORT) ──► one big value at a time
+                                        one bound over rq + hq:
                                         hybrid-snapshot-max-queued-bytes
                                         (the thread waits past it)
 ```
 
 Both pipes are written non-blockingly from the scan thread's queues, so a child busy inside one
-large value never stalls the scan. The main thread's queue `mq` is the only place the main thread
+large value never stalls the scan. The main thread's queue `mailbox` is the only place the main thread
 and the scan thread meet under a mutex, and the thread takes it only every `W` buckets and at the
 end of each dict.
 
@@ -152,22 +152,22 @@ end of each dict.
    - *Main thread.* Start the scan thread; register the completion notifier with the event loop.
      Serve commands: every keyspace write goes through the funnel (section 4).
    - *Scan thread.* Walk the save's table of dicts in scan order (section 4, the window). For each
-     dict: claim it, announce its layout position and read its table sizes, then announce batches
-     of 32 buckets (plus the prefetch lookahead) and read each with its child buckets, staying
+     dict: take it, announce its layout position and read its table sizes, then announce each
+     bucket (plus the prefetch lookahead) and read it with its child buckets, staying
      below `hi` (giving up announced buckets a write pulled `hi` back over) and skipping keys whose
      save epoch is the save's (emitted ahead, or created after
      the fork instant); publish `lo` behind each bucket. HYBSNAP_NOFORK keys are serialized into a
      64 KB staging buffer; HYBSNAP_FORK keys become KVOBJ messages. Every `W` buckets (default
      512) and at the end of each dict forward what the main thread queued.
-   - *Child.* Write the RDB header (or the AOF prologue). Then loop: take the small channel while
-     the parent reports at least 1 MB of small backlog, waiting up to 20 ms for it to reach the
+   - *Child.* Write the RDB header (or the AOF prologue). Then loop: take the record channel while
+     the parent reports at least 1 MB of record backlog, waiting up to 20 ms for it to reach the
      pipe; otherwise take one big value. Track `SELECTDB` / `RESIZEDB` / `SLOT_INFO` (or `SELECT`)
      per message.
 5. **Complete.**
    - *Main thread.* Complete dicts the thread published as SCANNED: resume layout changes, mark
      DONE, drop the reference. Abort at the retained limit (section 5).
    - *Scan thread.* When a dict is fully read publish SCANNED. When all are read, set `lo` and
-     `cur` past every position, wait once for an open write section to close (it may still be
+     `claim` past every position, wait once for an open write section to close (it may still be
      emitting), drain the queue a last time, send END with both channels' message counts.
    - *Child.* Finish when both counts are consumed: footer, fsync, rename (or the EOF mark on the
      sockets). Exit.
@@ -206,7 +206,7 @@ replica version loads a hybrid dump.
 1. The scan thread reads a fork-instant header or HYBSNAP_NOFORK value only while it is unchanged:
    every keyspace write to a bucket pending save goes through the funnel, which emits the key, or
    waits until the thread has read its bucket, before the dict changes.
-2. The thread reads buckets only below `hi` and after announcing them in `cur`; the main
+2. The thread reads buckets only below `hi` and after announcing them in `claim`; the main
    thread writes buckets only outside `[lo, hi)` and only inside a write section; a key's epoch is
    written only at or beyond `hi`, before `hi` is raised over it; inside a section `hi` only comes
    down (a lowering for a wait that ended behind is undone), and it is lifted only when the
@@ -225,7 +225,7 @@ replica version loads a hybrid dump.
 8. The main thread never waits for the child. It waits for the scan thread only when it writes a
    bucket the thread has announced and not yet read: until the thread's next bucket boundary, so
    for at most one bucket (seven keys and those of its child buckets, of at most
-   `hybrid-snapshot-small-max-bytes` each, headers of the larger ones), and never while the thread sleeps, waits at `hi` or waits for the child. The scan
+   `hybrid-snapshot-nofork-max-bytes` each, headers of the larger ones), and never while the thread sleeps, waits at `hi` or waits for the child. The scan
    thread waits for the main thread only inside a write section once it reaches `hi` (for at most
    the rest of that section) and once at the end, and for the child only at the queue bound,
    between two buckets.
@@ -244,8 +244,8 @@ the dict's state and the window (below):
 | position | condition | action |
 |---|---|---|
 | behind | dict SCANNED or DONE, or `p < lo` | write in place; nothing is pending save |
-| inside | `lo <= p < hi` | **yield** before touching the bucket: store `hi = p`, load `cur`. If the thread has not announced `p` (`cur < p`) it now stays below it: the bucket is ahead (a *pullback*). Else *wait*, spinning, until the thread has read the bucket (`lo > p`: behind, `hi` is restored) or has given it up at its next bucket boundary (`cur < p`: ahead) |
-| ahead | dict PENDING and not paused (wholly beyond `hi`), or `p >= hi` | if the key exists and its epoch is older than the save's, **emit it first**: serialize that key alone on the main thread (a HYBSNAP_NOFORK record into the staging area, a HYBSNAP_FORK key as a header copy) into `mq` and stamp it with the save's epoch; then write in place. The bucket's other keys stay for the thread; a key the write adds is newer than the fork instant (stamped at creation) |
+| inside | `lo <= p < hi` | **yield** before touching the bucket: store `hi = p`, load `claim`. If the thread has not announced `p` (`claim <= p`) it now stays below it: the bucket is ahead (a *pullback*). Else *wait*, spinning, until the thread has read the bucket (`lo > p`: behind, `hi` is restored) or has given it up at its next bucket boundary (`claim <= p`: ahead) |
+| ahead | dict PENDING and not paused (wholly beyond `hi`), or `p >= hi` | if the key exists and its epoch is older than the save's, **emit it first**: serialize that key alone on the main thread (a HYBSNAP_NOFORK record into the staging area, a HYBSNAP_FORK key as a header copy) into `mailbox` and stamp it with the save's epoch; then write in place. The bucket's other keys stay for the thread; a key the write adds is newer than the fork instant (stamped at creation) |
 
 **Save epochs.** Every save takes the next 32-bit epoch at its freeze. While the feature is on
 every kvobj carries a 4-byte epoch at the end of its allocation (`kvBits.has_epoch`; after the
@@ -266,26 +266,28 @@ keep the 4 bytes as they are.
 missing slots are gaps), a phase (0 the dict's layout, 1 table 0, 2 table 1) and the bucket index.
 The order is integer order. Three words carry the protocol:
 
-- `cur`, written by the thread (seq_cst): the last position it may read next. It announces a
-  batch here before reading it, and lowers it over buckets it gives up or when it is about to block.
+- `claim`, written by the thread (seq_cst): the end of what it may read next, exclusive like `hi`,
+  so the announced positions are `[lo, claim)`. It announces a bucket here before reading it,
+  together with the 16 buckets past it that its prefetch reads, and lowers it over buckets it
+  gives up or when it is about to block.
 - `lo`, written by the thread (release): every position below it is read.
 - `hi`, written only by the main thread: the thread does not read at or beyond it.
 
-The thread, per batch: store `cur`, load `hi` (seq_cst), wait while the batch's first position is
-at or above `hi`, read up to `min(batch end, hi)` (announcing no more than that), store `lo` after
-each bucket. Before each bucket it loads `hi` again: if a write pulled it back into the announced
-buckets, it lowers `cur` below `hi` and stops there. Whenever it blocks (at `hi`, at the queue
-bound, forwarding the main thread's queue, in a test's key delay) it first lowers `cur` to the
-last bucket it read, and it blocks only between two buckets: a write never waits for a thread that
+The thread, per bucket: store `claim`, load `hi` (seq_cst), wait while the bucket is at or above
+`hi`, read it, store `lo`. If a write pulled `hi` back into the announced buckets, the thread
+lowers `claim` to `hi`, so it announces no more than it may read, and stops at `hi`. There is
+no batch: a claim wider than the prefetch needs only adds writes that wait. Whenever it
+blocks (at `hi`, at the queue bound, forwarding the main thread's queue, in a test's key
+delay) it first lowers `claim` to `lo`, and it blocks only between two buckets: a write never waits for a thread that
 is not reading. The main thread:
 
 - **Outside sections** `hi` is unlimited. The main thread touches no frozen dict there, so an idle
   server, commands that do not touch the keyspace and the time between commands never slow the
   scan.
-- **Section open (the cap).** `H = advance(lo, W)`; store `hi = H` (seq_cst); load `cur` (seq_cst);
-  if `cur >= H`, set `hi = cur + 1` and pause the dict `cur` is in. Each side stores then loads, so
+- **Section open (the cap).** `H = advance(lo, W)`; store `hi = H` (seq_cst); load `claim` (seq_cst);
+  if `claim > H`, set `hi = claim` and pause the dict the claim ends in. Each side stores then loads, so
   either the main thread sees the thread's announcement, or the thread's next load of `hi` sees
-  `H`: after the cap the thread is at most on `cur`, and no later position it reaches can pass the
+  `H`: after the cap the thread is below `claim`, and no later position it reaches can pass the
   cap. The main thread does not wait here.
 - **Inside a section `hi` does not rise.** A write inside the window lowers it (the yield above);
   nothing raises it past a value it held. A command keeps writing
@@ -295,7 +297,7 @@ is not reading. The main thread:
   those buckets stay out of the thread's reach until the event loop
   is about to sleep, where nothing of a command is left. The thread reads at most `W` buckets
   (default 512, about 2,300 keys) per section and then waits; every write beyond them is emitted ahead.
-  A larger window or batch only adds writes that wait (`utils/snap-bench/RESULTS.md`, run 169).
+  A larger window only adds writes that wait.
 - **Section close.** Set `hi` unlimited. A command that lets the event loop run while it executes (a busy script, `RM_Yield`)
   does not close the section, and dict completions wait for it to return.
 
@@ -309,10 +311,10 @@ the layout of its 64th dict.
 
 - A bucket below `lo` is read: the thread never returns to it.
 - A bucket in `[lo, hi)` may be being read: the main thread does not write it. It stores `hi = p`
-  and then loads `cur`; the thread stores `cur` and then loads `hi`, before a batch and before each
+  and then loads `claim`; the thread stores `claim` and then loads `hi`, before each
   bucket. Each side stores then loads (seq_cst), so either the main thread sees `p` announced and
   waits, or the thread's next load of `hi` sees `p` and the thread stops below it. A wait ends
-  when `lo` passes `p` or `cur` drops below it, and the thread does one of the two at its next
+  when `lo` passes `p` or `claim` drops to it or below, and the thread does one of the two at its next
   bucket boundary. A stale `lo` only sends a write through the yield that did not need it.
 - A bucket at or beyond `hi` cannot be reached until the main thread raises `hi`, which it does
   only after the stamps it wrote there (the release store of `hi` orders them; the thread reads a
@@ -323,7 +325,7 @@ the layout of its 64th dict.
   and reads its other keys once `hi` passes it, which is why `hi` must not pass it earlier.
 - Links the funnel hands out point into a bucket behind the thread, or into a bucket at or
   beyond `hi`, which stays there until the section closes.
-- A dict claimed by the thread while `hi` was unlimited is paused at the next section's cap (it
+- A dict taken by the thread while `hi` was unlimited is paused at the next section's cap (it
   finds the thread there), by `advance` (it enters the dict), or by the guard (an access to a
   SCANNING dict pauses it); the main thread touched no frozen dict in between.
 - In-place writes outside the funnel: the LRU/LFU touch in `lookupKey` is skipped while a child
@@ -336,7 +338,7 @@ the layout of its 64th dict.
   owns, so the main thread's join does not wait for a poll timeout.
 - **Module threads** holding the GIL open and close sections exactly as the main thread does;
   the GIL serializes them with it.
-- **The end**: the thread stores `lo` and `cur` past every position (seq_cst) and waits once for an
+- **The end**: the thread stores `lo` and `claim` past every position (seq_cst) and waits once for an
   open section to close, since a section open before that may still be emitting. A section opened
   after sees every bucket behind the thread.
 
@@ -386,12 +388,12 @@ What a hybrid save holds beyond the dataset, and what bounds it:
 |---|---|---|
 | copy-on-write on HYBSNAP_FORK values written during the save | child, kernel | the forkable memory: `allocator_active` minus `allocator_active_hybrid_arena`, reached only if every forkable page is written |
 | child page tables | child | proportional to the forkable range; sets the fork stall |
-| emit-ahead records queued by the main thread (`mq`) | parent | forwarded within the thread's next `W` buckets, at the end of its dict, and about once a millisecond while it waits at `hi`; the retained limit |
-| the scan thread's queues to the child (`oq` + `bq`) | parent | `hybrid-snapshot-max-queued-bytes` (default 100 MB): past it the thread waits for the child, never aborts. It waits at its next bucket boundary, so the queues may pass the bound by the output of one bucket (`hybrid_snapshot_save_scan_queue_over_max`) |
+| emit-ahead records queued by the main thread (`mailbox`) | parent | forwarded within the thread's next `W` buckets, at the end of its dict, and about once a millisecond while it waits at `hi`; the retained limit |
+| the scan thread's queues to the child (`rq` + `hq`) | parent | `hybrid-snapshot-max-queued-bytes` (default 100 MB): past it the thread waits for the child, never aborts. It waits at its next bucket boundary, so the queues may pass the bound by the output of one bucket (`hybrid_snapshot_save_scan_queue_over_max`) |
 | the save's tables | parent | a pointer per dict slot of each frozen store, 8 bytes per frozen dict (the completion ring), the layout state of each paused dict |
 | save epochs | parent, permanent | 4 bytes at the end of every kvobj created while the feature is on; a jemalloc size class step only when the 4 bytes cross one |
 
-The **retained limit**, `hybrid-snapshot-max-retained-bytes` (default 256 MB, 0 unlimited), covers the
+The **retained limit**, `hybrid-snapshot-max-retained-bytes` (default 64 MB, 0 unlimited), covers the
 bytes the main thread retains for the child: the records it has queued and the thread has not yet
 handed to its own queues, and the buffer it is filling. `hybsnapSaveCron` aborts the hybrid save when it is exceeded (`hybrid_snapshot_retained_limit_aborts`).
 A save to a file (RDB or AOF base) is not reported as failed: the same save runs once more as the
@@ -404,7 +406,7 @@ excluded from the eviction
 calculation, like the replication buffers, so a save never causes evictions by itself: that memory
 is what the classic child would hold in its own process.
 
-The small channel policy keeps the queue small in practice: the child drains the small backlog
+The record channel policy keeps the queue small in practice: the child drains the record backlog
 before each big value, so the queue peaks at about one big value's worth of scan output. A single
 value longer than `bound / scan rate` parks the thread for the remainder of that value.
 
@@ -555,8 +557,8 @@ the single-child rule applies as for any fork.
 | config | default | meaning |
 |---|---|---|
 | `hybrid-snapshot` | no | the switch; on at startup only; off also at runtime (refused while a child or save runs), then off until restart |
-| `hybrid-snapshot-small-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values, at most 64 KB, compared with the value's own bytes (string length, listpack or intset bytes; not the allocation's size); affects values placed from then on |
-| `hybrid-snapshot-max-retained-bytes` | 256mb | the retained limit over the bytes the main thread has queued for the child; 0 unlimited |
+| `hybrid-snapshot-nofork-max-bytes` | 4096 | the HYBSNAP_NOFORK size cap for single-allocation values, at most 64 KB, compared with the value's own bytes (string length, listpack or intset bytes; not the allocation's size); affects values placed from then on |
+| `hybrid-snapshot-max-retained-bytes` | 64mb | the retained limit over the bytes the main thread has queued for the child; 0 unlimited |
 | `hybrid-snapshot-max-queued-bytes` | 100mb | the bound over the scan thread's two queues (passed by at most one bucket's output); 0 unbounded |
 
 **INFO memory**
@@ -612,7 +614,6 @@ status fields are the classic ones.
 **DEBUG**: `HYBRID-SNAPSHOT STATS` (above), `HYBRID-SNAPSHOT PLACEMENT [dbid]` (placement statistics of the keyspace, arena versus class),
 `HYBRID-SNAPSHOT DRIFT [dbid]` (up to 50 keys whose placement disagrees with their class),
 `HYBRID-SNAPSHOT WINDOW-BUCKETS [n]` (get or set the window size `W`, buckets per write section; tests),
-`HYBRID-SNAPSHOT SCAN-BATCH [n]` (get or set the number of buckets the scan thread announces at a time; benchmarks),
 `HYBRID-SNAPSHOT ARENA-LIMIT bytes` (the arena takes no new address space past `bytes` of its range; tests of a full arena).
 
 **Log lines** worth knowing: `Hybrid background saving started by pid ... (scan thread streams to
@@ -667,6 +668,6 @@ MADV_DONTFORK`, `Hybrid snapshot: the hybrid arena is full (...)`.
   `hybrid-snapshot-max-retained-bytes`, the limit over the main thread's queue, past which the
   hybrid save is aborted; the **queue bound**, `hybrid-snapshot-max-queued-bytes`, only makes the
   scan thread wait.
-- **small channel** / **big channel**: the two pipes to the child; BUFFER messages on the first,
-  KVOBJ, END and ABORT on the second. "Small" names the channel, not the class: a BUFFER may carry
-  HYBSNAP_FORK headers the main thread emitted inline.
+- **record channel** / **header channel**: the two pipes to the child; BUFFER messages on the first,
+  KVOBJ, END and ABORT on the second. A BUFFER carries serialized HYBSNAP_NOFORK records, a KVOBJ the header copy of
+  one HYBSNAP_FORK key.

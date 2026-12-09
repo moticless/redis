@@ -229,7 +229,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set aborts [expr {[s hybrid_snapshot_retained_limit_aborts] - $aborts0}]
         set saves [expr {[s hybrid_snapshot_saves] - $saves0}]
         r config set auto-aof-rewrite-percentage 0
-        r config set hybrid-snapshot-max-retained-bytes 256mb
+        r config set hybrid-snapshot-max-retained-bytes 64mb
         r config set rdb-key-save-delay 0
         rv_wait_done
         puts "B3: in 5 s of writes: $saves hybrid rewrites started, $aborts aborted at the retained limit"
@@ -274,7 +274,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
     # only grows, and it counts toward hybrid-snapshot-max-retained-bytes. The
     # hybrid save then aborts at the retained limit; the same save must run again
     # as the classic child, not be reported as failed. A stopped child stands in for a child inside a multi-GB value; the
-    # two limits are scaled down (1 MB and 4 MB for 100 MB and 256 MB).
+    # two limits are scaled down (1 MB and 4 MB for 100 MB and 64 MB).
     test {B4: writes while the child is busy inside one value do not fail the save: a classic save replaces it} {
         r flushall
         r config set rdbcompression no
@@ -320,7 +320,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set fallbacks [expr {[s hybrid_snapshot_retained_limit_fallbacks] - $fallbacks0}]
         set status [s rdb_last_bgsave_status]
         r config set hybrid-snapshot-max-queued-bytes 100mb
-        r config set hybrid-snapshot-max-retained-bytes 256mb
+        r config set hybrid-snapshot-max-retained-bytes 64mb
         r config set rdbcompression yes
         puts "B4: queue filled $filled ($queued0 bytes); after $written writes ($refused refused): queued $queued1, [expr {$main1 - $main0}] keys emitted by the main thread, save running $running; retained limit aborts $aborts, classic fallbacks $fallbacks, rdb_last_bgsave_status $status"
         assert_equal 1 $filled
@@ -356,7 +356,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set status [s rdb_last_bgsave_status]
         set peak [s hybrid_snapshot_last_save_retained_peak]
         set aborts [expr {[s hybrid_snapshot_retained_limit_aborts] - $aborts0}]
-        r config set hybrid-snapshot-max-retained-bytes 256mb
+        r config set hybrid-snapshot-max-retained-bytes 64mb
         puts "long script: $emitted keys emitted by the main thread, retained peak $peak (as seen by serverCron), mark 16mb; aborts $aborts, rdb_last_bgsave_status $status"
         if {$running} { assert {$emitted > 300000} }
         assert_equal 0 $aborts

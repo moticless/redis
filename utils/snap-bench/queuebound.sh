@@ -3,7 +3,7 @@
 # The scan thread's queue bound at work: hybrid-snapshot-max-queued-bytes is 1 MB and the child is stopped 300 ms out of
 # every 400 ms of each save (STOP=0: never), while SETs go on. One line per save in <outdir>/qb-<name>.txt: the thread's
 # stops between buckets and the most the queue was past the bound at one. <nbig> strings of 8 MB are added
-# to the <keys> strings of <valsize> bytes (the thread serializes them only in a build where hybrid-snapshot-small-max-bytes can be raised past 64 KB).
+# to the <keys> strings of <valsize> bytes (the thread serializes them only in a build where hybrid-snapshot-nofork-max-bytes can be raised past 64 KB).
 T=$1; S=$2; NAME=$3; KEYS=$4; VAL=$5; SAVES=$6; NBIG=$7; shift 7
 SRV=$T/src/redis-server; C="$T/src/redis-cli -p 36100"; B=$T/src/redis-benchmark
 D=$S/qb-$NAME; mkdir -p $D; rm -f $D/*; OUT=$S/qb-$NAME.txt; : > $OUT

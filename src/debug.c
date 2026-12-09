@@ -630,8 +630,6 @@ void debugCommand(client *c) {
 "    Hybrid snapshot: list up to 50 keys whose value placement disagrees with its class.",
 "HYBRID-SNAPSHOT WINDOW-BUCKETS [<n>]",
 "    Hybrid snapshot: get or set the number of buckets per scan-thread window.",
-"HYBRID-SNAPSHOT SCAN-BATCH [<n>]",
-"    Hybrid snapshot: get or set the number of buckets the scan thread announces at a time.",
 "HYBRID-SNAPSHOT ARENA-LIMIT <bytes>",
 "    Hybrid snapshot test aid: the hybrid arena takes no new address space past <bytes> of its range.",
 "HYBRID-SNAPSHOT STATS",
@@ -871,7 +869,7 @@ NULL
         server.cluster_drop_packet_filter = packet_type;
         addReply(c,shared.ok);
     } else if (hybsnapDebugCommand(c)) {
-        /* HYBRID-SNAPSHOT PLACEMENT | DRIFT | WINDOW-BUCKETS | SCAN-BATCH | ARENA-LIMIT | STATS: replied by hybrid_snapshot.c */
+        /* HYBRID-SNAPSHOT PLACEMENT | DRIFT | WINDOW-BUCKETS | ARENA-LIMIT | STATS: replied by hybrid_snapshot.c */
     } else if (!strcasecmp(c->argv[1]->ptr,"object") && c->argc == 3) {
         kvobj *kv;
         char *strenc;
