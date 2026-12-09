@@ -6,7 +6,7 @@ title: >-
 status: In Progress
 assignee: []
 created_date: '2026-12-07 17:16'
-updated_date: '2026-12-08 12:55'
+updated_date: '2026-12-08 15:25'
 labels:
   - upstream-merge
   - dict
@@ -82,4 +82,6 @@ Still open: AC 7 (window and batch defaults from a benchmark on the new base). T
 Run 169 parts B1, C, D (2026-12-08, RESULTS.md 'Run 169'). B1, one core (server, threads and child on vCPU 0, 3 reps): hybrid save time 0.91-1.03 of stock and 0.59-0.72 of Valkey forkless; stock and hybrid hold the write rate, Valkey 87-88% on mixed; hybrid write p99 on mixed 4.8/5.3 ms vs 3.0/3.6 stock (window waits go through the scheduler: 1-7 ms each, 5-14 per save); one unexplained 125 ms pause in one hybrid row (re-run queued). C: wverify.sh at window 512, batch 32: 8/8 standalone and 4/4 cluster dumps EQUAL. D, plain commands with no save (cmdbench, 5 reps): reads equal to stock; feature off: writes +0.3% to +2.2% instructions; feature on: SET of a 100 B value +13.3% instructions, +20.8% cycles, -17% throughput at pipeline 200 (-3.9% at pipeline 1). Profile: the cost is the copy of the parsed value into the arena plus a cold je_malloc_usable_size lookup on the arena allocation path (351 of 508 extra cycles per request). Follow-up prototype: TASK-1.70.
 
 2026-12-08, Run 170 part Q (RESULTS.md, run170-queue-*.csv, queue170.sh): follow-up to part B1's 104 MB on an idle mixed1m save. hybrid-snapshot-max-queued-bytes at 100 (default), 48, 16, 4 MB on 8 vCPUs and 100 vs 16 MB on one vCPU, idle and 50k writes/s, 2 reps, all 24 rows ok, build = the instance's hybrid tree without TASK-1.71. Idle, 8 vCPUs: extra memory is the bound (87-98 / 48 / 17 / 6 MB); 48 MB costs no save time, 16 and 4 MB add 7-10 s. 50k writes/s, 8 vCPUs: every step down is worse (save 22-23 s at 100 MB to 37 s at 4 MB, extra memory 1.40-1.45 to 1.68 GB, all copy-on-write growing with the save's length, main CPU 10 to 14-15 s); write p99 and worst write unchanged. One vCPU: 16 MB costs nothing measurable (idle 24 MB against ~100 MB at the same save time; at 50k save time and memory overlap, write p99 4.2-4.3 against 5.2-5.3 ms). No default changed; the owner has not decided on one.
+
+2026-12-08, Run 173 (RESULTS.md, run173-stress.txt, not committed yet): owner asked whether the scan should work at bucket resolution instead of a batch. Max-rate stress at window 512 and batches 32 / 8 / 1 (announced range 48 / 24 / 17 buckets with the 16-bucket prefetch lookahead): waits per save 54 / 34 / 28 on 64 B values and 107 / 68 / 57 on 4000 B; time spent waiting per save 1.9 to 1.0 ms on 4000 B; throughput, SET percentiles up to p99.99 and the thread's stalls unchanged. Not measured: the scan thread's cost at batch 1 on a 4 GB save, one core, the dump at batch 1. True single-bucket resolution would need the prefetch lookahead out of the announcement (the prefetch would then read buckets the main thread may be writing). Default not changed; owner's decision.
 <!-- SECTION:NOTES:END -->

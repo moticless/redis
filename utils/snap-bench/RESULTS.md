@@ -3710,3 +3710,36 @@ nine tests, 3 repetitions, medians (`run170-all.csv`, the stage that also ran Ru
   happened to take, not the change. Cycles overlap (`hget_big` 2316 to 2358 after against 2339
   to 2393 before). What picks the level was not looked into; it is there in stock too, so it
   is not the feature's.
+
+## Run 173 (2026-12-08): a scan batch under 32 (8 and 1 bucket), max-rate stress, c7i.4xlarge
+
+- **Why:** Run 169 part A left "a batch under 32" unmeasured. The question: should the thread
+  announce one bucket at a time instead of a batch? A write waits only when its bucket is in the
+  announced range, which is the batch plus the 16 buckets of prefetch lookahead: 48 buckets at
+  batch 32, 24 at 8, 17 at 1.
+- **Method:** `stress169.sh run173-stress.txt 512:32 512:8 512:1`: as Run 169 A4 (max-rate SETs
+  at pipeline 16 during back-to-back saves, 1M keys of 64 B and 500k keys of 4000 B), each pair
+  run twice, once in each order. Build: the instance's *hybrid* tree (`DEBUG HYBRID-SNAPSHOT
+  SCAN-BATCH`). File: `run173-stress.txt`.
+
+| dataset | window | batch | runs | saves ok | SETs/s k | pullbacks/save | waits/save | waits per M SETs | wait mean us | wait total ms/save | wait max us | waits 0.1-1 ms | waits >=1 ms | thread stalls/save | stall ms/save | SET p99 / p99.9 / p99.99 us |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1M keys x 64 B | 512 | 1 | 2 | 80/80 | 746 | 634 | 28 | 51 | 1.8 | 0.1 | 58 | 0 | 0 | 184 | 34 | 2 / 6 / 13-16 |
+| 1M keys x 64 B | 512 | 8 | 2 | 80/80 | 745 | 610 | 34 | 64 | 1.9 | 0.1 | 83 | 0 | 0 | 179 | 32 | 2 / 6 / 13-15 |
+| 1M keys x 64 B | 512 | 32 | 2 | 80/80 | 741 | 587 | 54 | 98 | 1.8 | 0.1 | 125 | 1 | 0 | 179 | 34 | 2 / 6 / 13-14 |
+| 500k keys x 4000 B | 512 | 1 | 2 | 60/60 | 227 | 1489 | 57 | 111 | 17.9 | 1.0 | 414 | 76 | 0 | 71 | 22 | 11 / 24 / 68 |
+| 500k keys x 4000 B | 512 | 8 | 2 | 60/60 | 228 | 1473 | 68 | 130 | 18.9 | 1.3 | 466 | 101 | 0 | 67 | 22 | 11-12 / 23-24 / 69 |
+| 500k keys x 4000 B | 512 | 32 | 2 | 60/60 | 228 | 1441 | 107 | 206 | 17.8 | 1.9 | 381 | 139 | 0 | 69 | 22 | 11-12 / 23 / 68 |
+
+- **Waits fall by about half from batch 32 to batch 1,** not to the 35% the announced range
+  would give: 54 to 28 per save on 64 B values, 107 to 57 on 4000 B. The time writers spend
+  waiting per save goes from 1.9 to 1.0 ms on 4000 B values and stays at 0.1 ms on 64 B.
+- **Nothing a client sees moves:** throughput (741k to 746k and 227k to 228k SETs/s) and the SET
+  percentiles up to p99.99 are the same at the three batches; the thread's stalls at `hi` too
+  (179 to 184 and 67 to 71 per save).
+
+**Not measured:** the scan thread's own cost at batch 1 (one full-barrier store per bucket
+instead of one per 32; these saves last under a second and are reported in whole seconds), so
+no 4 GB save cell; one core, where a wait costs 1 to 7 ms (Run 169 part B1); the dump at batch
+1 (`wverify.sh`); the unit tests, which assume the announced range of the default batch.
+

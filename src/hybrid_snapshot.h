@@ -42,9 +42,34 @@
  * A WRITE INSIDE THE WINDOW
  * -------------------------
  * Here p is the position of the bucket a command writes. A position is one
- * integer that packs the dict's ordinal in the scan order, the table (0, or 1
+ * uint64_t that packs the dict's ordinal in the scan order, the table (0, or 1
  * while rehashing) and the bucket index, so integer order is scan order (lo,
  * hi and cur are positions too).
+ *
+ * Two ranges start at lo. The window is the limit the main thread sets: when
+ * a write section opens, hi is W buckets past lo, and it does not rise until
+ * the section closes (in beforeSleep()). The batch is the part of the window
+ * the thread has claimed: before it reads, it announces in cur the last
+ * bucket of its next batch and of the buckets it prefetches past it (B
+ * buckets in all).
+ *
+ *     scan order -->
+ *            lo             cur                         hi
+ *      saved |   announced   |   in window, unclaimed   |  out of the thread's
+ *            |<--- <= B ---->|                          |  reach, this section
+ *            |<----------------------- W -------------->|
+ *
+ *     p < lo           behind: saved already. main thread can modify safely.
+ *     lo <= p <= cur   announced: the main thread waits, at most one bucket.
+ *     cur < p < hi     not announced: the main thread lowers hi to p, no wait.
+ *     p >= hi          ahead already: no shared word is written.
+ *
+ * So W decides how many writes need the thread at all, and B how many of
+ * those wait; a wait is for one bucket whatever the two sizes are. Defaults:
+ * W = 512 (HYBSNAP_WINDOW_BUCKETS_DEFAULT), B = 32 + 16 (HYBSNAP_SCAN_BATCH +
+ * HYBSNAP_SCAN_LOOKAHEAD). The claim never passes hi (cur is lowered to
+ * hi - 1), and a window that opens never cuts the claim (hi is at least
+ * cur + 1).
  *
  * The two threads meet on three atomic words, without a lock. lo tells what
  * the thread has finished, not what it is on: lo == p holds both while the
