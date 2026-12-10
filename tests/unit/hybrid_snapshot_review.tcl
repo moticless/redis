@@ -237,6 +237,47 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
     } {} {needs:debug}
 }
 
+start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot yes save "" appendonly yes auto-aof-rewrite-percentage 0 hz 1 dynamic-hz no}} {
+    # The classic fallback is for a child the cron reaped. AOF turned off
+    # between the abort and the next cron tick (hz 1) reaps the child itself:
+    # a classic rewrite used to start with AOF off.
+    test {AOF turned off right after a retained limit abort: no classic rewrite replaces the aborted one} {
+        wait_for_condition 100 50 {[s aof_rewrite_in_progress] == 0} else { fail "initial rewrite did not finish" }
+        r debug populate 3000 filler 60
+        r config set hybrid-snapshot-max-retained-bytes 8192
+        r config set rdb-key-save-delay 2000
+        set aborts0 [s hybrid_snapshot_retained_limit_aborts]
+        set fallbacks0 [s hybrid_snapshot_retained_limit_fallbacks]
+        set rewrites0 [s aof_rewrites]
+        r bgrewriteaof
+        rv_wait_started
+        set rd [redis_deferring_client]
+        for {set i 0} {$i < 3000} {incr i} { $rd set filler:$i [string repeat g 60] }
+        wait_for_condition 2000 10 {[s hybrid_snapshot_retained_limit_aborts] > $aborts0} else { fail "no retained limit abort" }
+        # In one step: is the aborted child still there, and AOF off.
+        r multi
+        r info
+        r config set appendonly no
+        set info [lindex [r exec] 0]
+        set in_window [expr {[getInfoProperty $info aof_rewrite_in_progress] == 1 &&
+                             [getInfoProperty $info hybrid_snapshot_retained_limit_fallbacks] == $fallbacks0}]
+        r config set rdb-key-save-delay 0
+        for {set i 0} {$i < 3000} {incr i} { $rd read }
+        $rd close
+        if {$in_window} {
+            for {set i 0} {$i < 40} {incr i} {   ;# two cron ticks
+                assert_equal 0 [s aof_rewrite_in_progress]
+                after 50
+            }
+            assert_equal $fallbacks0 [s hybrid_snapshot_retained_limit_fallbacks]
+            assert_equal 1 [expr {[s aof_rewrites] - $rewrites0}]
+        } else {
+            puts "the cron reaped the aborted child before AOF was turned off: not checked"
+        }
+        assert_equal 0 [s aof_enabled]
+    } {} {needs:debug}
+}
+
 start_server {tags {"snapshot review modules external:skip"} overrides {hybrid-snapshot yes save ""}} {
     # B7: HEXPIRE converts a listpack hash to LISTPACK_EX through
     # listpackExCreate(), which allocates in the arena, with no placement call

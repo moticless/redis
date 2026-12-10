@@ -3822,9 +3822,11 @@ void hybsnapOnChildEnd(int exitcode, int bysignal) {
      * complete every remaining slot. Harmless after a clean finish. */
     if (!(!bysignal && exitcode == 0) || !hybsnapScanIsFinished(sv))
         hybsnapScanAbort(sv);
-    if (sv->failed && !hybsnapToSockets(sv) && !(!bysignal && exitcode == 0)) {
+    if (sv->failed && !hybsnapToSockets(sv) && bysignal == SIGUSR1) {
         /* (A child that had finished cleanly when the mark was acted on left a
-         * complete file: the done handler reports it, nothing to replace.)
+         * complete file: the done handler reports it, nothing to replace. A
+         * child killAppendOnlyChild() reaped is not replaced either: its caller
+         * turned AOF off or starts its own rewrite.)
          * Our own defined failure (retained limit): the child was ended with the
          * whitelisted SIGUSR1, which the done handlers do not count as a
          * failure. Neither do we: the save runs again as the classic child
