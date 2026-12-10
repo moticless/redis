@@ -62,7 +62,7 @@ typedef enum hybsnapDictState {
 #define HYBSNAP_SCAN_DEC_DIDX(v) ((int)((v) & 0xffffffffu))
 
 /* Messages to the child and the staging buffers. */
-#define HYBSNAP_MSG_BUFFER 1     /* pre-encoded records of one (db, slot) */
+#define HYBSNAP_MSG_BUFFER 1     /* pre-encoded records of one db (of one slot in a slot snapshot) */
 #define HYBSNAP_MSG_KVOBJ  2     /* whole kvobj allocation copy of a HYBSNAP_FORK key */
 #define HYBSNAP_MSG_END    3     /* header channel: robj_off = KVOBJ messages sent, src_addr = record-channel messages sent */
 #define HYBSNAP_MSG_ABORT  4
@@ -284,7 +284,7 @@ struct hybsnapSave {
      * writing a bucket the thread had not reached waits in the mailbox, the
      * one hand-off between the two threads. mailbox_lock guards mailbox
      * (ready messages of both kinds) and mstage (the partial BUFFER of one
-     * (db, slot)); the scan thread takes both at every window boundary and
+     * db); the scan thread takes both at every window boundary and
      * forwards each message to rq or hq. */
     pthread_mutex_t mailbox_lock;
     list *mailbox;                      /* complete messages: sds, header followed by payload, as on the pipe */
@@ -2338,7 +2338,7 @@ static void hybsnapSaveEmitKey(hybsnapSave *sv, int s, int didx, kvobj *kv) {
             serverPanic("Hybrid snapshot: failed to serialize a key on the main thread");
         sv->mscratch = r.io.buffer.ptr;
         pthread_mutex_lock(&sv->mailbox_lock);
-        if (sv->mstage_dbid != s || sv->mstage_slot != didx) {
+        if (sv->mstage_dbid != s || (sv->slots_form && sv->mstage_slot != didx)) {
             hybsnapSaveMainStageFlushLocked(sv);
             sv->mstage_dbid = s;
             sv->mstage_slot = didx;
@@ -2879,7 +2879,9 @@ static void hybsnapStageFlush(hybsnapSave *sv) {
 
 /* Scan thread: one fork-instant key. Read-only on the keyspace. */
 static void hybsnapSaveDispatch(hybsnapSave *sv, int s, int didx, kvobj *kv) {
-    if (sv->stage_dbid != s || sv->stage_slot != didx) {
+    /* A BUFFER holds one db. Only the slot snapshot form needs one slot per
+     * BUFFER (its slot info goes before the slot's first record). */
+    if (sv->stage_dbid != s || (sv->slots_form && sv->stage_slot != didx)) {
         hybsnapStageFlush(sv);
         sv->stage_dbid = s;
         sv->stage_slot = didx;

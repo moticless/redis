@@ -223,7 +223,8 @@
  *
  *   pipe    queue  message  payload                       the child
  *   record  rq     BUFFER   ~64 KB of serialized NOFORK   writes it as is
- *                           records of one (db, slot)
+ *                           records of one db (of one
+ *                           slot in a slot snapshot)
  *   header  hq     KVOBJ    a header copy of one FORK key serializes the value
  *                                                         from its own memory
  *                  END      message counts of both pipes  finishes once it
