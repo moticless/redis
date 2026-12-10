@@ -248,9 +248,9 @@
  *            bound it is taken only as fast as the child drains.
  *   mailbox  The main thread never waits for the child, so the mailbox grows
  *            by what it emits beyond that. Limit:
- *            hybrid-snapshot-max-retained-bytes (64 MB), checked at the end
- *            of every event loop iteration. Past it the save is aborted; a
- *            save to a file then runs once more as the classic child, a
+ *            hybrid-snapshot-max-retained-bytes (256 MB), checked at the
+ *            end of every event loop iteration. Past it the save is aborted;
+ *            a save to a file then runs once more as the classic child, a
  *            transfer to sockets fails.
  * So a slow child costs memory up to the two limits, then the save, and
  * never a wait on the main thread.

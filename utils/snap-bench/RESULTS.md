@@ -4243,3 +4243,13 @@ sets, sorted sets and lists; a cap for listpacks apart from the one for strings 
 such config: these datasets have no string above 4 KB, so the 64 KB cap moves only the
 hashes); a listpack that grows past the cap in place (it stays in the arena, while one loaded
 above the cap is outside); one core; a slow disk.
+
+## Default change (2026-12-10): `hybrid-snapshot-max-retained-bytes` 64 MB to 256 MB
+
+On Runs 176 and 177. With the dump on a 150 MB/s disk and 4000 B values at 100k to 160k
+writes/s, the 64 MB limit aborted 32 of 48 hybrid saves and the 256 MB limit 0 of 18 (retained
+peak 59 to 74 MB). An aborted save gave its dump after 8.5 s instead of 5.2 s and held 360 to
+480 MB of extra memory instead of about 135 MB. The 64 MB default (TASK-1.74) rested on runs
+with a fast output, where the peak stayed under 12 MB.
+
+**Not measured:** limits between 64 and 256 MB, larger datasets, slower disks.

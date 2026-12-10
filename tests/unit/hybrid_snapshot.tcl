@@ -1430,7 +1430,7 @@ start_server {tags {"snapshot harness external:skip"} overrides {hybrid-snapshot
             # restore before asserting: a failed assertion must not leave the
             # tiny mark and the delay behind for the next tests
             r config set latency-monitor-threshold 0
-            r config set hybrid-snapshot-max-retained-bytes 64mb
+            r config set hybrid-snapshot-max-retained-bytes 256mb
             r config set rdb-key-save-delay 0
             assert_equal 1 $aborted
             # the same save runs again as the classic child and is the one reported
