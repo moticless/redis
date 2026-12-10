@@ -2238,6 +2238,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
      * pointer. Not reached when re-entered from processEventsWhileBlocked()
      * (the early return above): a command is still running then. */
     hybsnapSectionClose();
+    hybsnapSaveRetainedCheck();
     if (moduleCount()) moduleReleaseGIL();
     /********************* WARNING ********************
      * Do NOT add anything below moduleReleaseGIL !!! *

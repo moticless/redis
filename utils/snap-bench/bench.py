@@ -69,6 +69,14 @@ DATASETS = {
         ("s:",    800_000, "string", {"size": 50},                    "overwrite", 50),
         ("lh:",    20_000, "hash",   {"fields": 120, "size": 64},     "overwrite", 64),
     ],
+    # Run 176 (a child slower than the writes): 4000 B strings, 0.8 GB at scale 1.0, in four classes so that
+    # four snapload processes carry the writes
+    "str4k": [
+        ("a:",     50_000, "string", {"size": 4000},                  "overwrite", 4000),
+        ("b:",     50_000, "string", {"size": 4000},                  "overwrite", 4000),
+        ("c:",     50_000, "string", {"size": 4000},                  "overwrite", 4000),
+        ("d:",     50_000, "string", {"size": 4000},                  "overwrite", 4000),
+    ],
     # same data, but the traffic inserts new fields/members (random names) into the big items
     "big-grow": [
         ("bh:",        22, "hash",   {"fields": 100_000, "size": 64}, "grow",      24),
@@ -422,7 +430,7 @@ def run_cell(a, dataset, rate, est_save):
            "hybrid": int(r.config_get("hybrid-snapshot").get("hybrid-snapshot", "no") == "yes") if "hybrid-snapshot" in str(r.config_get("hybrid-snapshot")) else 0}
     row["mode"] = save_mode(r)
     r.execute_command("LATENCY", "RESET")
-    secs = int(a.warm + est_save * (3.0 if (a.sync_bin or a.asm_bin) else 1.6) + 8)
+    secs = int(a.warm + est_save * (3.0 if (a.sync_bin or a.asm_bin) else a.load_factor) + 8)
     procs, outs = [], {}
     if rate > 0:
         weights = class_weights(r, classes); tot = sum(weights)
@@ -478,7 +486,16 @@ def run_cell(a, dataset, rate, est_save):
         if m["cow_bytes"] is not None: sync["asm_cow_mb"] = m["cow_bytes"] // 2**20
         time.sleep(0.8)
     else:
-        t0 = time.time(); r.bgsave(); t1 = wait_save(r); time.sleep(0.8)
+        p0 = pinfo(r); ab0 = p0.get("hybrid_snapshot_retained_limit_aborts", 0) or 0; fb0 = p0.get("hybrid_snapshot_retained_limit_fallbacks", 0) or 0
+        t0 = time.time(); r.bgsave(); t1 = wait_save(r)
+        # A hybrid save aborted at the retained limit is replaced by a classic one, which serverCron starts:
+        # the cell ends with that one. abort_sec is when the hybrid save was given up, save_sec covers both.
+        if (pinfo(r).get("hybrid_snapshot_retained_limit_aborts", 0) or 0) > ab0:
+            row["limit_aborted"] = 1; row["abort_sec"] = round(t1 - t0, 2); seen = dict(LIVE_SEEN); tw = time.time()
+            while (pinfo(r).get("hybrid_snapshot_retained_limit_fallbacks", 0) or 0) == fb0 and time.time() - tw < 10: time.sleep(0.01)
+            t1 = wait_save(r); LIVE_SEEN.clear(); LIVE_SEEN.update(seen)   # the counters of the hybrid save
+        elif row["mode"] == "hybrid": row["limit_aborted"] = 0
+        time.sleep(0.8)
     cpu1 = srv.cpu_ticks(); sampler.stop_ev.set(); ping.stop_ev.set(); sampler.join(); ping.join()
     if rep is not None:
         try: sync["replica_dbsize_equal"] = int(rep.r.dbsize() == r.dbsize())
@@ -544,7 +561,8 @@ COLUMNS = ["name", "ts", "sha", "hybrid", "mode", "dataset", "rate", "hot", "sha
            "cmd_events_ge20ms", "ops", "load_avg_ms", "load_p99_ms", "load_p999_ms", "load_max_ms", "stall_s", "target_missed",
            "blocked_peak", "cpu_mhz_min", "cpu_mhz_avg", "temp_c_start", "temp_c_max", "cooled_s", "snap_retained_peak_mb", "hybrid_snapshot_retained_limit_aborts", "impl_stats", "latency_events", "load_err",
            "transfer_sec", "master_cob_peak_mb", "replica_buf_peak_mb", "replica_mem_growth_mb", "sync_full", "replica_dbsize_equal", "sync_err",
-           "asm_slots", "asm_write_pause_ms", "asm_back_sec", "asm_dbsize_restored", "asm_err", "load_redirects", "ping_max_at_s"]
+           "asm_slots", "asm_write_pause_ms", "asm_back_sec", "asm_dbsize_restored", "asm_err", "load_redirects", "ping_max_at_s",
+           "limit_aborted", "abort_sec"]
 
 def cmd_run(a):
     r = redis.Redis(port=a.port); r.ping()
@@ -623,6 +641,7 @@ def main():
     p.add_argument("--datasets", default="small,mixed,big"); p.add_argument("--rates", default="0,20000"); p.add_argument("--reps", type=int, default=1)
     p.add_argument("--csv", required=True); p.add_argument("--scale", type=float, default=1.0); p.add_argument("--warm", type=float, default=3)
     p.add_argument("--cooldown", type=float, default=3); p.add_argument("--workdir", default="/tmp/snap-bench-runs"); p.add_argument("--load-cpus", default="8-15")
+    p.add_argument("--load-factor", type=float, default=1.6, help="the load runs for warm + this many warm-up save times + 8 s (more for a save that may be aborted and replaced)")
     p.add_argument("--server-cpus", default="0-7", help="CPUs the server is pinned to (frequency sampling)")
     p.add_argument("--cool-below", type=int, default=0, help="before each cell wait until the package temperature (C) is below this (0 = off)")
     p.add_argument("--cool-wait", type=int, default=120, help="max seconds to wait for the thermal gate")

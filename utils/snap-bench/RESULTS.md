@@ -3984,4 +3984,262 @@ higher in 4 of 8) and `mixed` -2.2% +-1.6 (2 of 8); one core `small` -1.8% +-0.9
 side (no trace); another kernel or CPU (the length of a pause differs, and so does the spin);
 ARM; take4 under the probe; more than one eight-vCPU stress run per build; the idle cells; the
 one-core `small` cell beyond 3 repetitions; the single `sched_yield()` left after a pullback,
-on or off; a child slower than the writes (every dump is on tmpfs).
+on or off (Run 177 does); a child slower than the writes, every dump being on tmpfs (Run 176
+does).
+
+
+## Run 176 (2026-12-10): a child slower than the writes: the dump on a 150 MB/s disk, 4000 B values at fixed rates and at max rate, retained limit 64 MB against 256 MB, c7i.4xlarge
+
+- **Why:** every dump so far was written to tmpfs, where the child keeps up. The retained limit
+  exists for a child that does not; Run 175 left that unmeasured, and with it the choice
+  between 64 MB and 256 MB.
+- **Build:** take4 of Run 175 (`56dcf467a` but for one comment), plain `make`, the same
+  instance, eight vCPUs for the server (0-3,8-11), eight for the load.
+- **The disk:** the instance's root EBS volume (8 GB). `dd` of 1 GiB wrote 149 and 130 MB/s
+  with `oflag=direct` and 112 MB/s buffered with `fdatasync`. The child syncs its file every
+  4 MB (`rdb-save-incremental-fsync`), so a save runs at the disk's speed: an idle save of
+  the 0.8 GB dataset takes 5.2 s on the disk (154 MB/s) and 4.4 s on tmpfs.
+- **Method:** `run176.sh slow | fast | stress`. Dataset `str4k`: 200k strings of 4000 B (random
+  bytes; 790 MB, a dump of 0.8 GB). `slow`: writes at a fixed rate (`snapload.py`, same-size
+  SETs over all keys) during one save to the disk, for the 64 MB limit (`hybrid`), 256 MB
+  (`hybrid-r256`) and the classic save (`hybrid-off`); the three alternate, 3 repetitions;
+  0 to 80k writes/s first, 100k to 160k added after. `fast`: the 64 MB cells with the dump on
+  tmpfs, once. `stress`: max-rate pipelined SETs (`waitstress.sh`) during 10 BGSAVEs in a row to
+  the disk, per limit. MB is 2^20 bytes. The retained peak is a `serverCron` sample (10 a second).
+- **Harness changes:** `bench.py` times a hybrid save aborted at the retained limit together
+  with the classic save that replaces it (`limit_aborted`, `abort_sec`; `save_sec` covers
+  both) and takes `--load-factor`; `snapload.py` draws values of 1 KB and more from 256
+  random ones (a random 4000 B value per command, 0.4 ms of Python on the laptop, cannot
+  reach these rates);
+  `run.sh` takes `DUMP_DIR` and the configuration `hybrid-r<N>`.
+- Files: `run176-slow.csv`, `run176-slow-hi.csv`, `run176-fast.csv`, `run176-stress-slow.txt`;
+  `run176-table.py` prints the table below. 90 measurements on the disk, every save `ok`,
+  no load errors; the load missed its target (by 6%) only in the three 160k cells of 256 MB.
+
+**Fixed write rate, dump on the disk** (`extra memory` is the most the parent grew plus what
+the child held privately, sampled every 100 ms; `load` is per pipelined batch of 16):
+
+| writes/s | configuration | n | hybrid saves aborted | save s | aborted after s | retained peak MB, mean (max) | extra memory MB, mean (max) | parent MB | child MB | load p99 ms | load p99.9 ms | load max ms, mean (worst) | PING max ms, mean (worst) | writes/s served |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | hybrid, 64 MB | 3 | 0 | 5.23 | - | 0.0 (0.0) | 92 (95) | 40 | 55 | - | - | - (-) | 1.5 (2.4) | - |
+| 0 | hybrid, 256 MB | 3 | 0 | 5.25 | - | 0.0 (0.0) | 93 (95) | 38 | 57 | - | - | - (-) | 1.7 (3.1) | - |
+| 0 | classic | 3 | - | 5.25 | - | - | 1 (1) | 0 | 1 | - | - | - (-) | 8.6 (8.9) | - |
+| 10,000 | hybrid, 64 MB | 3 | 0 | 5.17 | - | 1.0 (1.0) | 103 (104) | 96 | 7 | 0.76 | 0.92 | 2.2 (2.3) | 1.4 (1.8) | 9999 |
+| 10,000 | hybrid, 256 MB | 3 | 0 | 5.17 | - | 0.9 (0.9) | 103 (104) | 97 | 6 | 0.73 | 0.87 | 1.9 (2.2) | 0.9 (1.0) | 9999 |
+| 10,000 | classic | 3 | - | 5.28 | - | - | 54 (55) | 0 | 54 | 0.71 | 0.85 | 11.3 (11.7) | 8.3 (9.2) | 9999 |
+| 20,000 | hybrid, 64 MB | 3 | 0 | 5.19 | - | 1.3 (1.4) | 117 (117) | 115 | 2 | 0.69 | 0.92 | 2.5 (2.8) | 1.5 (1.9) | 19986 |
+| 20,000 | hybrid, 256 MB | 3 | 0 | 5.18 | - | 1.2 (1.4) | 117 (120) | 115 | 2 | 0.70 | 0.91 | 2.6 (2.7) | 2.1 (3.4) | 19986 |
+| 20,000 | classic | 3 | - | 5.24 | - | - | 96 (96) | 0 | 96 | 0.66 | 0.79 | 15.9 (16.0) | 12.8 (15.1) | 19986 |
+| 30,000 | hybrid, 64 MB | 3 | 0 | 5.20 | - | 1.9 (2.0) | 136 (137) | 134 | 2 | 0.71 | 0.93 | 3.1 (3.3) | 1.4 (1.6) | 29970 |
+| 30,000 | hybrid, 256 MB | 3 | 0 | 5.18 | - | 1.6 (1.7) | 133 (137) | 131 | 2 | 0.70 | 0.94 | 2.7 (3.0) | 1.9 (3.2) | 29970 |
+| 30,000 | classic | 3 | - | 5.25 | - | - | 133 (133) | 0 | 133 | 0.67 | 0.81 | 17.3 (17.6) | 13.8 (14.9) | 29969 |
+| 40,000 | hybrid, 64 MB | 3 | 0 | 5.19 | - | 3.5 (3.9) | 142 (146) | 140 | 2 | 0.78 | 1.65 | 4.3 (4.5) | 2.7 (3.1) | 39962 |
+| 40,000 | hybrid, 256 MB | 3 | 0 | 5.17 | - | 3.9 (4.1) | 148 (149) | 146 | 2 | 0.77 | 1.53 | 4.2 (4.3) | 2.2 (2.2) | 39961 |
+| 40,000 | classic | 3 | - | 5.27 | - | - | 169 (174) | 0 | 169 | 0.71 | 0.86 | 18.5 (18.7) | 9.7 (14.7) | 39962 |
+| 60,000 | hybrid, 64 MB | 3 | 0 | 5.22 | - | 26.7 (28.2) | 147 (153) | 145 | 2 | 0.83 | 5.64 | 7.2 (7.3) | 3.0 (3.2) | 59609 |
+| 60,000 | hybrid, 256 MB | 3 | 0 | 5.18 | - | 27.5 (28.3) | 149 (154) | 147 | 2 | 0.82 | 5.72 | 7.4 (8.0) | 3.5 (3.9) | 59568 |
+| 60,000 | classic | 3 | - | 5.25 | - | - | 225 (226) | 0 | 225 | 0.61 | 0.84 | 19.5 (19.8) | 17.3 (18.6) | 59932 |
+| 80,000 | hybrid, 64 MB | 3 | 0 | 5.22 | - | 55.4 (58.8) | 144 (145) | 142 | 2 | 0.93 | 6.75 | 9.5 (9.6) | 4.5 (4.8) | 78630 |
+| 80,000 | hybrid, 256 MB | 3 | 0 | 5.20 | - | 56.5 (57.1) | 138 (140) | 136 | 2 | 1.78 | 6.91 | 9.0 (9.3) | 3.7 (4.4) | 78632 |
+| 80,000 | classic | 3 | - | 5.24 | - | - | 271 (274) | 0 | 271 | 0.54 | 0.79 | 19.6 (19.9) | 16.4 (16.8) | 79905 |
+| 100,000 | hybrid, 64 MB | 3 | 3 | 8.47 | 2.35 | 65.1 (66.2) | 362 (364) | 95 | 335 | 0.46 | 8.67 | 18.9 (19.8) | 14.9 (17.3) | 97226 |
+| 100,000 | hybrid, 256 MB | 3 | 0 | 5.23 | - | 66.7 (69.6) | 136 (143) | 111 | 25 | 0.76 | 8.94 | 13.3 (14.2) | 6.1 (6.4) | 97131 |
+| 100,000 | classic | 3 | - | 5.20 | - | - | 310 (312) | 0 | 310 | 0.35 | 0.51 | 14.6 (14.8) | 12.2 (14.2) | 99896 |
+| 120,000 | hybrid, 64 MB | 3 | 3 | 8.48 | 2.35 | 64.6 (65.1) | 424 (427) | 125 | 363 | 0.45 | 9.19 | 22.1 (22.4) | 17.7 (18.7) | 115556 |
+| 120,000 | hybrid, 256 MB | 3 | 0 | 5.19 | - | 69.9 (70.5) | 133 (135) | 131 | 3 | 0.80 | 9.30 | 13.7 (14.5) | 7.1 (7.7) | 115374 |
+| 120,000 | classic | 3 | - | 5.23 | - | - | 346 (350) | 0 | 346 | 0.43 | 0.54 | 19.9 (20.1) | 16.3 (17.5) | 119865 |
+| 160,000 | hybrid, 64 MB | 3 | 3 | 8.47 | 2.35 | 64.4 (64.7) | 477 (479) | 126 | 417 | 0.40 | 7.75 | 21.9 (22.3) | 17.7 (18.5) | 152129 |
+| 160,000 | hybrid, 256 MB | 3 | 0 | 5.24 | - | 72.2 (73.6) | 132 (133) | 129 | 3 | 0.50 | 7.76 | 15.4 (17.6) | 7.3 (7.8) | 150657 |
+| 160,000 | classic | 3 | - | 5.26 | - | - | 398 (400) | 0 | 398 | 0.39 | 0.51 | 20.4 (20.6) | 15.5 (16.1) | 159767 |
+
+**The same cells with the dump on tmpfs** (64 MB limit, one repetition): no save aborted,
+retained peak 0.9 to 1.0 MB at every rate, extra memory 4 to 5 MB, save 4.37 s idle falling
+to 2.99 s at 80k writes/s (the main thread's emit-ahead takes serialization off the scan
+thread), load p99.9 0.94 to 0.99 ms up to 30k and 2.0, 5.7, 6.9 ms at 40k, 60k, 80k.
+
+**Max-rate SETs, dump on the disk** (each aborted save is followed by its classic
+replacement, 6 s each, whose fork took 20 ms; the server reports 346k to 364k SETs/s at the
+end of each classic save):
+
+| limit | hybrid saves started | aborted | mailbox when aborted MB | queue + mailbox peak MB | BGSAVE status | SETs served M | SET p99 / p99.9 / p99.99 us | SET max ms |
+|---|---|---|---|---|---|---|---|---|
+| 64 MB | 5 | 5 | 65.6 to 101.4 | 161.5 to 198.5 | ok, 10 of 10 | 10.5 | 7 / 15 / 44 | 0.65 |
+| 256 MB | 5 | 5 | 266.1 to 288.3 | 362.7 to 385.3 | ok, 10 of 10 | 11.0 | 8 / 30 / 47 | 0.62 |
+
+- **Up to 80k writes/s (320 MB/s of new values against a disk that takes 154 MB/s) no hybrid
+  save is aborted,** and the two limits measure the same. The retained peak is 1 to 4 MB up to
+  40k writes/s, 27 MB at 60k and 55 MB (58.8 MB at most) at 80k.
+- **From 100k to 160k writes/s the 64 MB limit aborts every save (9 of 9) and 256 MB
+  completes every save (9 of 9),** with a retained peak of 62.5 to 73.6 MB: the peak sits at
+  the 64 MB limit, and Run 177's repetitions of these cells abort 23 of 39 at 64 MB and 0 of 9
+  at 256 MB. The abort comes
+  2.3 s into the save, and what follows costs more than the save it ended: a dump after 8.5 s
+  instead of 5.2 s, 362 to 477 MB of extra memory instead of 132 to 136 MB (the classic
+  save's copy-on-write is 335 to 417 MB), a worst batch of 19 to 22 ms instead of 13 to 15 ms.
+- **At max rate both limits abort every hybrid save** (5 of 5 each). 256 MB holds 266 to
+  288 MB of mailbox (363 to 385 MB with the queue to the child) before it gives up, 64 MB
+  holds 66 to 101 MB (162 to 199 MB). Every BGSAVE ends `ok` through the classic save.
+- **The mailbox passes the limit by up to 37 MB** (64 MB) and 32 MB (256 MB) at max rate
+  (Run 174, one core: up to 55 MB): `serverCron` looks 10 times a second. At 100k to 160k
+  writes/s it passes by 0.1 to 2.2 MB.
+- **The peak the limit has to cover is bounded by the dataset here.** The main thread emits a
+  key once; at 100k to 160k writes/s it emitted 62 to 70% of the 200k keys (124k to 140k)
+  and the peak levelled off near 70 MB. A larger dataset under the same writes has more keys
+  ahead of the scan; where its peak levels off was not measured.
+- **Against the classic save on the same disk** (0 to 80k writes/s, where nothing aborts):
+  the save time is the disk's in both (5.2 s). The hybrid save holds 92 MB idle (40 MB in
+  the parent, 55 MB in the child) and 103 to 149 MB under load, level from 40k writes/s: the
+  scan thread is faster than the disk, and the queue to the child reaches its 100 MB bound
+  at every rate (93 to 99 MB queued idle, 101 to 105 MB up to 40k writes/s). The
+  classic save holds 1 MB idle and 54 to 271 MB of copy-on-write, growing with the rate; the
+  two cross near 30k writes/s. PING max is 0.9 to 4.5 ms against 8.3 to 17.3 ms, the worst
+  batch 1.9 to 9.5 ms against 11.3 to 19.6 ms.
+- **The cost at high rates is on the main thread.** It serializes what it emits: its CPU
+  time over the save is 4.0 to 4.6 s at 60k and 80k writes/s against 2.1 and 2.7 s with the
+  classic save. Load p99.9 is 5.6 to 9.3 ms from 60k writes/s up against 0.5 to 0.8 ms with
+  the classic save (the same on tmpfs, so it is not the disk). At 100k to 160k writes/s the
+  hybrid cells serve 94 to 97% of the target rate over the 27 s of load, with 1 to 2 of the
+  save's seconds below 90% of it; the classic cells serve 99.9% with none.
+
+**Not measured:** a larger dataset (the peak a limit must cover); values of another size; a
+slower disk; the limits between 64 and 256 MB; an AOF rewrite; a transfer to replicas (it
+fails at the limit, it has no classic fallback); one core; the copy-on-write of the classic
+saves in the max-rate stress; the 55 MB the child holds in an idle save to the disk (not
+explained).
+
+
+## Run 177 (2026-12-10): the retained limit checked at the end of every event loop iteration; the single sched_yield() on against off, c7i.4xlarge
+
+- **Why:** the mailbox passes the retained limit by up to 37 MB at max rate (Run 176; 55 MB on
+  one core in Run 174) because `serverCron` checks it 10 times a second. And Run 175 left the
+  single `sched_yield()` after a pullback unmeasured.
+- **Builds,** plain `make`, Run 176's instance and placement:
+  - *take4* = Run 175's (`56dcf467a` but for one comment).
+  - *t-emit* = `56dcf467a` with the check moved from `serverCron` to `beforeSleep`
+    (`hybsnapSaveRetainedCheck()`, after the write section closes). The retained peak is
+    taken there too: the highest value at the end of any iteration, no longer a sample.
+  - *t-noyield* = t-emit without the `sched_yield()` in `hybsnapScanReach()`.
+- **Method:** `run176.sh stress` and `slow` (100k to 160k writes/s) with `TREE=t-emit`;
+  `run176.sh band`: the 64 MB cells at 100k, 120k and 160k writes/s, take4 and t-emit
+  alternating, 5 repetitions; `run177.sh stress <tree> <tag>`: Run 174's max-rate stress (dump
+  on tmpfs), one core twice and eight vCPUs once, for t-emit and t-noyield.
+- Files: `run176-stress-slow-emit.txt`, `run176-slow-emit-hi.csv`, `run176-band-take4.csv`,
+  `run176-band-emit.csv`, `run177-stress-1core-emit.txt`, `run177-stress-emit.txt`,
+  `run177-stress-1core-noyield.txt`, `run177-stress-noyield.txt`. Every save `ok`.
+
+**Max-rate SETs, dump on the disk** (Run 176's stress; take4's rows are Run 176's):
+
+| limit | build | hybrid saves aborted / started | mailbox when aborted MB | queue + mailbox peak MB |
+|---|---|---|---|---|
+| 64 MB | take4 | 5 / 5 | 65.6 to 101.4 | 161.5 to 198.5 |
+| 64 MB | t-emit | 5 / 5 | 64.1 to 64.7 | 154.6 to 163.5 |
+| 256 MB | take4 | 5 / 5 | 266.1 to 288.3 | 362.7 to 385.3 |
+| 256 MB | t-emit | 5 / 5 | 256.0 to 256.5 | 345.4 to 352.8 |
+
+**100k to 160k writes/s, dump on the disk, 64 MB limit** (the rates at which the mailbox peaks
+near the limit; first pass = Run 176's three repetitions and t-emit's an hour later, A/B = the
+two builds alternating):
+
+| build | pass | writes/s | n | aborted | mailbox peak MB of the completed saves | mailbox when aborted MB | save s, completed / aborted |
+|---|---|---|---|---|---|---|---|
+| take4 | first | 100k, 120k, 160k | 9 | 9 | - | 64.1 to 66.2 | - / 8.47 |
+| t-emit | first | 100k, 120k, 160k | 9 | 3 | 40.0 to 62.9 | 64.1 to 64.2 | 5.21 / 8.66 |
+| take4 | A/B | 100,000 | 5 | 3 | 58.4, 64.0 | 64.2 to 64.9 | 5.23 / 8.55 |
+| take4 | A/B | 120,000 | 5 | 3 | 48.1, 63.7 | 64.6 to 66.1 | 5.18 / 8.59 |
+| take4 | A/B | 160,000 | 5 | 4 | 59.4 | 64.3 to 66.3 | 5.17 / 8.61 |
+| t-emit | A/B | 100,000 | 5 | 3 | 60.3, 60.7 | 64.1 to 64.2 | 5.22 / 8.42 |
+| t-emit | A/B | 120,000 | 5 | 5 | - | 64.1 to 64.3 | - / 8.47 |
+| t-emit | A/B | 160,000 | 5 | 2 | 61.6 to 63.4 | 64.2 | 5.23 / 8.38 |
+
+At 256 MB t-emit completes 9 of 9 in the first pass, with a peak of 59.1 to 70.3 MB.
+
+**Run 174's max-rate stress, dump on tmpfs** (take4's rows are Run 175's; one core two runs,
+eight vCPUs one):
+
+| placement | dataset | build | saves ok | SETs/s k | waits/save | wait mean us | wait max us | waits >= 1 ms, all saves | SET p99 / p99.9 / p99.99 us | SET max ms | retained peak MB, mean (max) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| one core | 1M keys x 64 B | take4 | 80/80 | 508 | 13 | 164 | 734 | 0 | 2 / 10 / 1278-1294 | 6.1, 5.9 | 0.19 (0.37) |
+| one core | 1M keys x 64 B | t-emit | 80/80 | 518 | 14 | 166 | 764 | 0 | 2 / 10 / 1278-1286 | 6.2, 6.2 | 0.49 (0.59) |
+| one core | 1M keys x 64 B | t-noyield | 80/80 | 521 | 13 | 164 | 390 | 0 | 2 / 10 / 1278-1286 | 6.3, 6.2 | 0.50 (0.59) |
+| one core | 500k keys x 4000 B | take4 | 60/60 | 136 | 58 | 386 | 4232 | 252 | 11 / 42-46 / 5407 | 8.5, 8.5 | 2.25 (5.44) |
+| one core | 500k keys x 4000 B | t-emit | 60/60 | 137 | 57 | 382 | 4197 | 246 | 11 / 40-41 / 5374-5407 | 9.4, 8.5 | 6.35 (9.18) |
+| one core | 500k keys x 4000 B | t-noyield | 60/60 | 138 | 57 | 399 | 4234 | 259 | 11 / 40 / 5374-5407 | 9.0, 8.5 | 6.43 (9.73) |
+| eight vCPUs | 1M keys x 64 B | take4 | 40/40 | 745 | 29 | 1.8 | 159 | 0 | 2 / 6 / 13 | 0.60 | 0.04 (0.05) |
+| eight vCPUs | 1M keys x 64 B | t-emit | 40/40 | 757 | 29 | 1.7 | 33 | 0 | 2 / 6 / 15 | 0.59 | 0.11 (0.22) |
+| eight vCPUs | 1M keys x 64 B | t-noyield | 40/40 | 751 | 28 | 1.6 | 21 | 0 | 2 / 6 / 13 | 0.60 | 0.12 (0.22) |
+| eight vCPUs | 500k keys x 4000 B | take4 | 30/30 | 234 | 57 | 14.7 | 177 | 0 | 12 / 21 / 31 | 0.63 | 0.95 (1.00) |
+| eight vCPUs | 500k keys x 4000 B | t-emit | 30/30 | 233 | 57 | 14.3 | 178 | 0 | 12 / 22 / 30 | 0.67 | 1.01 (1.05) |
+| eight vCPUs | 500k keys x 4000 B | t-noyield | 30/30 | 235 | 56 | 13.9 | 182 | 0 | 12 / 21 / 30 | 0.67 | 1.01 (1.06) |
+
+- **Checked every iteration, the mailbox passes the limit by at most 0.7 MB:** 64.1 to 64.7 MB
+  and 256.0 to 256.5 MB when a save is aborted at max rate, against 65.6 to 101.4 MB and 266.1
+  to 288.3 MB with the `serverCron` check. What one iteration emits (a script, an EXEC, a
+  pipeline) can still pass it before the check.
+- **It does not change how often a save is aborted.** With the builds alternating, each aborts
+  10 of 15 saves at 64 MB between 100k and 160k writes/s. The first pass (take4 9 of 9, t-emit
+  3 of 9, an hour apart, not alternating) did not repeat: the peak of a completed save there
+  is 40 to 64 MB, at the limit, and the outcome varies from save to save.
+- **No cost in the stress.** SET rate, waits and SET latency are take4's on one core and on
+  eight vCPUs, 210 saves `ok`.
+- **The reported peak reads higher for the same behaviour,** since it is no longer a sample:
+  one core at 4000 B 6.4 MB (9.2 MB at most) against 2.3 MB (5.4 MB).
+- **The single `sched_yield()` changes nothing measurable.** With and without it: 518k and
+  521k SETs/s, 14 and 13 waits per save of 166 and 164 us (one core, 64 B); 137k and 138k, 57
+  and 57 waits of 382 and 399 us (one core, 4000 B); eight vCPUs the same. It stays in.
+
+**Not measured:** an AOF rewrite or a transfer to replicas at the limit on the disk; a long
+script or EXEC that emits past the limit inside one iteration; the yield on another kernel
+(Linux 6.8 only) or in the regular loaded cells; more than one eight-vCPU stress run per build.
+
+## Run 178 (2026-12-10): listpacks above the 4 KB cap: saved by the child (cap 4 KB) against by the scan thread (cap 64 KB), c7i.4xlarge
+
+- **Why:** `hybrid-snapshot-nofork-max-bytes` (4096) decides for a listpack as for a string:
+  above it the value stays in forkable memory and the child serializes it. Whether listpacks
+  should be exempt was left open; the numbers of 2026-11-24 (`run-lp.csv`, laptop) are from a
+  build with the overlay.
+- **Build:** t-emit of Run 177, the same instance, eight vCPUs for the server, dump on tmpfs.
+- **Method:** `run178.sh lp`. `hybrid` = cap 4096, `hybrid-cap64k` = cap 65536 (the config's
+  maximum), one binary; the two alternate and the order switches per repetition; 4
+  repetitions idle and 4 at 20k writes/s (HSET of an existing field, 64 B; on `lpmix` 71% of
+  the writes go to the hashes, the classes' shares of the bytes). `lphash`: 400k listpack
+  hashes of 120 fields x 64 B, about 9 KB each (3.9 GB). `lpmix`: 11.6M strings of 50 B and
+  290k such hashes (4.0 GB).
+- Files: `run178-lphash.csv`, `run178-lpmix.csv`. 32 measurements, every save `ok`, no load
+  errors, no target missed.
+
+| dataset | writes/s | cap | save s (range) | fork ms | extra memory MB | scan thread CPU s | child CPU s | main CPU s | keys the main thread handed over | load p99 ms | load p99.9 ms | load max ms | PING p99 ms | PING max ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| lphash | 0 | 4 KB | 23.44 (23.37-23.47) | 21.1 | 40 | 1.1 | 23.4 | 0.4 | 0 | - | - | - | 0.64 | 21.3 |
+| lphash | 0 | 64 KB | 20.76 (20.73-20.83) | 0.9 | 1 | 20.5 | 2.5 | 0.4 | 0 | - | - | - | 0.68 | 1.2 |
+| lphash | 20,000 | 4 KB | 23.78 (23.44-24.04) | 22.3 | 838 | 1.2 | 23.7 | 5.6 | 1.8k | 0.63 | 0.80 | 23.9 | 0.69 | 15.8 |
+| lphash | 20,000 | 64 KB | 14.73 (14.67-14.78) | 0.9 | 5 | 14.5 | 2.1 | 9.3 | 128k | 1.20 | 4.10 | 4.9 | 3.31 | 4.0 |
+| lpmix | 0 | 4 KB | 17.35 (17.32-17.41) | 17.5 | 16 | 9.8 | 17.2 | 0.3 | 0 | - | - | - | 0.67 | 15.9 |
+| lpmix | 0 | 64 KB | 23.83 (23.26-24.56) | 1.0 | 6 | 23.6 | 2.0 | 0.4 | 0 | - | - | - | 0.68 | 1.3 |
+| lpmix | 20,000 | 4 KB | 17.66 (17.58-17.86) | 18.4 | 398 | 9.8 | 17.6 | 4.7 | 86k | 0.70 | 0.83 | 19.7 | 0.71 | 16.5 |
+| lpmix | 20,000 | 64 KB | 19.30 (18.88-19.77) | 1.0 | 7 | 19.1 | 2.0 | 9.9 | 169k | 0.91 | 1.52 | 3.0 | 1.26 | 2.5 |
+
+Save time, 64 KB minus 4 KB inside each repetition: `lphash` -11.2 to -11.7% idle and -37.4
+to -38.9% under writes; `lpmix` +34.2 to +41.1% idle and +7.3 to +12.5% under writes.
+
+- **With the 4 KB cap these hashes are saved as by a classic save.** The child reads them
+  from its own memory: the fork takes 17 to 22 ms and is the longest stall (PING max 16 to
+  21 ms, worst batch 20 to 24 ms), and under 20k writes/s copy-on-write is 811 MB on `lphash`
+  and 387 MB on `lpmix`.
+- **With the 64 KB cap they are in the arena:** fork 0.9 to 1.0 ms, 5 to 7 MB of extra memory
+  under writes, PING max 1.2 to 4.0 ms, worst batch 3.0 to 4.9 ms.
+- **The main thread pays for it under writes.** A write to a hash the scan has not reached
+  serializes its 9 KB first: 9.3 against 5.6 s and 9.9 against 4.7 s of main-thread CPU over
+  the save; load p99 1.20 against 0.63 ms and p99.9 4.1 against 0.8 ms on `lphash` (0.91
+  against 0.70 ms and 1.5 against 0.8 ms on `lpmix`); PING p99 3.3 against 0.7 ms (1.3
+  against 0.7 ms).
+- **Save time goes both ways.** Hashes alone: 11% shorter idle and 38% shorter under writes,
+  where the main thread serializes 128k of the 400k hashes beside the scan thread. Beside
+  small strings: 37% longer idle and 9% longer under writes. At 4 KB the scan thread (the
+  strings, 9.8 s of CPU) and the child (the hashes, 17.2 s) work at the same time; at 64 KB
+  one thread serializes everything (23.6 s).
+
+**Not measured:** listpacks between 4 and 9 KB, or larger (raised listpack limits); listpack
+sets, sorted sets and lists; a cap for listpacks apart from the one for strings (there is no
+such config: these datasets have no string above 4 KB, so the 64 KB cap moves only the
+hashes); a listpack that grows past the cap in place (it stays in the arena, while one loaded
+above the cap is outside); one core; a slow disk.

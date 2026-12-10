@@ -51,8 +51,13 @@ def enc(*parts):
         out.append(b"$%d\r\n%s\r\n" % (len(p), p))
     return b"".join(out)
 
+POOL = []   # values of 1 KB and more: drawn from 256 random ones made once (a random value per command costs ~0.2 ms at 4000 B)
+
 def make_cmd(a, rnd, hot_keys):
     key = f"{a.prefix}{1 + rnd.randrange(hot_keys)}".encode()
+    if a.kind == "string" and a.size >= 1024:
+        if not POOL: POOL.extend(bytes(rnd.choices(ALPHA, k=a.size)) for _ in range(256))
+        return enc(b"SET", key, POOL[rnd.randrange(256)])
     if a.kind == "string": return enc(b"SET", key, bytes(rnd.choices(ALPHA, k=a.size)))
     if a.kind == "hash":
         field = (f"f{rnd.randrange(a.fields)}" if a.mode == "overwrite" else "g" + "".join(rnd.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=10))).encode()

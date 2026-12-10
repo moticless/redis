@@ -261,7 +261,7 @@ struct hybsnapSave {
     int retained_limit_hit;         /* the main thread's queue passed hybrid-snapshot-max-retained-bytes */
     redisAtomic int scan_failed;   /* the scan thread stopped the save for a failure of its own */
     int failed;                /* a defined failure of ours (retained limit): report status err */
-    size_t retained_peak;      /* most bytes the main thread held queued, as serverCron saw it */
+    size_t retained_peak;      /* most bytes the main thread held queued, as seen at the end of an event loop iteration */
     redisAtomic int key_save_delay;   /* rdb-key-save-delay, copied for the scan thread */
     uint64_t rio_cfg;                        /* RIO_FLAG_RDB_*: the serializer's settings, fixed at start, of every rio the parent writes records to */
     int64_t inplace_writes;  /* writes served in place on scanned keys (main thread) */
@@ -418,7 +418,7 @@ static size_t hybsnapScanTableBytes(hybsnapSave *sv);
 /* The running save: dicts and keys. */
 static void hybsnapSaveProgress(long *dicts_total, long *dicts_done, int64_t *keys_nofork,
                       int64_t *keys_fork, int64_t *bytes_sent);
-/* The most the main thread held queued for the child over the last save, as serverCron saw it (the retained limit's measure). */
+/* The most the main thread held queued for the child over the last save, as seen at the end of an event loop iteration (the retained limit's measure). */
 static size_t hybsnapSaveLastRetainedPeak(void);
 /* Bytes queued for the child (main-thread queue plus the thread's outbound queue); the peak over the last save. */
 static size_t hybsnapSaveQueuedBytes(void);
@@ -1682,6 +1682,8 @@ static int hybsnapScanWalkDict(hybsnapSave *sv, int s, int didx, dict *d, unsign
     hybsnapScanSetLo(lp + 1);
     for (int t = 0; t < (rehashing ? 2 : 1); t++) {
         unsigned long size = DICTHT_SIZE(d->ht_size_exp[t]);
+        /* Not reachable: a table this size does not fit the arena, and a full
+         * arena sends every new save to the classic child. */
         serverAssert(size < (1UL << HYBSNAP_POS_IDX_BITS));
         uint64_t base = HYBSNAP_POS(ord, 1 + t, 0);
         /* Buckets of table 0 below rehashidx were moved to table 1 already. */
@@ -2604,11 +2606,16 @@ static void hybsnapFallbackStart(void) {
     hybsnap_fallback = HYBSNAP_FALLBACK_NONE;   /* if the start failed before it took the request */
 }
 
-/* Main thread, serverCron: start a pending classic fallback, abort at the
- * retained limit. */
+/* Main thread, serverCron: start a pending classic fallback. */
 void hybsnapSaveCron(void) {
     if (hybsnap_fallback_start && !hybsnap_save && !hasActiveChildProcess() && !backupIsInProgress())
         hybsnapFallbackStart();
+}
+
+/* Main thread, beforeSleep: abort at the retained limit. Checked once per
+ * event loop iteration, so the mailbox passes the limit by at most what one
+ * iteration emits. */
+void hybsnapSaveRetainedCheck(void) {
     if (!hybsnap_save || hybsnap_save->aborted) return;
     hybsnapSave *sv = hybsnap_save;
     size_t queued, staged;

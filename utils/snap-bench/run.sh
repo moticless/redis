@@ -1,12 +1,13 @@
 #!/bin/bash
 # Start each binary with identical flags (pinned to cores 0-7), run bench.py (snapload.py traffic), stop it.
 #   run.sh <csv> [rates] [datasets] [scale] [reps]
-# CFGS env: space-separated subset of "base up up-1ch up-nocomp hybrid hybrid-off hybrid-nocomp hybrid-q16 hybrid-q2 hybrid-1ch hybrid-before hybrid2 hybrid3 hybrid-w<W>b<B>[q<M>] valkey-fork valkey-forkless yinon-fork yinon-hybrid yinon-forkless"
+# CFGS env: space-separated subset of "base up up-1ch up-nocomp hybrid hybrid-r<N> hybrid-off hybrid-nocomp hybrid-q16 hybrid-q2 hybrid-1ch hybrid-before hybrid2 hybrid3 hybrid-w<W>b<B>[q<M>] valkey-fork valkey-forkless yinon-fork yinon-hybrid yinon-forkless"
 # Parity: small-value cap pinned to 4096 B on both POCs (ours hybrid-snapshot-nofork-max-bytes, theirs forkless-string-max);
 # retained-memory budgets left at each POC's default (ours 64 MB retained limit, theirs unlimited) and recorded in the CSV.
 cd "$(dirname "$0")"
 CSV=${1:-res.csv}; RATES=${2:-0,20000}; DATASETS=${3:-small,mixed,big}; SCALE=${4:-1.0}; REPS=${5:-1}
 PORT=7600; D=${BENCH_DIR:-/dev/shm/snap-bench-runs}; mkdir -p "$D"   # tmpfs: save time must not measure disk writeback
+DUMP=${DUMP_DIR:-$D}; mkdir -p "$DUMP"   # where the server writes its dump (DUMP_DIR on a disk: a child slower than the writes)
 SERVER_CPUS=${SERVER_CPUS:-0-7}   # server, its threads and its fork child (affinity is inherited); e.g. SERVER_CPUS=0 for one core
 LOAD_CPUS=${LOAD_CPUS:-8-15}      # snapload.py, bench.py and its probes
 HOT=${HOT:-1.0}                   # fraction of each class's keys the writes hit (bench.py --hot)
@@ -33,13 +34,13 @@ start() {  # start <name> <binary> [flags...]
   if [ "$ASM" = 1 ]; then rm -f "$D/$name-nodes.conf"; cluster=(--cluster-enabled yes --cluster-config-file "$D/$name-nodes.conf" --cluster-bus-port-protected-mode no --cluster-allow-replica-migration no); fi   # loopback only; an emptied node must stay a master
   taskset -c "$SERVER_CPUS" "$bin" --port $PORT --bind 127.0.0.1 --save "" --appendonly no --activedefrag no --disable-thp yes \
     --io-threads 1 --latency-monitor-threshold 5 --jemalloc-bg-thread yes --daemonize yes --enable-debug-command yes \
-    --dir "$D" --dbfilename "$name.rdb" --logfile "$D/$name.log" "$@" "${cluster[@]}" || return 1
+    --dir "$DUMP" --dbfilename "$name.rdb" --logfile "$D/$name.log" "$@" "${cluster[@]}" || return 1
   for i in $(seq 1 50); do $CLI -p $PORT ping 2>/dev/null | grep -q PONG && return 0; sleep 0.2; done
   return 1
 }
 
 for cfg in ${CFGS:-base hybrid}; do
-  $CLI -p $PORT shutdown nosave >/dev/null 2>&1; sleep 1; rm -f "$D/$cfg.rdb"
+  $CLI -p $PORT shutdown nosave >/dev/null 2>&1; sleep 1; rm -f "$DUMP/$cfg.rdb"
   case $cfg in
     base)            start base "$BASE" ;;
     up)              start up "$UP" ;;
@@ -51,6 +52,7 @@ for cfg in ${CFGS:-base hybrid}; do
                      start $cfg "$HYB" --hybrid-snapshot yes $qarg &&
                        [ "$($CLI -p $PORT debug hybrid-snapshot window-buckets ${wb%b*})" = "${wb%b*}" ] &&
                        { [ "${wb%b*}" = "$wb" ] || [ "$($CLI -p $PORT debug hybrid-snapshot scan-batch ${wb#*b})" = "${wb#*b}" ]; } ;;
+    hybrid-r[0-9]*)  start $cfg "$HYB" --hybrid-snapshot yes --hybrid-snapshot-max-retained-bytes ${cfg#hybrid-r}mb ;;   # hybrid-r<N>: a retained limit of N MB
     hybrid-off)      start hybrid-off "$HYB" --hybrid-snapshot no ;;   # our tree on its stock paths (for features upstream lacks, e.g. slot migration)
     hybrid-nocomp)   start hybrid-nocomp "$HYB" --hybrid-snapshot yes --rdbcompression no ;;   # where does the serializer's time go: LZF or the rest
     up-nocomp)       start up-nocomp "$UP" --rdbcompression no ;;
@@ -71,7 +73,7 @@ for cfg in ${CFGS:-base hybrid}; do
   SYNC_ARGS=()
   if [ "$SYNC" = 1 ]; then SYNC_ARGS=(--sync-bin "$LAST_BIN" --sync-port $((PORT + 1)) --sync-replica-args "$SYNC_REPLICA_ARGS"); fi
   if [ "$ASM" = 1 ]; then SYNC_ARGS=(--asm-bin "$LAST_BIN" --asm-port $((PORT + 1)) --asm-slice "$ASM_SLICE" --asm-node-args "$LAST_ARGS"); fi
-  taskset -c "$LOAD_CPUS" python3 bench.py run --name $cfg --port $PORT --csv "$CSV" --rates "$RATES" --datasets "$DATASETS" --scale "$SCALE" --reps "$REPS" --load-cpus "$LOAD_CPUS" --server-cpus "$SERVER_CPUS" --hot "$HOT" --cool-below "$COOL" --workdir "$D" "${SYNC_ARGS[@]}"
+  taskset -c "$LOAD_CPUS" python3 bench.py run --name $cfg --port $PORT --csv "$CSV" --rates "$RATES" --datasets "$DATASETS" --scale "$SCALE" --reps "$REPS" --load-cpus "$LOAD_CPUS" --server-cpus "$SERVER_CPUS" --hot "$HOT" --cool-below "$COOL" --workdir "$D" --load-factor "${LOAD_FACTOR:-1.6}" "${SYNC_ARGS[@]}"
   $CLI -p $PORT shutdown nosave >/dev/null 2>&1; sleep 2
 done
 echo "=== $(date +%T) DONE -> $CSV"

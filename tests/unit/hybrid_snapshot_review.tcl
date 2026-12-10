@@ -357,7 +357,7 @@ start_server {tags {"snapshot review external:skip"} overrides {hybrid-snapshot 
         set peak [s hybrid_snapshot_last_save_retained_peak]
         set aborts [expr {[s hybrid_snapshot_retained_limit_aborts] - $aborts0}]
         r config set hybrid-snapshot-max-retained-bytes 64mb
-        puts "long script: $emitted keys emitted by the main thread, retained peak $peak (as seen by serverCron), mark 16mb; aborts $aborts, rdb_last_bgsave_status $status"
+        puts "long script: $emitted keys emitted by the main thread, retained peak $peak (as seen at the end of an event loop iteration), mark 16mb; aborts $aborts, rdb_last_bgsave_status $status"
         if {$running} { assert {$emitted > 300000} }
         assert_equal 0 $aborts
         assert_equal [expr {$saves0 + 1}] [s hybrid_snapshot_saves]

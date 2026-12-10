@@ -229,9 +229,10 @@
  * ----------------
  * What a save holds in the parent, beyond the dataset:
  *   mailbox  what the main thread emitted and the thread has not taken yet.
- *            Limit: hybrid-snapshot-max-retained-bytes (64 MB). Past it
- *            hybsnapSaveCron() aborts the save; a save to a file then runs
- *            once more as the classic child, a transfer to sockets fails.
+ *            Limit: hybrid-snapshot-max-retained-bytes (64 MB), checked at
+ *            the end of every event loop iteration. Past it the save is
+ *            aborted; a save to a file then runs once more as the classic
+ *            child, a transfer to sockets fails.
  *   rq + hq  what the thread queued for the child. Bound:
  *            hybrid-snapshot-max-queued-bytes (100 MB). Past it the thread
  *            waits for the child at its next bucket boundary (never aborts),
@@ -283,6 +284,7 @@
  * Run and end, from the classic child machinery:
  *
  *   serverCron()                           --> hybsnapSaveCron()
+ *   beforeSleep()                          --> hybsnapSaveRetainedCheck()
  *   checkChildrenDone()                    --> hybsnapOnChildEnd()
  *   killRDBChild(), killAppendOnlyChild()  --> hybsnapSaveAbort()
  *
@@ -433,8 +435,10 @@ void hybsnapSaveAbort(void);
 /* The one child-end hook, for every child type, before the type's done handler. */
 void hybsnapOnChildEnd(int exitcode, int bysignal);
 
-/* serverCron: act on a pending retained-limit abort, start the classic save that replaces an aborted one. */
+/* serverCron: start the classic save that replaces one aborted at the retained limit. */
 void hybsnapSaveCron(void);
+/* beforeSleep: abort the save once the mailbox is past the retained limit. */
+void hybsnapSaveRetainedCheck(void);
 
 /* Read paths: is 'kv' a fork-instant original the save has not serialized yet (opens the command's write section). */
 int hybsnapKvobjIsPendingSave(redisDb *db, kvobj *kv);
