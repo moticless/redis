@@ -15,7 +15,7 @@
  *    4. Save epochs
  *    5. A write inside the window
  *    6. Dict lifecycle
- *    7. Memory bounds
+ *    7. Serialization pipeline and backpressure
  *    8. Invariants
  *    9. Entry points
  *   10. Glossary
@@ -108,26 +108,8 @@
  *             fsync, rename, exit. (main) the classic done handler calls
  *             hybsnapOnChildEnd(): join the thread, release the save.
  *
- * The path to the child. Records come from the scan thread (the buckets it
- * reads) and from the main thread (emit-ahead: left in the mailbox, which the
- * scan thread forwards). The scan thread sends them over two pipes:
- *
- *   pipe    queue  message  payload                       the child
- *   record  rq     BUFFER   ~64 KB of serialized NOFORK   writes it as is
- *                           records of one (db, slot)
- *   header  hq     KVOBJ    a header copy of one FORK key serializes the value
- *                                                         from its own memory
- *                  END      message counts of both pipes  finishes once it
- *                                                         has read that many
- *
- * The mailbox is the only lock between the two threads: the main thread
- * appends under it, and the scan thread takes it every W buckets (sooner once
- * it holds 1 MB), at the end of each dict and about once a millisecond while
- * it waits at hi. The thread
- * writes both pipes without blocking, so a child busy with one large value
- * does not stall the scan. The child drains the record pipe while the parent
- * reports (in the shared page) 1 MB or more queued for it, and otherwise
- * takes one header.
+ * The path the records take to the child, and what a slow child does to it:
+ * section 7.
  *
  * 4. SAVE EPOCHS
  * --------------
@@ -225,18 +207,55 @@
  * fork-instant ones with the save, and a background slot trim waits until
  * the save has completed its dicts.
  *
- * 7. MEMORY BOUNDS
- * ----------------
- * What a save holds in the parent, beyond the dataset:
- *   mailbox  what the main thread emitted and the thread has not taken yet.
- *            Limit: hybrid-snapshot-max-retained-bytes (64 MB), checked at
- *            the end of every event loop iteration. Past it the save is
- *            aborted; a save to a file then runs once more as the classic
- *            child, a transfer to sockets fails.
- *   rq + hq  what the thread queued for the child. Bound:
- *            hybrid-snapshot-max-queued-bytes (100 MB). Past it the thread
- *            waits for the child at its next bucket boundary (never aborts),
- *            so the queues may pass the bound by one bucket's output.
+ * 7. SERIALIZATION PIPELINE AND BACKPRESSURE
+ * ------------------------------------------
+ * Who serializes a fork-instant key:
+ *   scan thread  a NOFORK key of a bucket it reads.
+ *   main thread  a NOFORK key it emits ahead (section 5).
+ *   child        a FORK key, from its own memory: the parent sends it a
+ *                header copy only.
+ *
+ * The path to the child:
+ *
+ *   main thread --> mailbox --+
+ *                             v
+ *   scan thread ----------> rq, hq --> two pipes --> child --> output
+ *
+ *   pipe    queue  message  payload                       the child
+ *   record  rq     BUFFER   ~64 KB of serialized NOFORK   writes it as is
+ *                           records of one (db, slot)
+ *   header  hq     KVOBJ    a header copy of one FORK key serializes the value
+ *                                                         from its own memory
+ *                  END      message counts of both pipes  finishes once it
+ *                                                         has read that many
+ *
+ * The mailbox is the only lock between the two threads: the main thread
+ * appends under it, and the scan thread takes it every W buckets (sooner once
+ * it holds 1 MB), at the end of each dict and about once a millisecond while
+ * it waits at hi. The child drains the record pipe while the parent reports
+ * (in the shared page) 1 MB or more queued for it, and otherwise takes one
+ * header.
+ *
+ * Backpressure. A child slower than the producers fills the path from its
+ * end:
+ *   pipes    1 MB each (best effort). The thread writes them without
+ *            blocking; what does not fit stays in rq and hq, so a child busy
+ *            with one large value does not stall the scan.
+ *   rq + hq  Bound: hybrid-snapshot-max-queued-bytes (100 MB). Past it the
+ *            thread waits for the child at its next bucket boundary (never
+ *            aborts), so the queues may pass the bound by one bucket's
+ *            output. The mailbox goes through the same queues: past the
+ *            bound it is taken only as fast as the child drains.
+ *   mailbox  The main thread never waits for the child, so the mailbox grows
+ *            by what it emits beyond that. Limit:
+ *            hybrid-snapshot-max-retained-bytes (64 MB), checked at the end
+ *            of every event loop iteration. Past it the save is aborted; a
+ *            save to a file then runs once more as the classic child, a
+ *            transfer to sockets fails.
+ * So a slow child costs memory up to the two limits, then the save, and
+ * never a wait on the main thread.
+ *
+ * A save also holds:
  *   tables   a pointer per dict slot of each frozen store, and the layout
  *            state of each paused dict.
  *   epochs   4 bytes per kvobj, permanent.
@@ -312,8 +331,7 @@
  *
  * 11. WHERE TO READ
  * -----------------
- *   hybrid_snapshot.c  the implementation (its head lists its sections);
- *                      unit tests: redis-server test hybrid_snapshot.
+ *   hybrid_snapshot.c  
  *   kvstore.h          the snapshot hooks (guard, enter, prepare).
  *   dict.c             the paused dict and the bucket walk.
  *   zmalloc.c          the arena.

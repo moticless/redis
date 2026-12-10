@@ -1267,17 +1267,13 @@ void killAppendOnlyChild(void) {
     serverLog(LL_NOTICE,"Killing running AOF rewrite child: %ld",
         (long) server.child_pid);
 
-    /* Hybrid snapshot: stop the scan thread and unfreeze the keyspace */
+    /* if hybrid-snapshot stop scan thread and unfreeze keyspace */
     hybsnapSaveAbort();
 
-    /* No done handler runs on this path: the child-end hook runs here. */
     if (kill(server.child_pid,SIGUSR1) != -1) {
         while(waitpid(-1, &statloc, 0) != server.child_pid);
-        hybsnapOnChildEnd(WIFEXITED(statloc) ? WEXITSTATUS(statloc) : 1,
-                          WIFSIGNALED(statloc) ? WTERMSIG(statloc) : 0);
-    } else {
-        hybsnapOnChildEnd(1, 0);   /* no exit status to read: counts as failed */
     }
+    hybsnapOnChildEnd(1, 0);
     aofRemoveTempFile(server.child_pid);
     resetChildState();
     server.aof_rewrite_time_start = -1;
@@ -3354,6 +3350,7 @@ werr:
  *    4d) persist AOF manifest file
  *    4e) Delete the history files use bio
  */
+
 /* The parent's bookkeeping once a rewrite child (stock or hybrid) started:
  * the rewrite is no longer scheduled, its start time is now, and the
  * command-duration estimate restarts from the commands going into the new

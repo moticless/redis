@@ -2,9 +2,9 @@
  * hybrid_snapshot.c - Hybrid snapshot: the implementation.
  *
  * The design (value classes, one save end to end, save epochs, the window,
- * memory bounds, invariants, glossary) is the comment at the top of
- * hybrid_snapshot.h. This file keeps the implementation details next to the
- * code they describe; each section below opens with its own.
+ * the pipeline and backpressure, invariants, glossary) is the comment at the
+ * top of hybrid_snapshot.h. This file keeps the implementation details next
+ * to the code they describe; each section below opens with its own.
  *
  * Sections, in order:
  *   - fork visibility of the arena;
@@ -162,6 +162,7 @@ typedef struct hybsnapDbSizes {
     uint64_t keys, expires;
     uint64_t *slot_keys, *slot_expires;   /* cluster mode */
     int nslots;
+    int announced;   /* child, RDB form: the size hints of this db are written */
 } hybsnapDbSizes;
 
 /* A db flushed during the save: its fork-instant structures, kept alive for
@@ -2012,8 +2013,8 @@ static void hybsnapScanProgress(hybsnapSave *sv, long *dicts_total, long *dicts_
  * pointer into its own snapshot), then END with both channels' message
  * counts.
  *
- * The child owns the output: RDB header, SELECTDB/RESIZEDB/SLOT_INFO (or
- * SELECT in AOF command form) tracked per message, records, footer, fsync,
+ * The child owns the output: RDB header, SELECTDB on a db change (or SELECT
+ * in AOF command form), RESIZEDB/SLOT_INFO once per db, records, footer, fsync,
  * rename; or the replica sockets for a diskless sync. Completion and abort
  * both flow through the classic child machinery (checkChildrenDone -> the done
  * handler -> hybsnapOnChildEnd).
@@ -2999,29 +3000,39 @@ static int hybsnapChildSelect(rio *rdb, hybsnapSave *sv, int dbid, int slot, int
         *cur_slot = slot;
         return 0;
     }
+    /* RDB form: SELECTDB on every db change, since the producers' records
+     * arrive mixed. The size hints go once per db, at its first select:
+     * RESIZEDB (the loader applies it at the next key, so not earlier) and in
+     * cluster mode the SLOT_INFO of every non-empty slot, as the classic
+     * child writes them, here ahead of all the db's keys. */
     if (dbid != *cur_db) {
         if (rdbSaveType(rdb, RDB_OPCODE_SELECTDB) == -1) return -1;
         if (rdbSaveLen(rdb, dbid) == -1) return -1;
-        if (rdbSaveType(rdb, RDB_OPCODE_RESIZEDB) == -1) return -1;
-        if (rdbSaveLen(rdb, sv->sizes[dbid].keys) == -1) return -1;
-        if (rdbSaveLen(rdb, sv->sizes[dbid].expires) == -1) return -1;
         *cur_db = dbid;
-        *cur_slot = -1;
+        hybsnapDbSizes *z = &sv->sizes[dbid];
+        if (!z->announced) {
+            z->announced = 1;
+            if (rdbSaveType(rdb, RDB_OPCODE_RESIZEDB) == -1) return -1;
+            if (rdbSaveLen(rdb, z->keys) == -1) return -1;
+            if (rdbSaveLen(rdb, z->expires) == -1) return -1;
+            for (int i = 0; server.cluster_enabled && i < z->nslots; i++) {
+                if (!z->slot_keys[i]) continue;
+                if (rdbSaveType(rdb, RDB_OPCODE_SLOT_INFO) == -1) return -1;
+                if (rdbSaveLen(rdb, i) == -1) return -1;
+                if (rdbSaveLen(rdb, z->slot_keys[i]) == -1) return -1;
+                if (rdbSaveLen(rdb, z->slot_expires[i]) == -1) return -1;
+            }
+        }
     }
-    if (server.cluster_enabled && slot != *cur_slot) {
-        if (rdbSaveType(rdb, RDB_OPCODE_SLOT_INFO) == -1) return -1;
-        if (rdbSaveLen(rdb, slot) == -1) return -1;
-        if (rdbSaveLen(rdb, sv->sizes[dbid].slot_keys[slot]) == -1) return -1;
-        if (rdbSaveLen(rdb, sv->sizes[dbid].slot_expires[slot]) == -1) return -1;
-        *cur_slot = slot;
-    }
+    *cur_slot = slot;
     return 0;
 }
 
-/* Child: write the whole RDB stream. 'out' is the socket rio for a diskless
- * sync (framed with the diskless EOF mark, nothing on disk); NULL means a
- * temp file renamed to sv->filename at the end. */
-static int hybsnapSaveChildWrite(hybsnapSave *sv, rio *out) {
+/* Child: write the whole output: RDB, AOF command form or slot snapshot
+ * stream. 'out' is the socket rio for a diskless sync (framed with the
+ * diskless EOF mark, nothing on disk); NULL means a temp file renamed to
+ * sv->filename at the end. */
+static int hybsnapSaveChildWriteRio(hybsnapSave *sv, rio *out) {
     char tmpfile[256] = "";
     char eofmark[RDB_EOF_MARK_SIZE];
     char *err_op = "";
@@ -3305,7 +3316,7 @@ static void hybsnapSaveChild(hybsnapSave *sv) {
         redisSetProcTitle("redis-rdb-bgsave");
     }
     if (!hybsnapIsAof(sv)) redisSetCpuAffinity(server.bgsave_cpulist);
-    int retval = hybsnapSaveChildWrite(sv, hybsnapToSockets(sv) ? &sock : NULL);
+    int retval = hybsnapSaveChildWriteRio(sv, hybsnapToSockets(sv) ? &sock : NULL);
     if (retval == C_OK) {
         if (hybsnapIsAof(sv)) sendChildCowInfo(CHILD_INFO_TYPE_AOF_COW_SIZE, "AOF rewrite");
         else sendChildCowInfo(CHILD_INFO_TYPE_RDB_COW_SIZE, "RDB");

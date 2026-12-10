@@ -98,7 +98,7 @@ the longest 30 microseconds; under a stress of maximum-rate SETs on 4 KB values 
 341 microseconds. The stamp is a 4-byte epoch at the end of the key object, which mostly fits in
 allocator slack: about 1% more memory on our 4 GB datasets.
 
-![One hybrid save in flight](../../docs/images/hybrid-snapshot-flow.png)
+![One hybrid save in flight](images/hybrid-snapshot-flow.png)
 
 *Figure 1. One hybrid save in flight. Blue memory is the hybrid arena, never mapped in the
 child; pink is forkable. Behind the window writes go in place. Inside it the scan reads the
